@@ -1,0 +1,16 @@
+//! Ris core: configuration, policy, tools, context management and the
+//! per-session actor runtime that powers the CLI, TUI and HTTP server.
+
+pub mod compaction;
+pub mod config;
+pub mod context;
+pub mod hooks;
+pub mod policy;
+pub mod prompt;
+pub mod runtime;
+pub mod shared;
+pub mod tools;
+pub mod turn;
+
+pub use config::{CliOverrides, ConfigError, RuntimeConfig, RuntimePaths};
+pub use runtime::{AgentRuntime, RuntimeError, SessionHandle};

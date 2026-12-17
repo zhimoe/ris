@@ -1,0 +1,34 @@
+[package]
+name = "ris-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ris-protocol.workspace = true
+ris-provider.workspace = true
+ris-sandbox.workspace = true
+ris-mcp.workspace = true
+ris-skills.workspace = true
+ris-store.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+futures.workspace = true
+globset.workspace = true
+ignore.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

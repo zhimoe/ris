@@ -1,0 +1,2039 @@
+//! The TUI application state machine. Synchronous and I/O-free: key events,
+//! runtime events and action results update `App`; host calls are emitted as
+//! `TuiAction`s and executed by the run loop.
+
+use crate::command::{
+    COMMANDS, SlashCommand, filter_commands, find_command, parse_slash, search_commands,
+};
+use crate::host::{ActionResult, TuiAction};
+use crate::text::format_tokens;
+use crate::theme::Theme;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ris_protocol::*;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const MAX_HISTORY: usize = 500;
+
+#[derive(Clone, Debug)]
+pub struct TuiOptions {
+    pub history_path: Option<PathBuf>,
+    pub sidebar: bool,
+    pub mouse: bool,
+}
+
+impl Default for TuiOptions {
+    fn default() -> Self {
+        Self {
+            history_path: None,
+            sidebar: true,
+            mouse: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionView {
+    pub meta: SessionMeta,
+    pub items: Vec<Item>,
+    pub queue: QueueState,
+    pub context: ContextUsage,
+    pub git_branch: Option<String>,
+    pub last_seq: u64,
+}
+
+impl SessionView {
+    pub fn from_snapshot(s: SessionSnapshot) -> Self {
+        Self {
+            meta: s.meta,
+            items: s.items,
+            queue: s.queue,
+            context: s.context,
+            git_branch: s.git_branch,
+            last_seq: s.last_seq,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrollState {
+    pub follow: bool,
+    pub top: usize,
+    pub max: usize,
+    pub new_output: bool,
+}
+
+impl Default for ScrollState {
+    fn default() -> Self {
+        Self {
+            follow: true,
+            top: 0,
+            max: 0,
+            new_output: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub text: String,
+    pub level: NoticeLevel,
+    pub until: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct PickerState<T> {
+    pub title: String,
+    pub items: Vec<(String, T)>,
+    pub filtered: Vec<usize>,
+    pub selected: usize,
+    pub query: String,
+    pub empty_text: String,
+}
+
+impl<T> PickerState<T> {
+    pub fn new(
+        title: impl Into<String>,
+        items: Vec<(String, T)>,
+        empty_text: impl Into<String>,
+    ) -> Self {
+        let mut s = Self {
+            title: title.into(),
+            items,
+            filtered: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            empty_text: empty_text.into(),
+        };
+        s.refilter();
+        s
+    }
+
+    pub fn set_items(&mut self, items: Vec<(String, T)>) {
+        self.items = items;
+        self.selected = 0;
+        self.refilter();
+    }
+
+    pub fn refilter(&mut self) {
+        let tokens: Vec<String> = self
+            .query
+            .to_lowercase()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        self.filtered = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, (key, _))| {
+                let k = key.to_lowercase();
+                tokens.iter().all(|t| k.contains(t))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if self.selected >= self.filtered.len() {
+            self.selected = self.filtered.len().saturating_sub(1);
+        }
+        if self.filtered.is_empty() {
+            self.selected = 0;
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        if self.selected > 0 {
+            self.selected -= 1;
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        if !self.filtered.is_empty() && self.selected + 1 < self.filtered.len() {
+            self.selected += 1;
+        }
+    }
+
+    pub fn current(&self) -> Option<&T> {
+        self.filtered
+            .get(self.selected)
+            .and_then(|i| self.items.get(*i))
+            .map(|(_, v)| v)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub model: ModelInfo,
+}
+
+impl ModelChoice {
+    pub fn label(&self) -> String {
+        format!("{}/{}", self.provider, self.model.id)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RewindChoice {
+    pub entry_id: EntryId,
+    pub label: String,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueEntry {
+    pub queue_id: String,
+    pub kind: &'static str,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApprovalModal {
+    pub request: ApprovalRequest,
+    pub selected: usize,
+}
+
+impl ApprovalModal {
+    pub const OPTIONS: [(&'static str, &'static str, ApprovalChoice); 3] = [
+        ("1", "Allow once", ApprovalChoice::AllowOnce),
+        (
+            "2",
+            "Allow for session (this exact call)",
+            ApprovalChoice::AllowSession,
+        ),
+        ("3", "Deny", ApprovalChoice::Deny),
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub struct QuestionModal {
+    pub request: QuestionRequest,
+    pub selected: usize,
+    pub custom: bool,
+    pub input: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueModal {
+    pub items: Vec<QueueEntry>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct InfoModal {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub scroll: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum Overlay {
+    Approval(ApprovalModal),
+    Question(QuestionModal),
+    Palette(PaletteState),
+    Sessions(PickerState<SessionSummary>),
+    Models(PickerState<ModelChoice>),
+    Modes(PickerState<PermissionMode>),
+    Rewind(PickerState<RewindChoice>),
+    Queue(QueueModal),
+    History(PickerState<String>),
+    Info(InfoModal),
+}
+
+pub enum ListNav {
+    Up,
+    Down,
+    Enter,
+    Cancel,
+    Edited,
+    Ignored,
+}
+
+pub fn list_nav<T>(picker: &mut PickerState<T>, key: KeyEvent) -> ListNav {
+    match key.code {
+        KeyCode::Up => {
+            picker.move_up();
+            ListNav::Edited
+        }
+        KeyCode::Down => {
+            picker.move_down();
+            ListNav::Edited
+        }
+        KeyCode::Enter => ListNav::Enter,
+        KeyCode::Esc => ListNav::Cancel,
+        KeyCode::Backspace => {
+            picker.query.pop();
+            picker.refilter();
+            ListNav::Edited
+        }
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            picker.query.push(c);
+            picker.refilter();
+            ListNav::Edited
+        }
+        _ => ListNav::Ignored,
+    }
+}
+
+pub struct App {
+    pub session: SessionView,
+    pub input: crate::editor::EditorState,
+    pub overlay: Option<Overlay>,
+    /// Requests waiting to be shown (approval/question modal FIFO).
+    pub pending_approvals: VecDeque<ApprovalRequest>,
+    pub pending_questions: VecDeque<QuestionRequest>,
+    pub running: bool,
+    pub turn_started_at: Option<Instant>,
+    pub activity: String,
+    pub verbose_tools: bool,
+    pub show_thinking: bool,
+    pub sidebar: bool,
+    pub models: Vec<ModelChoice>,
+    pub sessions: Vec<SessionSummary>,
+    pub scroll: ScrollState,
+    pub toast: Option<Toast>,
+    pub spinner_tick: usize,
+    pub revs: HashMap<ItemId, u64>,
+    pub next_rev: u64,
+    pub dirty: bool,
+    /// Set when the next frame should render immediately (keys/modals).
+    pub immediate: bool,
+    pub should_quit: bool,
+    pub last_ctrl_c: Option<Instant>,
+    pub pending_submit_text: Option<String>,
+    pub slash_selected: usize,
+    pub viewport_height: usize,
+    pub server_time_offset_ms: i64,
+    history_path: Option<PathBuf>,
+    outbox: Vec<TuiAction>,
+}
+
+impl App {
+    pub fn new(initial: SessionSnapshot, models: ModelsResponse, options: TuiOptions) -> Self {
+        let mut history = Vec::new();
+        if let Some(path) = &options.history_path
+            && let Ok(text) = std::fs::read_to_string(path)
+        {
+            for line in text
+                .lines()
+                .rev()
+                .take(MAX_HISTORY)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                if let Ok(s) = serde_json::from_str::<String>(line)
+                    && !s.trim().is_empty()
+                {
+                    history.push(s);
+                }
+            }
+        }
+        let model_choices = flatten_models(&models);
+        let mut app = Self {
+            session: SessionView::from_snapshot_placeholder(),
+            input: crate::editor::EditorState::new(),
+            overlay: None,
+            pending_approvals: VecDeque::new(),
+            pending_questions: VecDeque::new(),
+            running: false,
+            turn_started_at: None,
+            activity: String::new(),
+            verbose_tools: false,
+            show_thinking: false,
+            sidebar: options.sidebar,
+            models: model_choices,
+            sessions: Vec::new(),
+            scroll: ScrollState::default(),
+            toast: None,
+            spinner_tick: 0,
+            revs: HashMap::new(),
+            next_rev: 1,
+            dirty: true,
+            immediate: true,
+            should_quit: false,
+            last_ctrl_c: None,
+            pending_submit_text: None,
+            slash_selected: 0,
+            viewport_height: 24,
+            server_time_offset_ms: 0,
+            history_path: options.history_path,
+            outbox: Vec::new(),
+        };
+        app.input.history = history;
+        app.apply_snapshot_initial(initial);
+        app
+    }
+
+    fn apply_snapshot_initial(&mut self, snap: SessionSnapshot) {
+        self.session = SessionView::from_snapshot(snap.clone());
+        self.running = snap.running;
+        self.turn_started_at = if snap.running {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.activity = if snap.running {
+            "Working…".into()
+        } else {
+            String::new()
+        };
+        self.pending_approvals = snap.pending.approvals.into_iter().collect();
+        self.pending_questions = snap.pending.questions.into_iter().collect();
+        self.rebuild_revs();
+        let id = self.session.meta.id.clone();
+        let after = self.session.last_seq;
+        self.outbox.push(TuiAction::Subscribe {
+            session_id: id,
+            after_seq: after,
+        });
+        self.present_next_modal();
+    }
+
+    pub fn emit(&mut self, action: TuiAction) {
+        self.outbox.push(action);
+    }
+
+    pub fn take_actions(&mut self) -> Vec<TuiAction> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.running || self.toast.is_some() || self.pending_submit_text.is_some() && self.running
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        now_ms() - self.server_time_offset_ms
+    }
+
+    pub fn session_id(&self) -> SessionId {
+        self.session.meta.id.clone()
+    }
+
+    fn rebuild_revs(&mut self) {
+        self.revs.clear();
+        for item in &self.session.items {
+            let rev = self.next_rev;
+            self.next_rev += 1;
+            self.revs.insert(item.id.clone(), rev);
+        }
+    }
+
+    fn bump_rev(&mut self, id: &ItemId) {
+        let rev = self.next_rev;
+        self.next_rev += 1;
+        self.revs.insert(id.clone(), rev);
+    }
+
+    pub fn item_rev(&self, id: &ItemId) -> u64 {
+        self.revs.get(id).copied().unwrap_or(0)
+    }
+
+    // ---------------------------------------------------------------------
+    // Feedback
+    // ---------------------------------------------------------------------
+
+    pub fn toast(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        let secs = match level {
+            NoticeLevel::Error => 6,
+            NoticeLevel::Warn => 4,
+            NoticeLevel::Info => 2,
+        };
+        self.toast = Some(Toast {
+            text: text.into(),
+            level,
+            until: Instant::now() + Duration::from_secs(secs),
+        });
+        self.dirty = true;
+    }
+
+    pub fn on_tick(&mut self) {
+        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        if let Some(t) = &self.toast
+            && Instant::now() >= t.until
+        {
+            self.toast = None;
+            self.dirty = true;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Slash autocomplete
+    // ---------------------------------------------------------------------
+
+    pub fn slash_suggestions(&self) -> Vec<&'static SlashCommand> {
+        if self.input.slash_dismissed {
+            return Vec::new();
+        }
+        let t = self.input.text.trim_start();
+        let Some(body) = t.strip_prefix('/') else {
+            return Vec::new();
+        };
+        if body.chars().any(|c| c.is_whitespace()) {
+            return Vec::new();
+        }
+        filter_commands(body)
+    }
+
+    pub fn slash_selected_command(&self) -> Option<&'static SlashCommand> {
+        let sugg = self.slash_suggestions();
+        if sugg.is_empty() {
+            None
+        } else {
+            Some(sugg[self.slash_selected.min(sugg.len() - 1)])
+        }
+    }
+
+    fn clamp_slash(&mut self) {
+        let n = self.slash_suggestions().len();
+        if n == 0 {
+            self.slash_selected = 0;
+        } else if self.slash_selected >= n {
+            self.slash_selected = n - 1;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Terminal input
+    // ---------------------------------------------------------------------
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        self.dirty = true;
+        self.immediate = true;
+        if key.kind == ratatui::crossterm::event::KeyEventKind::Release {
+            return;
+        }
+        // Ctrl+C is always global.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.handle_ctrl_c();
+            return;
+        }
+        if self.overlay.is_some() {
+            self.handle_overlay_key(key);
+            return;
+        }
+        self.handle_main_key(key);
+    }
+
+    fn handle_ctrl_c(&mut self) {
+        if self.running {
+            self.emit(TuiAction::Cancel {
+                session_id: self.session_id(),
+            });
+            self.activity = "Cancelling…".into();
+            return;
+        }
+        if self.overlay.is_some() {
+            self.overlay = None;
+            self.present_next_modal();
+            return;
+        }
+        if !self.input.is_empty() {
+            self.input.clear();
+            self.slash_selected = 0;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_ctrl_c {
+            if now.duration_since(last) < Duration::from_millis(1500) {
+                self.should_quit = true;
+            } else {
+                self.last_ctrl_c = Some(now);
+                self.toast(NoticeLevel::Info, "Press Ctrl+C again to exit");
+            }
+        } else {
+            self.last_ctrl_c = Some(now);
+            self.toast(NoticeLevel::Info, "Press Ctrl+C again to exit");
+        }
+    }
+
+    fn handle_main_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        // Ctrl+J newline (some terminals deliver it as a control char).
+        if ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
+            self.input.insert_newline();
+            self.clamp_slash();
+            return;
+        }
+        match key.code {
+            KeyCode::F(1) => {
+                self.overlay = Some(Overlay::Info(help_modal()));
+                return;
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') if ctrl => {
+                self.overlay = Some(Overlay::Palette(PaletteState {
+                    query: String::new(),
+                    selected: 0,
+                }));
+                return;
+            }
+            KeyCode::BackTab => {
+                self.cycle_mode();
+                return;
+            }
+            KeyCode::Tab if shift => {
+                self.cycle_mode();
+                return;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
+                self.verbose_tools = !self.verbose_tools;
+                self.toast(
+                    NoticeLevel::Info,
+                    if self.verbose_tools {
+                        "Tool details expanded"
+                    } else {
+                        "Tool details collapsed"
+                    },
+                );
+                return;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') if ctrl => {
+                self.show_thinking = !self.show_thinking;
+                self.toast(
+                    NoticeLevel::Info,
+                    if self.show_thinking {
+                        "Thinking expanded"
+                    } else {
+                        "Thinking collapsed"
+                    },
+                );
+                return;
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') if ctrl => {
+                self.sidebar = !self.sidebar;
+                return;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
+                if self.input.history.is_empty() {
+                    self.toast(NoticeLevel::Info, "No input history yet");
+                } else {
+                    let items: Vec<(String, String)> = self
+                        .input
+                        .history
+                        .iter()
+                        .rev()
+                        .map(|h| (h.clone(), h.clone()))
+                        .collect();
+                    self.overlay = Some(Overlay::History(PickerState::new(
+                        "History",
+                        items,
+                        "No matching history",
+                    )));
+                }
+                return;
+            }
+            KeyCode::PageUp => {
+                self.scroll_by(-((self.viewport_height.saturating_sub(2)).max(5) as isize));
+                return;
+            }
+            KeyCode::PageDown => {
+                self.scroll_by((self.viewport_height.saturating_sub(2)).max(5) as isize);
+                return;
+            }
+            KeyCode::Up if shift => {
+                self.scroll_by(-3);
+                return;
+            }
+            KeyCode::Down if shift => {
+                self.scroll_by(3);
+                return;
+            }
+            KeyCode::Esc => {
+                if self.running {
+                    self.emit(TuiAction::Cancel {
+                        session_id: self.session_id(),
+                    });
+                    self.activity = "Cancelling…".into();
+                } else if !self.input.is_empty() {
+                    self.input.slash_dismissed = true;
+                }
+                return;
+            }
+            KeyCode::Enter => {
+                if shift {
+                    self.input.insert_newline();
+                    self.clamp_slash();
+                } else {
+                    self.handle_enter(false);
+                }
+                return;
+            }
+            KeyCode::Tab => {
+                if self.running {
+                    self.handle_enter(true);
+                } else if let Some(cmd) = self.slash_selected_command() {
+                    let completion = if cmd.args.is_empty() {
+                        format!("/{}", cmd.name)
+                    } else {
+                        format!("/{} ", cmd.name)
+                    };
+                    self.input.set_text(completion);
+                    self.slash_selected = 0;
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // Up/Down: slash suggestions, multiline movement, or history.
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let sugg_len = self.slash_suggestions().len();
+            if sugg_len > 0 {
+                if key.code == KeyCode::Up {
+                    self.slash_selected = self.slash_selected.saturating_sub(1);
+                } else {
+                    self.slash_selected = (self.slash_selected + 1).min(sugg_len - 1);
+                }
+                return;
+            }
+            if key.code == KeyCode::Up {
+                if !self.input.move_up()
+                    && (self.input.history_pos.is_some() || self.input.is_empty())
+                {
+                    self.input.history_prev();
+                }
+            } else if !self.input.move_down() && self.input.history_pos.is_some() {
+                self.input.history_next();
+            }
+            self.clamp_slash();
+            return;
+        }
+        // Editing keys.
+        match key.code {
+            KeyCode::Backspace if alt => self.input.delete_word_back(),
+            KeyCode::Backspace => self.input.backspace(),
+            KeyCode::Delete => self.input.delete(),
+            KeyCode::Left if ctrl || alt => self.input.move_word_left(),
+            KeyCode::Right if ctrl || alt => self.input.move_word_right(),
+            KeyCode::Left => {
+                if self.input.cursor == 0
+                    && self.input.history_pos.is_none()
+                    && self.input.is_empty()
+                {
+                } else {
+                    self.input.move_left();
+                }
+            }
+            KeyCode::Right => self.input.move_right(),
+            KeyCode::Home => self.input.move_home(),
+            KeyCode::End => self.input.move_end(),
+            KeyCode::Char('a') | KeyCode::Char('A') if ctrl => self.input.move_home(),
+            KeyCode::Char('e') | KeyCode::Char('E') if ctrl => self.input.move_end(),
+            KeyCode::Char('k') | KeyCode::Char('K') if ctrl => self.input.kill_to_end(),
+            KeyCode::Char('u') | KeyCode::Char('U') if ctrl => self.input.kill_to_start(),
+            KeyCode::Char('w') | KeyCode::Char('W') if ctrl => self.input.delete_word_back(),
+            KeyCode::Char('b') | KeyCode::Char('B') if alt => self.input.move_word_left(),
+            KeyCode::Char('f') | KeyCode::Char('F') if alt => self.input.move_word_right(),
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.input.insert_char(c);
+                self.slash_selected = 0;
+                self.clamp_slash();
+            }
+            _ => {}
+        }
+    }
+
+    fn cycle_mode(&mut self) {
+        let next = self.session.meta.mode.next();
+        self.emit(TuiAction::SetMode {
+            session_id: self.session_id(),
+            mode: next,
+        });
+    }
+
+    fn handle_enter(&mut self, queue: bool) {
+        if self.input.text.trim().is_empty() {
+            return;
+        }
+        let session_id = self.session_id();
+        if queue {
+            if !self.running {
+                return;
+            }
+            let text = self.input.take_text();
+            self.input.push_history(&text, MAX_HISTORY);
+            self.write_history_line(&text);
+            self.pending_submit_text = Some(text.clone());
+            self.emit(TuiAction::Submit {
+                session_id,
+                req: SubmitRequest {
+                    text,
+                    images: vec![],
+                    mode: SubmitMode::StartOrQueue,
+                    client_id: None,
+                },
+            });
+            return;
+        }
+        let trimmed = self.input.text.trim().to_string();
+        // Slash commands run locally.
+        if trimmed.starts_with('/') {
+            let suggestions = self.slash_suggestions();
+            let (name, args) = if !suggestions.is_empty() {
+                let cmd = suggestions[self.slash_selected.min(suggestions.len() - 1)];
+                (cmd.name.to_string(), String::new())
+            } else {
+                match parse_slash(&trimmed) {
+                    Some((n, a)) => (n.to_string(), a.to_string()),
+                    None => {
+                        self.toast(NoticeLevel::Error, "Empty command");
+                        return;
+                    }
+                }
+            };
+            if find_command(&name).is_none() {
+                self.toast(
+                    NoticeLevel::Error,
+                    format!("Unknown command `/{name}`. Type /help for the list."),
+                );
+                return;
+            }
+            let full = if args.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("/{name} {args}")
+            };
+            self.input.clear();
+            self.input.push_history(&full, MAX_HISTORY);
+            self.write_history_line(&full);
+            self.run_command(&name, &args);
+            return;
+        }
+        let text = self.input.take_text();
+        self.input.push_history(&text, MAX_HISTORY);
+        self.write_history_line(&text);
+        self.pending_submit_text = Some(text.clone());
+        if self.running {
+            self.activity = "Steering…".into();
+        } else {
+            self.activity = "Starting…".into();
+        }
+        self.emit(TuiAction::Submit {
+            session_id,
+            req: SubmitRequest {
+                text,
+                images: vec![],
+                mode: SubmitMode::StartOrSteer,
+                client_id: None,
+            },
+        });
+    }
+
+    fn write_history_line(&self, text: &str) {
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            && let Ok(line) = serde_json::to_string(text)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Slash commands
+    // ---------------------------------------------------------------------
+
+    pub fn run_command(&mut self, name: &str, args: &str) {
+        let session_id = self.session_id();
+        match name {
+            "help" => self.overlay = Some(Overlay::Info(help_modal())),
+            "new" => {
+                self.emit(TuiAction::CreateSession);
+            }
+            "sessions" => {
+                let items: Vec<(String, SessionSummary)> = self
+                    .sessions
+                    .iter()
+                    .map(|s| {
+                        (
+                            format!(
+                                "{} {} {} {} {}",
+                                s.title,
+                                s.cwd,
+                                s.provider,
+                                s.model,
+                                s.id.short()
+                            ),
+                            s.clone(),
+                        )
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::Sessions(PickerState::new(
+                    "Sessions",
+                    items,
+                    "No sessions yet",
+                )));
+                self.emit(TuiAction::ListSessions);
+            }
+            "models" | "model" => {
+                if args.trim().is_empty() {
+                    let items: Vec<(String, ModelChoice)> = self
+                        .models
+                        .iter()
+                        .map(|m| {
+                            (
+                                format!(
+                                    "{} {} {}k",
+                                    m.label(),
+                                    m.model.display_name.as_deref().unwrap_or(""),
+                                    m.model.context_window / 1000
+                                ),
+                                m.clone(),
+                            )
+                        })
+                        .collect();
+                    self.overlay = Some(Overlay::Models(PickerState::new(
+                        "Models",
+                        items,
+                        "No models configured",
+                    )));
+                    self.emit(TuiAction::ListModels);
+                } else {
+                    let wanted = args.trim();
+                    let found = self
+                        .models
+                        .iter()
+                        .find(|m| m.label() == wanted || m.model.id == wanted)
+                        .cloned();
+                    match found {
+                        Some(choice) => {
+                            self.emit(TuiAction::SetModel {
+                                session_id,
+                                provider: choice.provider.clone(),
+                                model: choice.model.id.clone(),
+                            });
+                            self.toast(
+                                NoticeLevel::Info,
+                                format!("Switching to {}", choice.label()),
+                            );
+                        }
+                        None => self.toast(
+                            NoticeLevel::Error,
+                            format!("Unknown model `{wanted}`. Use /model to pick one."),
+                        ),
+                    }
+                }
+            }
+            "mode" => {
+                if args.trim().is_empty() {
+                    let items: Vec<(String, PermissionMode)> = [
+                        PermissionMode::Default,
+                        PermissionMode::AcceptEdits,
+                        PermissionMode::Plan,
+                        PermissionMode::Yolo,
+                    ]
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("{} — {}", Theme::mode_label(m), Theme::mode_description(m)),
+                            m,
+                        )
+                    })
+                    .collect();
+                    self.overlay = Some(Overlay::Modes(PickerState::new(
+                        "Permission mode",
+                        items,
+                        "No modes",
+                    )));
+                } else {
+                    match PermissionMode::parse(args.trim()) {
+                        Some(mode) => self.emit(TuiAction::SetMode { session_id, mode }),
+                        None => self.toast(
+                            NoticeLevel::Error,
+                            format!(
+                                "Unknown mode `{}`. Use plan, default, accept-edits or yolo.",
+                                args.trim()
+                            ),
+                        ),
+                    }
+                }
+            }
+            "plan" => self.emit(TuiAction::SetMode {
+                session_id,
+                mode: PermissionMode::Plan,
+            }),
+            "compact" => {
+                if self.running {
+                    self.toast(NoticeLevel::Warn, "Cannot compact while a turn is running");
+                } else {
+                    self.emit(TuiAction::Compact { session_id });
+                }
+            }
+            "rewind" => {
+                if self.running {
+                    self.toast(NoticeLevel::Warn, "Stop the current turn before rewinding");
+                    return;
+                }
+                let items: Vec<(String, RewindChoice)> = self
+                    .session
+                    .items
+                    .iter()
+                    .filter_map(|item| match &item.kind {
+                        ItemKind::UserMessage { text, .. } => {
+                            let preview = preview_text(text, 70);
+                            let label = format!("You: {}", preview_text(text, 50));
+                            Some((
+                                format!("{label} {preview}"),
+                                RewindChoice {
+                                    entry_id: EntryId::from(item.id.0.clone()),
+                                    label,
+                                    preview,
+                                },
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if items.is_empty() {
+                    self.toast(NoticeLevel::Info, "Nothing to rewind yet");
+                } else {
+                    let mut p =
+                        PickerState::new("Rewind to before a message", items, "No user messages");
+                    // Start at the latest message for convenience.
+                    if !p.filtered.is_empty() {
+                        p.selected = p.filtered.len() - 1;
+                    }
+                    self.overlay = Some(Overlay::Rewind(p));
+                }
+            }
+            "fork" => {
+                if self.running {
+                    self.toast(NoticeLevel::Warn, "Stop the current turn before forking");
+                } else {
+                    self.emit(TuiAction::Fork { session_id });
+                }
+            }
+            "queue" => {
+                let items = self.queue_entries();
+                if items.is_empty() {
+                    self.toast(NoticeLevel::Info, "No queued messages");
+                } else {
+                    self.overlay = Some(Overlay::Queue(QueueModal { items, selected: 0 }));
+                }
+            }
+            "status" => {
+                let m = &self.session.meta;
+                let lines = vec![
+                    format!(
+                        "Session: {}  ({})",
+                        if m.title.is_empty() {
+                            "untitled"
+                        } else {
+                            &m.title
+                        },
+                        m.id
+                    ),
+                    format!("Model: {}/{}", m.provider, m.model),
+                    format!(
+                        "Mode: {} — {}",
+                        Theme::mode_label(m.mode),
+                        Theme::mode_description(m.mode)
+                    ),
+                    format!(
+                        "Workspace: {}{}",
+                        m.cwd,
+                        self.session
+                            .git_branch
+                            .as_ref()
+                            .map(|b| format!("  (git: {b})"))
+                            .unwrap_or_default()
+                    ),
+                    format!(
+                        "Context: {} / {} tokens ({}%){}",
+                        format_tokens(self.session.context.used_tokens),
+                        format_tokens(self.session.context.context_window as u64),
+                        self.session.context.percent(),
+                        if self.session.context.estimated {
+                            " estimated"
+                        } else {
+                            ""
+                        }
+                    ),
+                    format!(
+                        "Usage: {} input, {} output, {} cache-read · ${:.4}",
+                        format_tokens(m.usage.input_tokens),
+                        format_tokens(m.usage.output_tokens),
+                        format_tokens(m.usage.cache_read_tokens),
+                        self.session.context.cost_usd.max(m.cost_usd)
+                    ),
+                    format!(
+                        "Transcript: {} items · queued: {} steer, {} follow-up",
+                        self.session.items.len(),
+                        self.session.queue.steering.len(),
+                        self.session.queue.followups.len()
+                    ),
+                ];
+                self.overlay = Some(Overlay::Info(InfoModal {
+                    title: "Session status".into(),
+                    lines,
+                    scroll: 0,
+                }));
+            }
+            "quit" | "exit" => self.should_quit = true,
+            other => self.toast(NoticeLevel::Error, format!("Unknown command `/{other}`")),
+        }
+    }
+
+    fn queue_entries(&self) -> Vec<QueueEntry> {
+        let mut out = Vec::new();
+        for q in &self.session.queue.steering {
+            out.push(QueueEntry {
+                queue_id: q.id.clone(),
+                kind: "steer",
+                text: q.text.clone(),
+            });
+        }
+        for q in &self.session.queue.followups {
+            out.push(QueueEntry {
+                queue_id: q.id.clone(),
+                kind: "queued",
+                text: q.text.clone(),
+            });
+        }
+        out
+    }
+
+    // ---------------------------------------------------------------------
+    // Overlays
+    // ---------------------------------------------------------------------
+
+    pub fn present_next_modal(&mut self) {
+        if self.overlay.is_some() {
+            return;
+        }
+        if let Some(req) = self.pending_approvals.pop_front() {
+            self.overlay = Some(Overlay::Approval(ApprovalModal {
+                request: req,
+                selected: 0,
+            }));
+        } else if let Some(q) = self.pending_questions.pop_front() {
+            let custom = q.options.is_empty();
+            self.overlay = Some(Overlay::Question(QuestionModal {
+                request: q,
+                selected: 0,
+                custom,
+                input: String::new(),
+            }));
+        }
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent) {
+        let Some(overlay) = self.overlay.take() else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match overlay {
+            Overlay::Approval(mut modal) => {
+                let n = ApprovalModal::OPTIONS.len();
+                let mut choice: Option<ApprovalChoice> = None;
+                match key.code {
+                    KeyCode::Up | KeyCode::Left => modal.selected = (modal.selected + n - 1) % n,
+                    KeyCode::Down | KeyCode::Right | KeyCode::Tab => {
+                        modal.selected = (modal.selected + 1) % n
+                    }
+                    KeyCode::Char('1') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        choice = Some(ApprovalChoice::AllowOnce)
+                    }
+                    KeyCode::Char('2') | KeyCode::Char('s') | KeyCode::Char('S') => {
+                        choice = Some(ApprovalChoice::AllowSession)
+                    }
+                    KeyCode::Char('3') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        choice = Some(ApprovalChoice::Deny)
+                    }
+                    KeyCode::Esc => choice = Some(ApprovalChoice::Deny),
+                    KeyCode::Enter => choice = Some(ApprovalModal::OPTIONS[modal.selected].2),
+                    _ => {}
+                }
+                if let Some(choice) = choice {
+                    self.emit(TuiAction::Approve {
+                        session_id: self.session_id(),
+                        request_id: modal.request.request_id.clone(),
+                        choice,
+                    });
+                    // Do not re-present the same request; wait for resolved/next events.
+                } else {
+                    self.overlay = Some(Overlay::Approval(modal));
+                }
+            }
+            Overlay::Question(mut modal) => {
+                let has_options = !modal.request.options.is_empty();
+                if modal.custom {
+                    match key.code {
+                        KeyCode::Enter => {
+                            let answer = modal.input.trim().to_string();
+                            if !answer.is_empty() {
+                                self.emit(TuiAction::Answer {
+                                    session_id: self.session_id(),
+                                    request_id: modal.request.request_id.clone(),
+                                    answer,
+                                });
+                            } else {
+                                self.overlay = Some(Overlay::Question(modal));
+                            }
+                        }
+                        KeyCode::Esc => {
+                            if has_options {
+                                modal.custom = false;
+                                modal.input.clear();
+                                self.overlay = Some(Overlay::Question(modal));
+                            } else {
+                                self.emit(TuiAction::Answer {
+                                    session_id: self.session_id(),
+                                    request_id: modal.request.request_id.clone(),
+                                    answer: "User dismissed the question without answering.".into(),
+                                });
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            modal.input.pop();
+                            self.overlay = Some(Overlay::Question(modal));
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            modal.input.push(c);
+                            self.overlay = Some(Overlay::Question(modal));
+                        }
+                        _ => self.overlay = Some(Overlay::Question(modal)),
+                    }
+                } else {
+                    let total =
+                        modal.request.options.len() + usize::from(modal.request.allow_free_text);
+                    match key.code {
+                        KeyCode::Up => {
+                            if total > 0 {
+                                modal.selected = (modal.selected + total - 1) % total;
+                            }
+                            self.overlay = Some(Overlay::Question(modal));
+                        }
+                        KeyCode::Down => {
+                            if total > 0 {
+                                modal.selected = (modal.selected + 1) % total;
+                            }
+                            self.overlay = Some(Overlay::Question(modal));
+                        }
+                        KeyCode::Char(c) if c.is_ascii_digit() && !ctrl && !alt => {
+                            let idx = c.to_digit(10).unwrap_or(0) as usize;
+                            if idx >= 1 && idx <= modal.request.options.len() {
+                                self.emit(TuiAction::Answer {
+                                    session_id: self.session_id(),
+                                    request_id: modal.request.request_id.clone(),
+                                    answer: modal.request.options[idx - 1].clone(),
+                                });
+                            } else {
+                                self.overlay = Some(Overlay::Question(modal));
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if modal.selected < modal.request.options.len() {
+                                self.emit(TuiAction::Answer {
+                                    session_id: self.session_id(),
+                                    request_id: modal.request.request_id.clone(),
+                                    answer: modal.request.options[modal.selected].clone(),
+                                });
+                            } else if modal.request.allow_free_text {
+                                modal.custom = true;
+                                modal.input.clear();
+                                self.overlay = Some(Overlay::Question(modal));
+                            }
+                        }
+                        KeyCode::Esc => {
+                            self.emit(TuiAction::Answer {
+                                session_id: self.session_id(),
+                                request_id: modal.request.request_id.clone(),
+                                answer: "User dismissed the question without answering.".into(),
+                            });
+                        }
+                        _ => self.overlay = Some(Overlay::Question(modal)),
+                    }
+                }
+            }
+            Overlay::Palette(mut p) => {
+                let mut open = true;
+                let mut execute: Option<String> = None;
+                match key.code {
+                    KeyCode::Esc => open = false,
+                    KeyCode::Up => p.selected = p.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        let n = search_commands(&p.query).len();
+                        if p.selected + 1 < n {
+                            p.selected += 1;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        p.query.pop();
+                        p.selected = 0;
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        p.query.push(c);
+                        p.selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let results = search_commands(&p.query);
+                        if let Some(cmd) =
+                            results.get(p.selected.min(results.len().saturating_sub(1)))
+                        {
+                            execute = Some(cmd.name.to_string());
+                            open = false;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(name) = execute {
+                    self.run_command(&name, "");
+                } else if open {
+                    self.overlay = Some(Overlay::Palette(p));
+                }
+            }
+            Overlay::Sessions(mut p) => match list_nav(&mut p, key) {
+                ListNav::Cancel => {}
+                ListNav::Enter => {
+                    if let Some(s) = p.current().cloned() {
+                        self.input.clear();
+                        self.emit(TuiAction::LoadSnapshot {
+                            session_id: s.id.clone(),
+                            switch: true,
+                        });
+                    } else {
+                        self.overlay = Some(Overlay::Sessions(p));
+                    }
+                }
+                ListNav::Ignored => self.overlay = Some(Overlay::Sessions(p)),
+                ListNav::Up | ListNav::Down | ListNav::Edited => {
+                    self.overlay = Some(Overlay::Sessions(p))
+                }
+            },
+            Overlay::Models(mut p) => match list_nav(&mut p, key) {
+                ListNav::Cancel => {}
+                ListNav::Enter => {
+                    if let Some(m) = p.current().cloned() {
+                        self.emit(TuiAction::SetModel {
+                            session_id: self.session_id(),
+                            provider: m.provider.clone(),
+                            model: m.model.id.clone(),
+                        });
+                    } else {
+                        self.overlay = Some(Overlay::Models(p));
+                    }
+                }
+                _ => self.overlay = Some(Overlay::Models(p)),
+            },
+            Overlay::Modes(mut p) => match list_nav(&mut p, key) {
+                ListNav::Cancel => {}
+                ListNav::Enter => {
+                    if let Some(mode) = p.current().copied() {
+                        self.emit(TuiAction::SetMode {
+                            session_id: self.session_id(),
+                            mode,
+                        });
+                    } else {
+                        self.overlay = Some(Overlay::Modes(p));
+                    }
+                }
+                _ => self.overlay = Some(Overlay::Modes(p)),
+            },
+            Overlay::Rewind(mut p) => match list_nav(&mut p, key) {
+                ListNav::Cancel => {}
+                ListNav::Enter => {
+                    if let Some(choice) = p.current().cloned() {
+                        self.emit(TuiAction::Rewind {
+                            session_id: self.session_id(),
+                            entry_id: choice.entry_id,
+                        });
+                    } else {
+                        self.overlay = Some(Overlay::Rewind(p));
+                    }
+                }
+                _ => self.overlay = Some(Overlay::Rewind(p)),
+            },
+            Overlay::History(mut p) => match list_nav(&mut p, key) {
+                ListNav::Cancel => {}
+                ListNav::Enter => {
+                    if let Some(text) = p.current().cloned() {
+                        self.input.set_text(text);
+                    } else {
+                        self.overlay = Some(Overlay::History(p));
+                    }
+                }
+                _ => self.overlay = Some(Overlay::History(p)),
+            },
+            Overlay::Queue(mut modal) => {
+                let n = modal.items.len();
+                let mut open = true;
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => open = false,
+                    KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        if n > 0 {
+                            modal.selected = (modal.selected + 1).min(n - 1);
+                        }
+                    }
+                    KeyCode::Delete
+                    | KeyCode::Backspace
+                    | KeyCode::Char('x')
+                    | KeyCode::Char('d') => {
+                        if let Some(entry) = modal.items.get(modal.selected) {
+                            self.emit(TuiAction::RemoveQueued {
+                                session_id: self.session_id(),
+                                queue_id: entry.queue_id.clone(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                if open {
+                    self.overlay = Some(Overlay::Queue(modal));
+                }
+            }
+            Overlay::Info(mut modal) => {
+                let mut open = true;
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => open = false,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        modal.scroll = modal.scroll.saturating_sub(1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        modal.scroll = modal.scroll.saturating_add(1)
+                    }
+                    KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(10),
+                    KeyCode::PageDown => modal.scroll = modal.scroll.saturating_add(10),
+                    _ => {}
+                }
+                if open {
+                    self.overlay = Some(Overlay::Info(modal));
+                }
+            }
+        }
+        if self.overlay.is_none()
+            && (!self.pending_approvals.is_empty() || !self.pending_questions.is_empty())
+        {
+            self.present_next_modal();
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) {
+        // Paste into overlays that have text inputs.
+        match self.overlay.as_mut() {
+            Some(Overlay::Palette(p)) => {
+                let flat = preview_text(text, 200);
+                p.query.push_str(&flat);
+                return;
+            }
+            Some(Overlay::Sessions(p)) => {
+                p.query.push_str(&preview_text(text, 200));
+                p.refilter();
+                return;
+            }
+            Some(Overlay::Models(p)) => {
+                p.query.push_str(&preview_text(text, 200));
+                p.refilter();
+                return;
+            }
+            Some(Overlay::Rewind(p)) => {
+                p.query.push_str(&preview_text(text, 200));
+                p.refilter();
+                return;
+            }
+            Some(Overlay::History(p)) => {
+                p.query.push_str(&preview_text(text, 200));
+                p.refilter();
+                return;
+            }
+            Some(Overlay::Question(q)) if q.custom => {
+                let clean = crate::text::sanitize_text(text).replace('\n', " ");
+                q.input.push_str(&clean);
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
+        let mut clean = crate::text::sanitize_text(text);
+        if clean.chars().count() > 50_000 {
+            clean = clean.chars().take(50_000).collect();
+            self.toast(
+                NoticeLevel::Warn,
+                "Pasted text was truncated to 50,000 characters",
+            );
+        }
+        self.input.insert(&clean);
+        self.slash_selected = 0;
+        self.clamp_slash();
+        self.dirty = true;
+        self.immediate = true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Scrolling
+    // ---------------------------------------------------------------------
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        if self.scroll.max == 0 && delta < 0 {
+            return;
+        }
+        let mut top = self.scroll.top as isize + delta;
+        if top < 0 {
+            top = 0;
+        }
+        let max = self.scroll.max as isize;
+        if top >= max {
+            self.scroll.top = self.scroll.max;
+            self.scroll.follow = true;
+            self.scroll.new_output = false;
+        } else {
+            self.scroll.top = top as usize;
+            self.scroll.follow = false;
+        }
+        self.dirty = true;
+        self.immediate = true;
+    }
+
+    /// Called by the renderer after laying out the transcript.
+    pub fn transcript_metrics(&mut self, total_lines: usize, viewport_height: usize) {
+        let max = total_lines.saturating_sub(viewport_height);
+        self.scroll.max = max;
+        self.viewport_height = viewport_height;
+        if self.scroll.follow {
+            self.scroll.top = max;
+            self.scroll.new_output = false;
+        } else if self.scroll.top >= max {
+            self.scroll.top = max;
+            self.scroll.follow = true;
+            self.scroll.new_output = false;
+        } else if self.scroll.top > max {
+            self.scroll.top = max;
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::ScrollDown => self.scroll_by(3),
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Runtime events and action results
+    // ---------------------------------------------------------------------
+
+    pub fn handle_event(&mut self, ev: AgentEvent) {
+        if ev.session_id != self.session.meta.id {
+            return;
+        }
+        self.session.last_seq = self.session.last_seq.max(ev.seq);
+        let turn_id = ev.turn_id.clone();
+        let _ = turn_id;
+        match ev.payload {
+            EventPayload::TurnStarted { .. } => {
+                self.running = true;
+                self.turn_started_at = Some(Instant::now());
+                self.activity = "Thinking".into();
+            }
+            EventPayload::TurnCompleted(info) => {
+                self.running = false;
+                self.turn_started_at = None;
+                self.activity.clear();
+                self.pending_submit_text = None;
+                self.session.meta.usage += info.usage;
+                self.session.meta.cost_usd = self
+                    .session
+                    .meta
+                    .cost_usd
+                    .max(self.session.context.cost_usd);
+                match info.status {
+                    TurnStatus::Completed => {}
+                    TurnStatus::Cancelled => self.toast(NoticeLevel::Info, "Turn cancelled"),
+                    other => {
+                        let msg = info
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| format!("turn ended: {}", status_label(other)));
+                        self.toast(NoticeLevel::Error, msg);
+                    }
+                }
+            }
+            EventPayload::ItemStarted { item } => {
+                self.activity_for_item(&item, true);
+                let id = item.id.clone();
+                if !self.session.items.iter().any(|i| i.id == id) {
+                    self.session.items.push(item);
+                } else if let Some(pos) = self.session.items.iter().position(|i| i.id == id) {
+                    self.session.items[pos] = self.session.items[pos].clone();
+                }
+                self.bump_rev(&id);
+                if !self.scroll.follow {
+                    self.scroll.new_output = true;
+                }
+            }
+            EventPayload::ItemDelta { item_id, delta } => {
+                if let Some(item) = self.session.items.iter_mut().find(|i| i.id == item_id) {
+                    match (&delta, &mut item.kind) {
+                        (ItemDelta::Text { delta }, ItemKind::AgentMessage { text }) => {
+                            text.push_str(delta);
+                            self.activity = "Writing".into();
+                        }
+                        (ItemDelta::Thinking { delta }, ItemKind::Reasoning { text, .. }) => {
+                            text.push_str(delta);
+                            if !self.running {
+                                self.activity = "Thinking".into();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.bump_rev(&item_id);
+                if !self.scroll.follow {
+                    self.scroll.new_output = true;
+                }
+            }
+            EventPayload::ItemProgress { item_id, message } => {
+                if let Some(item) = self.session.items.iter_mut().find(|i| i.id == item_id)
+                    && let ItemKind::ToolCall { progress, .. } = &mut item.kind
+                {
+                    *progress = Some(message);
+                }
+                self.bump_rev(&item_id);
+            }
+            EventPayload::ItemCompleted { item } => {
+                self.activity_for_item(&item, false);
+                let id = item.id.clone();
+                if let Some(pos) = self.session.items.iter().position(|i| i.id == id) {
+                    self.session.items[pos] = item;
+                } else {
+                    self.session.items.push(item);
+                }
+                self.bump_rev(&id);
+                if !self.scroll.follow {
+                    self.scroll.new_output = true;
+                }
+            }
+            EventPayload::QueueUpdated { queue } => {
+                self.session.queue = queue;
+                if let Some(Overlay::Queue(modal)) = self.overlay.as_mut() {
+                    let mut items = Vec::new();
+                    for q in &self.session.queue.steering {
+                        items.push(QueueEntry {
+                            queue_id: q.id.clone(),
+                            kind: "steer",
+                            text: q.text.clone(),
+                        });
+                    }
+                    for q in &self.session.queue.followups {
+                        items.push(QueueEntry {
+                            queue_id: q.id.clone(),
+                            kind: "queued",
+                            text: q.text.clone(),
+                        });
+                    }
+                    let was_empty = items.is_empty();
+                    modal.items = items;
+                    if modal.selected >= modal.items.len() {
+                        modal.selected = modal.items.len().saturating_sub(1);
+                    }
+                    if was_empty {
+                        self.overlay = None;
+                        self.present_next_modal();
+                    }
+                }
+            }
+            EventPayload::ApprovalRequested { request } => {
+                self.pending_approvals.push_back(request);
+                self.present_next_modal();
+                self.immediate = true;
+            }
+            EventPayload::ApprovalResolved {
+                request_id,
+                choice,
+                cancelled,
+            } => {
+                self.pending_approvals
+                    .retain(|r| r.request_id != request_id);
+                if let Some(Overlay::Approval(m)) = &self.overlay
+                    && m.request.request_id == request_id
+                {
+                    self.overlay = None;
+                }
+                if cancelled {
+                    self.toast(NoticeLevel::Info, "Approval cancelled");
+                } else if let Some(c) = choice
+                    && c == ApprovalChoice::Deny
+                {
+                    self.toast(NoticeLevel::Info, "Tool call denied");
+                }
+                self.present_next_modal();
+                self.immediate = true;
+            }
+            EventPayload::QuestionRequested { request } => {
+                self.pending_questions.push_back(request);
+                self.present_next_modal();
+                self.immediate = true;
+            }
+            EventPayload::QuestionResolved { request_id, .. } => {
+                self.pending_questions
+                    .retain(|r| r.request_id != request_id);
+                if let Some(Overlay::Question(m)) = &self.overlay
+                    && m.request.request_id == request_id
+                {
+                    self.overlay = None;
+                }
+                self.present_next_modal();
+                self.immediate = true;
+            }
+            EventPayload::ContextUsage { usage } => {
+                self.session.context = usage;
+            }
+            EventPayload::ModeChanged { mode } => {
+                self.session.meta.mode = mode;
+                self.toast(
+                    NoticeLevel::Info,
+                    format!(
+                        "Mode: {} — {}",
+                        Theme::mode_label(mode),
+                        Theme::mode_description(mode)
+                    ),
+                );
+            }
+            EventPayload::ModelChanged { provider, model } => {
+                self.session.meta.provider = provider.clone();
+                self.session.meta.model = model.clone();
+                self.toast(NoticeLevel::Info, format!("Model: {provider}/{model}"));
+            }
+            EventPayload::TitleChanged { title } => {
+                self.session.meta.title = title;
+            }
+            EventPayload::SessionUpdated { meta } => {
+                let items = std::mem::take(&mut self.session.items);
+                let queue = self.session.queue.clone();
+                let context = self.session.context.clone();
+                let branch = self.session.git_branch.clone();
+                let last_seq = self.session.last_seq;
+                self.session = SessionView {
+                    meta,
+                    items,
+                    queue,
+                    context,
+                    git_branch: branch,
+                    last_seq,
+                };
+            }
+            EventPayload::PlanUpdated { todos } => {
+                self.session.meta.todos = todos;
+            }
+            EventPayload::Notice { level, message } => {
+                self.toast(level, message);
+                if level != NoticeLevel::Info {
+                    self.immediate = true;
+                }
+            }
+            EventPayload::ResyncRequired { .. } => {
+                self.emit(TuiAction::LoadSnapshot {
+                    session_id: self.session_id(),
+                    switch: false,
+                });
+            }
+            EventPayload::InputSteered { .. }
+            | EventPayload::InputInjected { .. }
+            | EventPayload::TurnStatusHint { .. } => {}
+        }
+        self.dirty = true;
+    }
+
+    fn activity_for_item(&mut self, item: &Item, started: bool) {
+        if !started {
+            if self.running && matches!(item.kind, ItemKind::ToolCall { .. }) {
+                self.activity = "Thinking".into();
+            }
+            return;
+        }
+        if let ItemKind::ToolCall {
+            name, presentation, ..
+        } = &item.kind
+        {
+            let label = presentation
+                .as_ref()
+                .and_then(|p| {
+                    if p.summary.is_some() {
+                        p.summary.clone()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| name.clone());
+            self.activity = format!("Running {}", ris_protocol::truncate_chars(&label, 48));
+        }
+    }
+
+    pub fn handle_result(&mut self, result: ActionResult) {
+        match result {
+            ActionResult::Submit(res) => match res {
+                Ok(outcome) => match outcome.result {
+                    SubmitResult::Started | SubmitResult::Steered | SubmitResult::Queued => {
+                        self.pending_submit_text = None;
+                    }
+                    SubmitResult::Rejected => {
+                        let reason = outcome
+                            .reason
+                            .unwrap_or_else(|| "submission rejected".into());
+                        self.restore_pending_submit();
+                        self.toast(NoticeLevel::Warn, reason);
+                    }
+                },
+                Err(e) => {
+                    self.restore_pending_submit();
+                    self.toast(NoticeLevel::Error, format!("Submit failed: {e}"));
+                    if !self.running {
+                        self.activity.clear();
+                    }
+                }
+            },
+            ActionResult::Snapshot { snapshot, switch } => {
+                self.apply_snapshot(*snapshot, switch);
+            }
+            ActionResult::Sessions(res) => match res {
+                Ok(list) => {
+                    self.sessions = list;
+                    if let Some(Overlay::Sessions(p)) = &mut self.overlay {
+                        let items: Vec<(String, SessionSummary)> = self
+                            .sessions
+                            .iter()
+                            .map(|s| {
+                                (
+                                    format!(
+                                        "{} {} {} {} {}",
+                                        s.title,
+                                        s.cwd,
+                                        s.provider,
+                                        s.model,
+                                        s.id.short()
+                                    ),
+                                    s.clone(),
+                                )
+                            })
+                            .collect();
+                        p.set_items(items);
+                    }
+                }
+                Err(e) => self.toast(NoticeLevel::Error, format!("Could not list sessions: {e}")),
+            },
+            ActionResult::Models(res) => match res {
+                Ok(resp) => {
+                    self.models = flatten_models(&resp);
+                    if let Some(Overlay::Models(p)) = &mut self.overlay {
+                        let items: Vec<(String, ModelChoice)> = self
+                            .models
+                            .iter()
+                            .map(|m| {
+                                (
+                                    format!(
+                                        "{} {} {}k",
+                                        m.label(),
+                                        m.model.display_name.as_deref().unwrap_or(""),
+                                        m.model.context_window / 1000
+                                    ),
+                                    m.clone(),
+                                )
+                            })
+                            .collect();
+                        p.set_items(items);
+                    }
+                }
+                Err(e) => self.toast(NoticeLevel::Error, format!("Could not list models: {e}")),
+            },
+            ActionResult::Unit(label, res) => {
+                if let Err(e) = res {
+                    let prefix = label.unwrap_or_else(|| "Action failed".into());
+                    self.toast(NoticeLevel::Error, format!("{prefix}: {e}"));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn restore_pending_submit(&mut self) {
+        if let Some(text) = self.pending_submit_text.take()
+            && self.input.is_empty()
+        {
+            self.input.set_text(text);
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: SessionSnapshot, switch: bool) {
+        let same_session = snap.meta.id == self.session.meta.id;
+        let new_view = SessionView::from_snapshot(snap.clone());
+        if switch || !same_session {
+            self.session = new_view;
+            self.input.clear();
+            self.overlay = None;
+            self.pending_approvals.clear();
+            self.pending_questions.clear();
+            self.pending_submit_text = None;
+            self.slash_selected = 0;
+            self.scroll = ScrollState::default();
+            self.toast = None;
+            self.running = snap.running;
+            self.turn_started_at = if snap.running {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            self.activity = if snap.running {
+                "Working…".into()
+            } else {
+                String::new()
+            };
+            self.rebuild_revs();
+            self.pending_approvals = snap.pending.approvals.into_iter().collect();
+            self.pending_questions = snap.pending.questions.into_iter().collect();
+            self.present_next_modal();
+            let id = self.session.meta.id.clone();
+            let after = self.session.last_seq;
+            self.emit(TuiAction::Subscribe {
+                session_id: id,
+                after_seq: after,
+            });
+        } else {
+            self.session = new_view;
+            self.pending_approvals = snap.pending.approvals.into_iter().collect();
+            self.pending_questions = snap.pending.questions.into_iter().collect();
+            if matches!(
+                self.overlay,
+                Some(Overlay::Approval(_)) | Some(Overlay::Question(_))
+            ) {
+                self.overlay = None;
+            }
+            self.present_next_modal();
+            self.running = snap.running;
+            if self.running && self.turn_started_at.is_none() {
+                self.turn_started_at = Some(Instant::now());
+            }
+            if !self.running {
+                self.turn_started_at = None;
+                self.activity.clear();
+            }
+            self.scroll = ScrollState::default();
+            self.rebuild_revs();
+            // Re-subscribe from the snapshot cursor: the old stream may have
+            // been closed by a resync signal or a server-side gap.
+            let id = self.session.meta.id.clone();
+            let after = self.session.last_seq;
+            self.emit(TuiAction::Subscribe {
+                session_id: id,
+                after_seq: after,
+            });
+        }
+        self.dirty = true;
+        self.immediate = true;
+    }
+}
+
+impl SessionView {
+    fn from_snapshot_placeholder() -> Self {
+        let now = now_ms();
+        Self {
+            meta: SessionMeta {
+                id: SessionId::new(),
+                title: String::new(),
+                cwd: String::new(),
+                created_at: now,
+                updated_at: now,
+                parent: None,
+                provider: String::new(),
+                model: String::new(),
+                mode: PermissionMode::Default,
+                leaf: None,
+                todos: Vec::new(),
+                usage: Usage::default(),
+                cost_usd: 0.0,
+            },
+            items: Vec::new(),
+            queue: QueueState::default(),
+            context: ContextUsage::default(),
+            git_branch: None,
+            last_seq: 0,
+        }
+    }
+}
+
+fn flatten_models(resp: &ModelsResponse) -> Vec<ModelChoice> {
+    let mut out = Vec::new();
+    for p in &resp.providers {
+        for m in &p.models {
+            out.push(ModelChoice {
+                provider: p.id.clone(),
+                model: m.clone(),
+            });
+        }
+    }
+    out
+}
+
+fn status_label(s: TurnStatus) -> &'static str {
+    match s {
+        TurnStatus::Completed => "completed",
+        TurnStatus::Cancelled => "cancelled",
+        TurnStatus::Failed => "failed",
+        TurnStatus::MaxSteps => "max steps reached",
+        TurnStatus::BudgetExceeded => "token budget exceeded",
+    }
+}
+
+pub fn help_modal() -> InfoModal {
+    let mut lines = vec![
+        "## Keys".to_string(),
+        "Enter            send; while running: steer at the next step boundary".into(),
+        "Tab              while running: queue a follow-up; while idle: complete /command".into(),
+        "Shift+Enter/Ctrl+J  newline".into(),
+        "Esc              close overlay; while running: cancel the turn".into(),
+        "Ctrl+C           cancel turn / clear input / press twice to exit".into(),
+        "Ctrl+P           command palette".into(),
+        "Shift+Tab        cycle mode Default → Accept edits → Plan → Yolo".into(),
+        "Ctrl+O           expand/collapse tool output and diffs".into(),
+        "Ctrl+T           expand/collapse thinking".into(),
+        "Ctrl+B           toggle sidebar".into(),
+        "Ctrl+R           search input history".into(),
+        "PgUp/PgDn, Shift+↑↓, wheel   scroll transcript".into(),
+        "F1               this help".into(),
+        "".into(),
+        "## Slash commands".into(),
+    ];
+    for c in COMMANDS {
+        let args = if c.args.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", c.args)
+        };
+        lines.push(format!("/{}{:<16} {}", c.name, args, c.description));
+    }
+    lines.push("".into());
+    lines.push("## Approval modal".into());
+    lines.push(
+        "1 / y  allow once · 2 / s  allow this exact call for the session · 3 / n / Esc  deny"
+            .into(),
+    );
+    InfoModal {
+        title: "Help".into(),
+        lines,
+        scroll: 0,
+    }
+}

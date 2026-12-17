@@ -1,0 +1,1728 @@
+//! The turn engine: explicit step loop, streaming inference, tool batches,
+//! approvals, cancellation invariants, compaction and subagents.
+
+use crate::compaction::compact_session;
+use crate::context::build_messages;
+use crate::policy::{Decision, call_signature};
+use crate::prompt::{PromptContext, assemble_system_prompt};
+use crate::shared::*;
+use crate::tools::{
+    ProgressFn, SubagentRequest, Tool, ToolContext, ToolError, ToolHost, ToolOutcome,
+};
+use async_trait::async_trait;
+use futures::StreamExt;
+use ris_protocol::*;
+use ris_provider::{ModelStream, ProviderError};
+use ris_skills::assemble_instructions;
+use ris_store::{active_path, sha256_hex};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+const MAX_INFER_ATTEMPTS: u32 = 4;
+const MAX_STOP_HOOK_BLOCKS: u32 = 8;
+
+#[derive(Clone, Debug)]
+pub struct TurnReport {
+    pub status: TurnStatus,
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub error: Option<String>,
+    pub final_text: Option<String>,
+    pub context: Option<ContextUsage>,
+}
+
+impl TurnReport {
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            status: TurnStatus::Failed,
+            usage: Usage::default(),
+            cost_usd: 0.0,
+            error: Some(message.into()),
+            final_text: None,
+            context: None,
+        }
+    }
+}
+
+struct PreparedStep {
+    meta: SessionMeta,
+    info: ModelInfo,
+    system: Vec<String>,
+    messages: Vec<Message>,
+}
+
+fn build_report(
+    shared: &Arc<SharedSession>,
+    status: TurnStatus,
+    usage: Usage,
+    cost_usd: f64,
+    error: Option<String>,
+    final_text: Option<String>,
+) -> TurnReport {
+    let st = shared.state.lock().unwrap();
+    let mut ctx = st.context.clone();
+    ctx.cost_usd = st.meta.cost_usd + cost_usd;
+    TurnReport {
+        status,
+        usage,
+        cost_usd,
+        error,
+        final_text,
+        context: Some(ctx),
+    }
+}
+
+async fn emit_error_item(
+    shared: &Arc<SharedSession>,
+    turn_id: &TurnId,
+    status: ItemStatus,
+    message: &str,
+) -> Item {
+    let item = Item::new(
+        ItemKind::Error {
+            message: message.to_string(),
+        },
+        Some(turn_id.clone()),
+    );
+    shared.item_started(&item);
+    shared.finish_item(item.finish(status)).await
+}
+
+async fn emit_user_item(
+    shared: &Arc<SharedSession>,
+    turn_id: &TurnId,
+    text: String,
+    images: Vec<InputImage>,
+) -> Item {
+    let item = Item::new(
+        ItemKind::UserMessage { text, images },
+        Some(turn_id.clone()),
+    )
+    .finish(ItemStatus::Completed);
+    shared.item_started(&item);
+    shared.finish_item(item).await
+}
+
+fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String]) -> Vec<String> {
+    let instructions = assemble_instructions(&shared.instructions, 32 * 1024);
+    let catalog = shared.skills.catalog_prompt();
+    let workspace = std::path::PathBuf::from(&meta.cwd);
+    let ctx = PromptContext {
+        workspace: &workspace,
+        cwd: &workspace,
+        mode: meta.mode,
+        instructions: &instructions,
+        skills_catalog: &catalog,
+        git_branch: shared.git_branch.as_deref(),
+        extra_sections: extra,
+    };
+    assemble_system_prompt(&ctx)
+}
+
+fn max_output_for(shared: &SharedSession, info: &ModelInfo) -> u32 {
+    let wanted = shared
+        .inner
+        .config
+        .model
+        .max_output_tokens
+        .or_else(|| {
+            shared
+                .inner
+                .config
+                .providers
+                .get(&shared.inner.config.model.provider)
+                .and_then(|p| {
+                    if p.max_output_tokens > 0 {
+                        Some(p.max_output_tokens)
+                    } else {
+                        None
+                    }
+                })
+        })
+        .unwrap_or(16_384);
+    wanted.min(info.max_output_tokens.max(256))
+}
+
+fn backoff_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+    if let Some(ms) = retry_after_ms {
+        return Duration::from_millis(ms.clamp(50, 10_000));
+    }
+    let base = 100u64.saturating_mul(1u64 << (attempt.saturating_sub(1)).min(4));
+    Duration::from_millis(base.min(2_000))
+}
+
+// ---------------------------------------------------------------------------
+// Main turn entry point
+// ---------------------------------------------------------------------------
+
+pub async fn run_turn(
+    shared: Arc<SharedSession>,
+    control: TurnControl,
+    text: String,
+    images: Vec<InputImage>,
+) -> TurnReport {
+    let report = run_turn_inner(shared.clone(), control.clone(), text, images).await;
+    control.cancel_brokers();
+    report
+}
+
+async fn run_turn_inner(
+    shared: Arc<SharedSession>,
+    control: TurnControl,
+    text: String,
+    images: Vec<InputImage>,
+) -> TurnReport {
+    let turn_id = control.turn_id.clone();
+    let mut extra_sections: Vec<String> = Vec::new();
+    if let Some(note) = &control.system_note {
+        extra_sections.push(note.clone());
+    }
+
+    // user_prompt_submit hook (can block before persistence).
+    let hook = shared
+        .hooks
+        .run(
+            "user_prompt_submit",
+            &shared.session_id(),
+            json!({"prompt": text, "turn_id": turn_id.0}),
+        )
+        .await;
+    if let Some(w) = &hook.warning {
+        shared.emit(
+            Some(turn_id.clone()),
+            EventPayload::Notice {
+                level: NoticeLevel::Warn,
+                message: w.clone(),
+            },
+        );
+    }
+    if hook.blocked {
+        let reason = hook
+            .reason
+            .unwrap_or_else(|| "blocked by user_prompt_submit hook".into());
+        let msg = format!("Prompt blocked by hook: {reason}");
+        emit_error_item(&shared, &turn_id, ItemStatus::Denied, &msg).await;
+        return build_report(
+            &shared,
+            TurnStatus::Failed,
+            Usage::default(),
+            0.0,
+            Some(msg),
+            None,
+        );
+    }
+    if let Some(ctx) = hook.additional_context {
+        extra_sections.push(format!("Hook context from user_prompt_submit:\n{ctx}"));
+    }
+
+    emit_user_item(&shared, &turn_id, text, images).await;
+
+    let mut step_no = 0u32;
+    let mut total_usage = Usage::default();
+    let mut cost_usd = 0.0f64;
+    let mut final_text: Option<String> = None;
+    let mut compact_failures = 0u32;
+    let mut emergency_compactions = 0u32;
+    let mut stop_blocks = 0u32;
+    let max_steps = shared.inner.config.agent.max_steps;
+
+    loop {
+        if control.cancel.is_cancelled() {
+            return build_report(
+                &shared,
+                TurnStatus::Cancelled,
+                total_usage,
+                cost_usd,
+                None,
+                final_text,
+            );
+        }
+
+        // Inject any pending steering at this step boundary.
+        let steers = shared.take_steering(&control.steering);
+        for q in steers {
+            let item = emit_user_item(&shared, &turn_id, q.text, q.images).await;
+            shared.emit(
+                Some(turn_id.clone()),
+                EventPayload::InputInjected { item_id: item.id },
+            );
+        }
+
+        if step_no >= max_steps {
+            let msg = format!(
+                "Reached the maximum of {max_steps} steps for this turn. The task may be incomplete; send a follow-up to continue or raise `agent.max_steps`."
+            );
+            emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+            return build_report(
+                &shared,
+                TurnStatus::MaxSteps,
+                total_usage,
+                cost_usd,
+                Some(msg),
+                final_text,
+            );
+        }
+
+        // ---- Prepare step: snapshot model/tools/policy, compact if needed ----
+        let prepared: PreparedStep = {
+            let mut tries = 0u32;
+            loop {
+                tries += 1;
+                let (entries, meta, reported, from_provider) = {
+                    let st = shared.state.lock().unwrap();
+                    (
+                        st.entries.clone(),
+                        st.meta.clone(),
+                        st.reported_context_tokens,
+                        st.context_from_provider,
+                    )
+                };
+                if shared.inner.providers.get(&meta.provider).is_none() {
+                    let msg = format!("provider `{}` is not available", meta.provider);
+                    emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+                    return build_report(
+                        &shared,
+                        TurnStatus::Failed,
+                        total_usage,
+                        cost_usd,
+                        Some(msg),
+                        final_text,
+                    );
+                }
+                let info = match shared.inner.config.resolve_model(
+                    &shared.inner.providers,
+                    &meta.provider,
+                    &meta.model,
+                ) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        let msg = format!("model resolution failed: {e}");
+                        emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+                        return build_report(
+                            &shared,
+                            TurnStatus::Failed,
+                            total_usage,
+                            cost_usd,
+                            Some(msg),
+                            final_text,
+                        );
+                    }
+                };
+                let messages = {
+                    let path = active_path(&entries, meta.leaf.as_ref());
+                    build_messages(&path)
+                };
+                let system = assemble_system(&shared, &meta, &extra_sections);
+                let estimate = estimate_tokens_messages(&system, &messages);
+                let used = if from_provider && reported > 0 {
+                    reported
+                } else {
+                    estimate
+                };
+                let window = info.context_window.max(1) as u64;
+                let threshold = shared.inner.config.agent.compact_threshold;
+                let over = (used as f64) > (window as f64 * threshold);
+                if over
+                    && shared.inner.config.agent.auto_compact
+                    && compact_failures < 2
+                    && tries <= 4
+                {
+                    match compact_session(&shared, Some(turn_id.clone()), false).await {
+                        Ok(Some(_)) => {
+                            compact_failures = 0;
+                            continue;
+                        }
+                        Ok(None) => {
+                            compact_failures = 2;
+                        }
+                        Err(e) => {
+                            compact_failures += 1;
+                            shared.emit(
+                                Some(turn_id.clone()),
+                                EventPayload::Notice {
+                                    level: NoticeLevel::Warn,
+                                    message: format!("Automatic compaction failed: {e}"),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
+                if (used as f64) > (window as f64 * 0.98) && compact_failures >= 2 {
+                    let msg = format!(
+                        "Context window exhausted (~{used} of {window} tokens) and compaction did not reduce it. Start a new session or switch to a larger-context model."
+                    );
+                    emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+                    return build_report(
+                        &shared,
+                        TurnStatus::Failed,
+                        total_usage,
+                        cost_usd,
+                        Some(msg),
+                        final_text,
+                    );
+                }
+                break PreparedStep {
+                    meta,
+                    info,
+                    system,
+                    messages,
+                };
+            }
+        };
+
+        let request = ModelRequest {
+            model: prepared.meta.model.clone(),
+            system: prepared.system.clone(),
+            messages: prepared.messages.clone(),
+            tools: shared.inner.tools.specs(),
+            max_output_tokens: max_output_for(&shared, &prepared.info),
+        };
+        control.emit_progress(&format!(
+            "thinking with {}/{}",
+            prepared.meta.provider, prepared.meta.model
+        ));
+
+        let outcome = infer_step(&shared, &control, &request).await;
+
+        // Accounting + context usage.
+        total_usage += outcome.usage;
+        let step_cost = prepared.info.cost_usd(&outcome.usage);
+        cost_usd += step_cost;
+        let reported_ctx = outcome.usage.context_tokens() + outcome.usage.output_tokens;
+        let est_ctx = estimate_tokens_messages(&prepared.system, &prepared.messages)
+            + estimate_tokens_text(&outcome.text);
+        let (used_ctx, estimated) = if outcome.usage.context_tokens() > 0 {
+            (reported_ctx, false)
+        } else {
+            (est_ctx, true)
+        };
+        {
+            let mut st = shared.state.lock().unwrap();
+            let cost = st.meta.cost_usd + cost_usd;
+            let ctx = ContextUsage {
+                used_tokens: used_ctx,
+                context_window: prepared.info.context_window.max(1),
+                last_input_tokens: outcome.usage.input_tokens,
+                last_output_tokens: outcome.usage.output_tokens,
+                cache_read_tokens: outcome.usage.cache_read_tokens,
+                estimated,
+                cost_usd: cost,
+            };
+            st.reported_context_tokens = used_ctx;
+            st.context_from_provider = !estimated;
+            st.context = ctx.clone();
+            drop(st);
+            shared.emit(
+                Some(turn_id.clone()),
+                EventPayload::ContextUsage { usage: ctx },
+            );
+        }
+
+        match outcome.status {
+            InferStatus::Cancelled => {
+                return build_report(
+                    &shared,
+                    TurnStatus::Cancelled,
+                    total_usage,
+                    cost_usd,
+                    None,
+                    final_text,
+                );
+            }
+            InferStatus::ContextOverflow => {
+                if shared.inner.config.agent.auto_compact && emergency_compactions == 0 {
+                    emergency_compactions += 1;
+                    match compact_session(&shared, Some(turn_id.clone()), false).await {
+                        Ok(Some(_)) => {
+                            compact_failures = 0;
+                            step_no += 1;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            shared.emit(
+                                Some(turn_id.clone()),
+                                EventPayload::Notice {
+                                    level: NoticeLevel::Warn,
+                                    message: format!("Emergency compaction failed: {e}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                let msg = "The model reported that the context length was exceeded, and compaction could not recover it.".to_string();
+                emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+                return build_report(
+                    &shared,
+                    TurnStatus::Failed,
+                    total_usage,
+                    cost_usd,
+                    Some(msg),
+                    final_text,
+                );
+            }
+            InferStatus::Error(e) => {
+                let msg = format!("Provider error: {e}");
+                emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+                return build_report(
+                    &shared,
+                    TurnStatus::Failed,
+                    total_usage,
+                    cost_usd,
+                    Some(msg),
+                    final_text,
+                );
+            }
+            InferStatus::Ok => {}
+        }
+
+        if !outcome.text.trim().is_empty() {
+            final_text = Some(outcome.text.clone());
+        }
+        let stop_reason = outcome.stop_reason.unwrap_or(StopReason::EndTurn);
+        if stop_reason == StopReason::MaxTokens {
+            let msg = "Response was truncated at the maximum output token limit; partial output was kept. Send a follow-up like \"continue\" to finish.".to_string();
+            emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+            return build_report(
+                &shared,
+                TurnStatus::Failed,
+                total_usage,
+                cost_usd,
+                Some(msg),
+                final_text,
+            );
+        }
+        if stop_reason == StopReason::Refusal {
+            let msg = "The model refused to complete this request.".to_string();
+            emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+            return build_report(
+                &shared,
+                TurnStatus::Failed,
+                total_usage,
+                cost_usd,
+                Some(msg),
+                final_text,
+            );
+        }
+        let budget = shared.inner.config.agent.max_turn_tokens;
+        if budget > 0 && (total_usage.context_tokens() + total_usage.output_tokens) > budget {
+            let msg = format!("Turn token budget exceeded ({budget} tokens).");
+            emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+            return build_report(
+                &shared,
+                TurnStatus::BudgetExceeded,
+                total_usage,
+                cost_usd,
+                Some(msg),
+                final_text,
+            );
+        }
+
+        if !outcome.tool_calls.is_empty() {
+            control.emit_progress(&format!(
+                "running {} tool call(s)",
+                outcome.tool_calls.len()
+            ));
+            let batch =
+                execute_tool_batch(&shared, &control, prepared.meta.mode, outcome.tool_calls).await;
+            extra_sections.extend(batch.hook_contexts);
+            step_no += 1;
+            if batch.cancelled || control.cancel.is_cancelled() {
+                return build_report(
+                    &shared,
+                    TurnStatus::Cancelled,
+                    total_usage,
+                    cost_usd,
+                    None,
+                    final_text,
+                );
+            }
+            continue;
+        }
+
+        // No tool calls: if steering arrived during the stream, handle it in a new step.
+        if shared.has_steering(&control.steering) {
+            step_no += 1;
+            continue;
+        }
+
+        // Stop hook: may block completion and inject feedback.
+        if shared.hooks.count("stop") > 0 && stop_blocks < MAX_STOP_HOOK_BLOCKS {
+            let h = shared
+                .hooks
+                .run(
+                    "stop",
+                    &shared.session_id(),
+                    json!({
+                        "turn_id": turn_id.0,
+                        "last_assistant_message": outcome.text,
+                        "stop_hook_active": stop_blocks > 0,
+                    }),
+                )
+                .await;
+            if let Some(w) = h.warning {
+                shared.emit(
+                    Some(turn_id.clone()),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Warn,
+                        message: w,
+                    },
+                );
+            }
+            if let Some(ctx) = h.additional_context {
+                extra_sections.push(format!("Hook context from stop:\n{ctx}"));
+            }
+            if h.blocked {
+                stop_blocks += 1;
+                let reason = h
+                    .reason
+                    .unwrap_or_else(|| "Stop hook requested additional work.".into());
+                let feedback = format!("[Stop hook feedback]\n{reason}");
+                emit_user_item(&shared, &turn_id, feedback, Vec::new()).await;
+                step_no += 1;
+                continue;
+            }
+        }
+        return build_report(
+            &shared,
+            TurnStatus::Completed,
+            total_usage,
+            cost_usd,
+            None,
+            final_text,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inference
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct InferredToolCall {
+    id: CallId,
+    name: String,
+    arguments: Value,
+    #[allow(dead_code)]
+    raw_arguments: String,
+}
+
+enum InferStatus {
+    Ok,
+    Cancelled,
+    Error(String),
+    ContextOverflow,
+}
+
+struct InferenceOutcome {
+    status: InferStatus,
+    text: String,
+    tool_calls: Vec<InferredToolCall>,
+    usage: Usage,
+    stop_reason: Option<StopReason>,
+}
+
+impl InferenceOutcome {
+    fn cancelled(usage: Usage, text: String, stop_reason: Option<StopReason>) -> Self {
+        Self {
+            status: InferStatus::Cancelled,
+            text,
+            tool_calls: Vec::new(),
+            usage,
+            stop_reason,
+        }
+    }
+    fn error(msg: impl Into<String>, usage: Usage, text: String) -> Self {
+        Self {
+            status: InferStatus::Error(msg.into()),
+            text,
+            tool_calls: Vec::new(),
+            usage,
+            stop_reason: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolAcc {
+    id: String,
+    name: String,
+    raw: String,
+    arguments: Option<Value>,
+    completed: bool,
+}
+
+async fn finalize_reasoning(shared: &Arc<SharedSession>, item: Item) -> Item {
+    let mut item = item;
+    if let ItemKind::Reasoning { duration_ms, .. } = &mut item.kind {
+        *duration_ms = Some((now_ms() - item.created_at).max(0) as u64);
+    }
+    shared.finish_item(item).await
+}
+
+async fn infer_step(
+    shared: &Arc<SharedSession>,
+    control: &TurnControl,
+    request: &ModelRequest,
+) -> InferenceOutcome {
+    let turn_id = control.turn_id.clone();
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        if control.cancel.is_cancelled() {
+            return InferenceOutcome::cancelled(Usage::default(), String::new(), None);
+        }
+        let stream_res = control.provider_stream(shared, request).await;
+        let mut stream: ModelStream = match stream_res {
+            Ok(s) => s,
+            Err(e) => {
+                if e.is_context_length() {
+                    return InferenceOutcome {
+                        status: InferStatus::ContextOverflow,
+                        text: String::new(),
+                        tool_calls: vec![],
+                        usage: Usage::default(),
+                        stop_reason: None,
+                    };
+                }
+                if e.is_retryable() && attempt < MAX_INFER_ATTEMPTS {
+                    shared.emit(
+                        Some(turn_id.clone()),
+                        EventPayload::Notice {
+                            level: NoticeLevel::Warn,
+                            message: format!(
+                                "{e}; retrying (attempt {}/{MAX_INFER_ATTEMPTS})",
+                                attempt + 1
+                            ),
+                        },
+                    );
+                    tokio::time::sleep(backoff_delay(attempt, e.retry_after_ms())).await;
+                    continue;
+                }
+                return InferenceOutcome::error(e.to_string(), Usage::default(), String::new());
+            }
+        };
+
+        let mut thinking_item: Option<Item> = None;
+        let mut text_item: Option<Item> = None;
+        let mut text = String::new();
+        let mut tool_acc: BTreeMap<u32, ToolAcc> = BTreeMap::new();
+        let mut usage = Usage::default();
+        let mut stop_reason: Option<StopReason> = None;
+        let mut visible = false;
+        let mut finished = false;
+        let mut cancelled = false;
+        let mut stream_err: Option<ProviderError> = None;
+
+        'stream: loop {
+            let next = tokio::select! {
+                biased;
+                _ = control.cancel.cancelled() => { cancelled = true; break 'stream; }
+                n = stream.next() => n,
+            };
+            match next {
+                Some(Ok(ev)) => match ev {
+                    StreamEvent::MessageStart { .. } => {}
+                    StreamEvent::ThinkingDelta { text: t } => {
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if thinking_item.is_none() {
+                            let item = Item::new(
+                                ItemKind::Reasoning {
+                                    text: String::new(),
+                                    signature: None,
+                                    redacted: None,
+                                    model: Some(request.model.clone()),
+                                    duration_ms: None,
+                                },
+                                Some(turn_id.clone()),
+                            );
+                            shared.item_started(&item);
+                            thinking_item = Some(item);
+                        }
+                        let id = thinking_item.as_ref().unwrap().id.clone();
+                        if let Some(ItemKind::Reasoning { text: acc, .. }) =
+                            thinking_item.as_mut().map(|i| &mut i.kind)
+                        {
+                            acc.push_str(&t);
+                        }
+                        shared.item_delta(
+                            &id,
+                            ItemDelta::Thinking { delta: t },
+                            Some(turn_id.clone()),
+                        );
+                        visible = true;
+                    }
+                    StreamEvent::ThinkingCompleted {
+                        index: _,
+                        text: completed_text,
+                        signature,
+                        redacted,
+                    } => {
+                        if thinking_item.is_none() {
+                            let item = Item::new(
+                                ItemKind::Reasoning {
+                                    text: String::new(),
+                                    signature: None,
+                                    redacted: None,
+                                    model: Some(request.model.clone()),
+                                    duration_ms: None,
+                                },
+                                Some(turn_id.clone()),
+                            );
+                            shared.item_started(&item);
+                            thinking_item = Some(item);
+                        }
+                        let mut item = thinking_item.take().unwrap();
+                        let current_len = match &item.kind {
+                            ItemKind::Reasoning { text: acc, .. } => acc.chars().count(),
+                            _ => 0,
+                        };
+                        if current_len == 0 && !completed_text.is_empty() {
+                            shared.item_delta(
+                                &item.id,
+                                ItemDelta::Thinking {
+                                    delta: completed_text.clone(),
+                                },
+                                Some(turn_id.clone()),
+                            );
+                        }
+                        item.kind = ItemKind::Reasoning {
+                            text: completed_text,
+                            signature,
+                            redacted,
+                            model: Some(request.model.clone()),
+                            duration_ms: None,
+                        };
+                        let _ = finalize_reasoning(shared, item).await;
+                        visible = true;
+                    }
+                    StreamEvent::TextDelta { text: t } => {
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if text_item.is_none() {
+                            let item = Item::new(
+                                ItemKind::AgentMessage {
+                                    text: String::new(),
+                                },
+                                Some(turn_id.clone()),
+                            );
+                            shared.item_started(&item);
+                            text_item = Some(item);
+                        }
+                        let id = text_item.as_ref().unwrap().id.clone();
+                        text.push_str(&t);
+                        if let Some(ItemKind::AgentMessage { text: acc }) =
+                            text_item.as_mut().map(|i| &mut i.kind)
+                        {
+                            acc.push_str(&t);
+                        }
+                        shared.item_delta(&id, ItemDelta::Text { delta: t }, Some(turn_id.clone()));
+                        visible = true;
+                    }
+                    StreamEvent::ToolCallStarted { index, id, name } => {
+                        let acc = tool_acc.entry(index).or_default();
+                        if !id.is_empty() {
+                            acc.id = id;
+                        }
+                        if !name.is_empty() {
+                            acc.name = name;
+                        }
+                    }
+                    StreamEvent::ToolCallDelta { index, delta } => {
+                        tool_acc.entry(index).or_default().raw.push_str(&delta);
+                    }
+                    StreamEvent::ToolCallCompleted {
+                        index,
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        let acc = tool_acc.entry(index).or_default();
+                        acc.id = id;
+                        acc.name = name;
+                        acc.arguments = Some(arguments);
+                        acc.completed = true;
+                    }
+                    StreamEvent::Usage { usage: u } => {
+                        usage = u;
+                    }
+                    StreamEvent::Finished { stop_reason: sr } => {
+                        stop_reason = Some(sr);
+                        finished = true;
+                        break 'stream;
+                    }
+                },
+                Some(Err(e)) => {
+                    stream_err = Some(e);
+                    break 'stream;
+                }
+                None => break 'stream,
+            }
+        }
+
+        // Finalize any partial reasoning/text items (also covers cancel and errors).
+        if let Some(item) = thinking_item.take() {
+            let _ = finalize_reasoning(shared, item).await;
+        }
+        if let Some(item) = text_item.take() {
+            let _ = shared.finish_item(item).await;
+        }
+
+        if cancelled {
+            return InferenceOutcome::cancelled(usage, text, stop_reason);
+        }
+        if let Some(e) = stream_err {
+            if e.is_context_length() {
+                return InferenceOutcome {
+                    status: InferStatus::ContextOverflow,
+                    text,
+                    tool_calls: vec![],
+                    usage,
+                    stop_reason,
+                };
+            }
+            if !visible && e.is_retryable() && attempt < MAX_INFER_ATTEMPTS {
+                shared.emit(
+                    Some(turn_id.clone()),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Warn,
+                        message: format!(
+                            "{e}; retrying (attempt {}/{MAX_INFER_ATTEMPTS})",
+                            attempt + 1
+                        ),
+                    },
+                );
+                tokio::time::sleep(backoff_delay(attempt, e.retry_after_ms())).await;
+                continue;
+            }
+            return InferenceOutcome::error(e.to_string(), usage, text);
+        }
+        if !finished {
+            if !visible && tool_acc.is_empty() && attempt < MAX_INFER_ATTEMPTS {
+                shared.emit(Some(turn_id.clone()), EventPayload::Notice {
+                        level: NoticeLevel::Warn,
+                        message: format!("provider stream ended early; retrying (attempt {}/{MAX_INFER_ATTEMPTS})", attempt + 1),
+                    });
+                tokio::time::sleep(backoff_delay(attempt, None)).await;
+                continue;
+            }
+            return InferenceOutcome::error("provider stream ended before completion", usage, text);
+        }
+
+        let tool_calls: Vec<InferredToolCall> = tool_acc
+            .into_iter()
+            .filter_map(|(index, acc)| {
+                if !acc.completed {
+                    return None;
+                }
+                let id = if acc.id.is_empty() {
+                    format!("call_{index}")
+                } else {
+                    acc.id
+                };
+                Some(InferredToolCall {
+                    id: CallId::from(id),
+                    name: acc.name,
+                    arguments: acc.arguments.unwrap_or(Value::Null),
+                    raw_arguments: acc.raw,
+                })
+            })
+            .collect();
+
+        return InferenceOutcome {
+            status: InferStatus::Ok,
+            text,
+            tool_calls,
+            usage,
+            stop_reason,
+        };
+    }
+}
+
+impl TurnControl {
+    async fn provider_stream(
+        &self,
+        shared: &Arc<SharedSession>,
+        request: &ModelRequest,
+    ) -> Result<ModelStream, ProviderError> {
+        let (provider_id, _) = {
+            let st = shared.state.lock().unwrap();
+            (st.meta.provider.clone(), st.meta.model.clone())
+        };
+        let provider = shared.inner.providers.get(&provider_id).ok_or_else(|| {
+            ProviderError::Unsupported(format!("provider `{provider_id}` is unavailable"))
+        })?;
+        provider.stream(request.clone()).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool execution
+// ---------------------------------------------------------------------------
+
+struct ToolBatchResult {
+    cancelled: bool,
+    hook_contexts: Vec<String>,
+}
+
+struct CallPlan {
+    call: InferredToolCall,
+    item: Item,
+    tool: Option<Arc<dyn Tool>>,
+    descriptor: Option<PermissionDescriptor>,
+    pre_error: Option<(String, ItemStatus)>,
+    sig: String,
+}
+
+struct RuntimeToolHost {
+    shared: Arc<SharedSession>,
+    control: TurnControl,
+}
+
+#[async_trait]
+impl ToolHost for RuntimeToolHost {
+    async fn set_todos(&self, todos: Vec<TodoItem>) -> Result<(), String> {
+        self.shared
+            .update_meta(|m| m.todos = todos.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.shared.emit(
+            Some(self.control.turn_id.clone()),
+            EventPayload::PlanUpdated { todos },
+        );
+        Ok(())
+    }
+
+    async fn spawn_subagent(
+        &self,
+        req: SubagentRequest,
+        progress: ProgressFn,
+        cancel: CancellationToken,
+    ) -> Result<String, String> {
+        run_subagent(
+            self.shared.clone(),
+            self.control.clone(),
+            req,
+            progress,
+            cancel,
+        )
+        .await
+    }
+
+    async fn ask_user(&self, question: String, options: Vec<String>) -> Result<String, String> {
+        self.control
+            .questions
+            .request(question, options)
+            .await
+            .ok_or_else(|| "question was cancelled or no interactive user is available".to_string())
+    }
+
+    async fn spill(&self, name: &str, data: &[u8]) -> Result<String, String> {
+        let sid = self.shared.session_id();
+        self.shared
+            .inner
+            .store
+            .write_spill(&sid, name, data)
+            .await
+            .map(|p| p.display().to_string())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn make_tool_context(
+    shared: &Arc<SharedSession>,
+    control: &TurnControl,
+    item_id: &ItemId,
+    call_id: CallId,
+) -> ToolContext {
+    let workspace = shared.workspace();
+    let progress: ProgressFn = {
+        let shared = shared.clone();
+        let item_id = item_id.clone();
+        let turn_id = control.turn_id.clone();
+        Arc::new(move |msg: &str| {
+            let clean = ris_protocol::truncate_chars(msg, 160);
+            shared.item_progress(&item_id, &clean, Some(turn_id.clone()));
+        })
+    };
+    ToolContext {
+        workspace: workspace.clone(),
+        cwd: workspace,
+        session_id: shared.session_id(),
+        call_id,
+        turn_id: control.turn_id.clone(),
+        cancel: control.cancel.clone(),
+        sandbox: shared.sandbox.clone(),
+        skills: shared.skills.clone(),
+        host: Arc::new(RuntimeToolHost {
+            shared: shared.clone(),
+            control: control.clone(),
+        }),
+        progress,
+        depth: control.depth,
+        allow_private_network: false,
+    }
+}
+
+fn tool_presentation_for_name(name: &str) -> ToolPresentation {
+    let kind = match name {
+        "read" | "ls" => ToolKind::Read,
+        "write" | "edit" => ToolKind::Edit,
+        "glob" | "grep" => ToolKind::Search,
+        "shell" => ToolKind::Exec,
+        "web_fetch" => ToolKind::Fetch,
+        "task" => ToolKind::Task,
+        "use_skill" => ToolKind::Skill,
+        "update_plan" => ToolKind::Plan,
+        n if n.starts_with("mcp__") => ToolKind::Mcp,
+        _ => ToolKind::Other,
+    };
+    ToolPresentation::new(kind, name.to_string())
+}
+
+fn synthetic_failure(name: &str, _status: ItemStatus, message: String) -> ToolOutcome {
+    let mut pres = tool_presentation_for_name(name);
+    pres.summary = Some(ris_protocol::truncate_chars(&message, 80));
+    ToolOutcome {
+        output: ToolOutput {
+            content: message,
+            is_error: true,
+            presentation: Some(pres),
+        },
+        mutations: Vec::new(),
+    }
+}
+
+async fn run_post_hook(
+    shared: &Arc<SharedSession>,
+    control: &TurnControl,
+    name: &str,
+    args: &Value,
+    output_text: &str,
+    is_error: bool,
+    contexts: &mut Vec<String>,
+) {
+    let event = if is_error {
+        "post_tool_use_failure"
+    } else {
+        "post_tool_use"
+    };
+    if shared.hooks.count(event) == 0 {
+        return;
+    }
+    let h = shared
+        .hooks
+        .run(
+            event,
+            &shared.session_id(),
+            json!({
+                "tool_name": name,
+                "tool_input": args,
+                "tool_output": ris_protocol::truncate_chars(output_text, 2000),
+                "is_error": is_error,
+                "turn_id": control.turn_id.0,
+            }),
+        )
+        .await;
+    if let Some(w) = h.warning {
+        shared.emit(
+            Some(control.turn_id.clone()),
+            EventPayload::Notice {
+                level: NoticeLevel::Warn,
+                message: w,
+            },
+        );
+    }
+    if let Some(c) = h.additional_context {
+        contexts.push(format!("Hook context from {event}:\n{c}"));
+    }
+}
+
+async fn finalize_tool_item(
+    shared: &Arc<SharedSession>,
+    mut item: Item,
+    status: ItemStatus,
+    outcome: ToolOutcome,
+    duration_ms: u64,
+) {
+    let session_id = shared.session_id();
+    let mut file_changes: Vec<FileChange> = Vec::new();
+    for m in &outcome.mutations {
+        let before_hash = m.before.as_ref().map(|b| sha256_hex(b));
+        let after_hash = m.after.as_ref().map(|b| sha256_hex(b));
+        if let (Some(h), Some(bytes)) = (&before_hash, &m.before)
+            && let Err(e) = shared.inner.store.put_blob(&session_id, h, bytes).await
+        {
+            tracing::warn!("failed to store before-blob for {}: {e}", m.path);
+        }
+        if let (Some(h), Some(bytes)) = (&after_hash, &m.after)
+            && let Err(e) = shared.inner.store.put_blob(&session_id, h, bytes).await
+        {
+            tracing::warn!("failed to store after-blob for {}: {e}", m.path);
+        }
+        file_changes.push(FileChange {
+            path: m.path.clone(),
+            before_hash,
+            after_hash,
+            added: m.added,
+            removed: m.removed,
+        });
+    }
+    let final_status = if status == ItemStatus::Failed && !outcome.output.is_error {
+        ItemStatus::Failed
+    } else {
+        status
+    };
+    if let ItemKind::ToolCall {
+        output,
+        is_error,
+        presentation,
+        duration_ms: dur,
+        file_changes: fc,
+        ..
+    } = &mut item.kind
+    {
+        *output = Some(outcome.output.content.clone());
+        *is_error = outcome.output.is_error;
+        if outcome.output.presentation.is_some() {
+            *presentation = outcome.output.presentation.clone();
+        }
+        *dur = Some(duration_ms);
+        *fc = file_changes;
+    }
+    let item = item.finish(final_status);
+    let _ = shared.finish_item(item).await;
+}
+
+async fn execute_tool_batch(
+    shared: &Arc<SharedSession>,
+    control: &TurnControl,
+    mode: PermissionMode,
+    calls: Vec<InferredToolCall>,
+) -> ToolBatchResult {
+    let turn_id = control.turn_id.clone();
+    let engine = shared.policy.with_mode(mode);
+    let mut hook_contexts: Vec<String> = Vec::new();
+    let mut plans: Vec<CallPlan> = Vec::new();
+
+    for call in calls {
+        let item = Item::new(
+            ItemKind::ToolCall {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                output: None,
+                is_error: false,
+                presentation: None,
+                progress: None,
+                duration_ms: None,
+                file_changes: Vec::new(),
+            },
+            Some(turn_id.clone()),
+        );
+        shared.item_started(&item);
+        let sig = call_signature(&call.name, &call.arguments);
+        let mut plan = CallPlan {
+            tool: shared.inner.tools.get(&call.name),
+            descriptor: None,
+            pre_error: None,
+            sig,
+            call,
+            item,
+        };
+        if plan.tool.is_none() {
+            plan.pre_error = Some((
+                format!(
+                    "Unknown tool `{}`. It was not offered in this step.",
+                    plan.call.name
+                ),
+                ItemStatus::Failed,
+            ));
+            plans.push(plan);
+            continue;
+        }
+        if plan.call.arguments.is_null() || !plan.call.arguments.is_object() {
+            plan.pre_error = Some((
+                "Invalid tool arguments: expected a JSON object. The arguments may have been truncated or malformed.".into(),
+                ItemStatus::Failed,
+            ));
+            plans.push(plan);
+            continue;
+        }
+        // pre_tool_use hook
+        if shared.hooks.count("pre_tool_use") > 0 {
+            let h = shared
+                .hooks
+                .run(
+                    "pre_tool_use",
+                    &shared.session_id(),
+                    json!({
+                        "tool_name": plan.call.name,
+                        "tool_input": plan.call.arguments,
+                        "tool_call_id": plan.call.id.0,
+                        "turn_id": turn_id.0,
+                    }),
+                )
+                .await;
+            if let Some(w) = h.warning {
+                shared.emit(
+                    Some(turn_id.clone()),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Warn,
+                        message: w,
+                    },
+                );
+            }
+            if let Some(c) = h.additional_context {
+                hook_contexts.push(format!("Hook context from pre_tool_use:\n{c}"));
+            }
+            if h.blocked {
+                let reason = h
+                    .reason
+                    .unwrap_or_else(|| "blocked by pre_tool_use hook".into());
+                plan.pre_error = Some((
+                    format!("Tool call blocked by hook: {reason}"),
+                    ItemStatus::Denied,
+                ));
+                plans.push(plan);
+                continue;
+            }
+        }
+        let tool = plan.tool.clone().unwrap();
+        let descriptor = tool.permission(&plan.call.arguments);
+        let decision = engine.evaluate(&plan.call.name, &descriptor, shared.has_grant(&plan.sig));
+        plan.descriptor = Some(descriptor);
+        if matches!(decision.decision, Decision::Deny) {
+            let p = &decision.provenance;
+            plan.pre_error = Some((
+                format!(
+                    "Denied by policy ({}): {}",
+                    p.stage,
+                    p.detail
+                        .clone()
+                        .or_else(|| p.rule.clone())
+                        .unwrap_or_else(|| "not allowed".into())
+                ),
+                ItemStatus::Denied,
+            ));
+        }
+        plans.push(plan);
+    }
+
+    let parallel_ok = plans.len() > 1
+        && plans.iter().all(|p| {
+            if p.pre_error.is_some() {
+                return false;
+            }
+            let Some(tool) = &p.tool else { return false };
+            let Some(desc) = &p.descriptor else {
+                return false;
+            };
+            if !desc.effect.is_read_only() || !tool.concurrency_safe(&p.call.arguments) {
+                return false;
+            }
+            let decision = engine.evaluate(&p.call.name, desc, shared.has_grant(&p.sig));
+            matches!(decision.decision, Decision::Allow)
+        });
+
+    if parallel_ok {
+        // All calls are read-only and policy-allowed: execute concurrently, then
+        // finalize and persist strictly in call order.
+        let futs = plans.iter().map(|p| {
+            let tool = p.tool.clone().unwrap();
+            let args = p.call.arguments.clone();
+            let ctx = make_tool_context(shared, control, &p.item.id, p.call.id.clone());
+            async move {
+                let started = Instant::now();
+                let res = tool.execute(args, &ctx).await;
+                (res, started.elapsed().as_millis() as u64)
+            }
+        });
+        let results = futures::future::join_all(futs).await;
+        let cancelled_now = control.cancel.is_cancelled();
+        for (plan, (res, duration_ms)) in plans.into_iter().zip(results) {
+            let name = plan.call.name.clone();
+            let args = plan.call.arguments.clone();
+            let (status, outcome) = if cancelled_now {
+                (
+                    ItemStatus::Cancelled,
+                    synthetic_failure(
+                        &name,
+                        ItemStatus::Cancelled,
+                        "Tool call cancelled by user.".into(),
+                    ),
+                )
+            } else {
+                match res {
+                    Ok(out) => {
+                        let st = if out.output.is_error {
+                            ItemStatus::Failed
+                        } else {
+                            ItemStatus::Completed
+                        };
+                        (st, out)
+                    }
+                    Err(ToolError::Cancelled) => (
+                        ItemStatus::Cancelled,
+                        synthetic_failure(
+                            &name,
+                            ItemStatus::Cancelled,
+                            "Tool call cancelled by user.".into(),
+                        ),
+                    ),
+                    Err(e) => (
+                        ItemStatus::Failed,
+                        synthetic_failure(&name, ItemStatus::Failed, format!("Error: {e}")),
+                    ),
+                }
+            };
+            let text = outcome.output.content.clone();
+            let is_err = outcome.output.is_error;
+            run_post_hook(
+                shared,
+                control,
+                &name,
+                &args,
+                &text,
+                is_err,
+                &mut hook_contexts,
+            )
+            .await;
+            finalize_tool_item(shared, plan.item, status, outcome, duration_ms).await;
+        }
+        return ToolBatchResult {
+            cancelled: cancelled_now,
+            hook_contexts,
+        };
+    }
+
+    // Sequential path (approvals, writes, shell, or any mixed batch).
+    let mut batch_cancelled = false;
+    for mut plan in plans {
+        if batch_cancelled || control.cancel.is_cancelled() {
+            batch_cancelled = true;
+            let name = plan.call.name.clone();
+            let outcome = synthetic_failure(
+                &name,
+                ItemStatus::Cancelled,
+                "Tool call cancelled by user.".into(),
+            );
+            finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, outcome, 0).await;
+            continue;
+        }
+        if let Some((msg, status)) = plan.pre_error.take() {
+            let name = plan.call.name.clone();
+            let args = plan.call.arguments.clone();
+            let outcome = synthetic_failure(&name, status, msg);
+            let text = outcome.output.content.clone();
+            run_post_hook(
+                shared,
+                control,
+                &name,
+                &args,
+                &text,
+                true,
+                &mut hook_contexts,
+            )
+            .await;
+            finalize_tool_item(shared, plan.item, status, outcome, 0).await;
+            continue;
+        }
+        let tool = plan.tool.clone().unwrap();
+        let descriptor = plan.descriptor.clone().unwrap();
+        // Re-evaluate at execution time so session grants added earlier in this
+        // batch are honored and policy is always the single gate.
+        let decision = engine.evaluate(&plan.call.name, &descriptor, shared.has_grant(&plan.sig));
+        let mut allowed = matches!(decision.decision, Decision::Allow);
+        if matches!(decision.decision, Decision::Deny) {
+            let p = &decision.provenance;
+            let msg = format!(
+                "Denied by policy ({}): {}",
+                p.stage,
+                p.detail
+                    .clone()
+                    .or_else(|| p.rule.clone())
+                    .unwrap_or_else(|| "not allowed".into())
+            );
+            let outcome = synthetic_failure(&plan.call.name, ItemStatus::Denied, msg);
+            let name = plan.call.name.clone();
+            let args = plan.call.arguments.clone();
+            let text = outcome.output.content.clone();
+            run_post_hook(
+                shared,
+                control,
+                &name,
+                &args,
+                &text,
+                true,
+                &mut hook_contexts,
+            )
+            .await;
+            finalize_tool_item(shared, plan.item, ItemStatus::Denied, outcome, 0).await;
+            continue;
+        }
+        if matches!(decision.decision, Decision::Ask) {
+            let outcome = control
+                .approvals
+                .request(
+                    plan.call.id.clone(),
+                    &plan.call.name,
+                    plan.call.arguments.clone(),
+                    descriptor.summary.clone(),
+                    descriptor.preview.clone(),
+                    decision.provenance.clone(),
+                )
+                .await;
+            match outcome {
+                ApprovalOutcome::Choice(ApprovalChoice::AllowOnce) => {
+                    allowed = true;
+                }
+                ApprovalOutcome::Choice(ApprovalChoice::AllowSession) => {
+                    shared.add_grant(plan.sig.clone());
+                    allowed = true;
+                }
+                ApprovalOutcome::Choice(ApprovalChoice::Deny) => {
+                    let msg = "User denied this tool call.".to_string();
+                    let name = plan.call.name.clone();
+                    let args = plan.call.arguments.clone();
+                    let out = synthetic_failure(&name, ItemStatus::Denied, msg);
+                    let text = out.output.content.clone();
+                    run_post_hook(
+                        shared,
+                        control,
+                        &name,
+                        &args,
+                        &text,
+                        true,
+                        &mut hook_contexts,
+                    )
+                    .await;
+                    finalize_tool_item(shared, plan.item, ItemStatus::Denied, out, 0).await;
+                    continue;
+                }
+                ApprovalOutcome::Cancelled => {
+                    batch_cancelled = true;
+                    let name = plan.call.name.clone();
+                    let msg = if control.cancel.is_cancelled() {
+                        "Tool call cancelled by user.".to_string()
+                    } else {
+                        "Approval was cancelled.".to_string()
+                    };
+                    let out = synthetic_failure(&name, ItemStatus::Cancelled, msg);
+                    finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, out, 0).await;
+                    continue;
+                }
+            }
+        }
+        if !allowed || control.cancel.is_cancelled() {
+            batch_cancelled = true;
+            let name = plan.call.name.clone();
+            let out = synthetic_failure(
+                &name,
+                ItemStatus::Cancelled,
+                "Tool call cancelled by user.".into(),
+            );
+            finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, out, 0).await;
+            continue;
+        }
+
+        let ctx = make_tool_context(shared, control, &plan.item.id, plan.call.id.clone());
+        let started = Instant::now();
+        let res = tool.execute(plan.call.arguments.clone(), &ctx).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let name = plan.call.name.clone();
+        let args = plan.call.arguments.clone();
+        let (status, outcome) = match res {
+            Ok(out) => {
+                let st = if out.output.is_error {
+                    ItemStatus::Failed
+                } else {
+                    ItemStatus::Completed
+                };
+                (st, out)
+            }
+            Err(ToolError::Cancelled) => {
+                batch_cancelled = true;
+                (
+                    ItemStatus::Cancelled,
+                    synthetic_failure(
+                        &name,
+                        ItemStatus::Cancelled,
+                        "Tool call cancelled by user.".into(),
+                    ),
+                )
+            }
+            Err(e) => (
+                ItemStatus::Failed,
+                synthetic_failure(&name, ItemStatus::Failed, format!("Error: {e}")),
+            ),
+        };
+        let text = outcome.output.content.clone();
+        let is_err = outcome.output.is_error;
+        run_post_hook(
+            shared,
+            control,
+            &name,
+            &args,
+            &text,
+            is_err,
+            &mut hook_contexts,
+        )
+        .await;
+        finalize_tool_item(shared, plan.item, status, outcome, duration_ms).await;
+        if control.cancel.is_cancelled() {
+            batch_cancelled = true;
+        }
+    }
+
+    ToolBatchResult {
+        cancelled: batch_cancelled,
+        hook_contexts,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subagents
+// ---------------------------------------------------------------------------
+
+pub async fn run_subagent(
+    parent: Arc<SharedSession>,
+    parent_control: TurnControl,
+    req: SubagentRequest,
+    progress: ProgressFn,
+    cancel: CancellationToken,
+) -> Result<String, String> {
+    let max_depth = parent.inner.config.agent.max_depth;
+    if req.depth + 1 > max_depth {
+        return Err(format!(
+            "subagent depth limit reached (max depth {max_depth})"
+        ));
+    }
+    let child_cancel = cancel.child_token();
+    if child_cancel.is_cancelled() {
+        return Err("subagent was cancelled".into());
+    }
+    let parent_meta = parent.state.lock().unwrap().meta.clone();
+    let mode = if req.read_only || matches!(parent_meta.mode, PermissionMode::Plan) {
+        PermissionMode::Plan
+    } else {
+        match parent_meta.mode {
+            PermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+            PermissionMode::Yolo => PermissionMode::Yolo,
+            _ => PermissionMode::Plan,
+        }
+    };
+    let now = now_ms();
+    let meta = SessionMeta {
+        id: SessionId::new(),
+        title: format!(
+            "subagent: {}",
+            ris_protocol::truncate_chars(&req.description, 60)
+        ),
+        cwd: parent_meta.cwd.clone(),
+        created_at: now,
+        updated_at: now,
+        parent: Some(parent_meta.id.clone()),
+        provider: parent_meta.provider.clone(),
+        model: parent_meta.model.clone(),
+        mode,
+        leaf: None,
+        todos: Vec::new(),
+        usage: Usage::default(),
+        cost_usd: 0.0,
+    };
+    parent
+        .inner
+        .store
+        .create(meta.clone())
+        .await
+        .map_err(|e| format!("failed to create subagent session: {e}"))?;
+    let info = parent
+        .inner
+        .config
+        .resolve_model(&parent.inner.providers, &meta.provider, &meta.model)
+        .map_err(|e| e.to_string())?;
+    let state = LiveState {
+        meta: meta.clone(),
+        entries: Vec::new(),
+        items: Vec::new(),
+        queue: QueueState::default(),
+        pending_approvals: Vec::new(),
+        pending_questions: Vec::new(),
+        running: true,
+        context: ContextUsage {
+            used_tokens: 0,
+            context_window: info.context_window,
+            estimated: true,
+            cost_usd: 0.0,
+            ..Default::default()
+        },
+        reported_context_tokens: 0,
+        context_from_provider: false,
+        grants: Default::default(),
+    };
+    let child = Arc::new(SharedSession {
+        inner: parent.inner.clone(),
+        hub: Arc::new(EventHub::new()),
+        state: std::sync::Mutex::new(state),
+        persist: tokio::sync::Mutex::new(()),
+        skills: parent.skills.clone(),
+        instructions: parent.instructions.clone(),
+        policy: parent.policy.with_mode(mode),
+        sandbox: parent.sandbox.clone(),
+        hooks: parent.hooks.clone(),
+        git_branch: parent.git_branch.clone(),
+        auto_deny_approvals: true,
+    });
+    let child_turn_id = TurnId::new();
+    let mut control = TurnControl::new(
+        child.clone(),
+        child_turn_id,
+        child_cancel.clone(),
+        req.depth + 1,
+    );
+    control.external_progress = Some(progress);
+    control.system_note = Some(format!(
+        "You are a subagent (depth {}) working on a delegated task. You cannot ask the user questions. Work independently within your permissions, use tools as needed, and finish with a concise factual report of what you found or changed. Mode: {}.",
+        req.depth + 1,
+        mode.as_str()
+    ));
+    let _ = parent_control;
+    // Box the recursive future so the async call graph has a finite size.
+    let report = Box::pin(run_turn(child.clone(), control, req.prompt, Vec::new())).await;
+    let _ = child
+        .update_meta(|m| {
+            m.usage += report.usage;
+            m.cost_usd += report.cost_usd;
+        })
+        .await;
+    if child_cancel.is_cancelled() {
+        return Err("subagent was cancelled".into());
+    }
+    let _ = parent
+        .hooks
+        .run(
+            "subagent_stop",
+            &parent.session_id(),
+            json!({"subagent_session_id": meta.id.0, "description": req.description, "status": format!("{:?}", report.status)}),
+        )
+        .await;
+    match report.status {
+        TurnStatus::Completed => Ok(report
+            .final_text
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "(subagent finished without a text report)".into())),
+        other => Err(format!(
+            "subagent ended with status {}: {}",
+            format!("{other:?}").to_lowercase(),
+            report.error.unwrap_or_else(|| "no details".into())
+        )),
+    }
+}

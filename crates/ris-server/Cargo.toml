@@ -1,0 +1,25 @@
+[package]
+name = "ris-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ris-protocol.workspace = true
+ris-core.workspace = true
+ris-store.workspace = true
+axum.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ris-client.workspace = true
+ris-provider.workspace = true
+ris-sandbox.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,721 @@
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ris_protocol::*;
+use ris_tui::app::{App, Overlay, TuiOptions};
+use ris_tui::host::TuiAction;
+use ris_tui::render::{RenderCache, draw};
+use serde_json::json;
+
+fn meta(todos: Vec<TodoItem>) -> SessionMeta {
+    SessionMeta {
+        id: SessionId::from("sess_demo12345678"),
+        title: "Fix the parser".into(),
+        cwd: "/Users/dev/project".into(),
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_000_000,
+        parent: None,
+        provider: "anthropic".into(),
+        model: "claude-opus-5-5".into(),
+        mode: PermissionMode::Default,
+        leaf: None,
+        todos,
+        usage: Usage {
+            input_tokens: 12000,
+            output_tokens: 3400,
+            cache_read_tokens: 5000,
+            ..Default::default()
+        },
+        cost_usd: 0.0,
+    }
+}
+
+fn snapshot_with(items: Vec<Item>, todos: Vec<TodoItem>, running: bool) -> SessionSnapshot {
+    SessionSnapshot {
+        meta: meta(todos),
+        items,
+        queue: QueueState::default(),
+        running,
+        last_seq: 42,
+        context: ContextUsage {
+            used_tokens: 24_000,
+            context_window: 200_000,
+            last_input_tokens: 20_000,
+            last_output_tokens: 4_000,
+            cache_read_tokens: 5_000,
+            estimated: false,
+            cost_usd: 0.1234,
+        },
+        git_branch: Some("main".into()),
+        pending: PendingRequests::default(),
+    }
+}
+
+fn models_response() -> ModelsResponse {
+    ModelsResponse {
+        providers: vec![ProviderModels {
+            id: "anthropic".into(),
+            kind: "anthropic".into(),
+            models: vec![ModelInfo {
+                id: "claude-opus-5-5".into(),
+                display_name: Some("Claude Opus 5.5".into()),
+                context_window: 1_000_000,
+                max_output_tokens: 128_000,
+                input_cost_per_mtok: 4.0,
+                output_cost_per_mtok: 20.0,
+                cache_read_cost_per_mtok: Some(0.2),
+                supports_reasoning: true,
+            }],
+        }],
+        default_provider: Some("anthropic".into()),
+        default_model: Some("claude-opus-5-5".into()),
+    }
+}
+
+fn harness(
+    snapshot: SessionSnapshot,
+    width: u16,
+    height: u16,
+) -> (App, Terminal<TestBackend>, RenderCache) {
+    let app = App::new(
+        snapshot,
+        models_response(),
+        TuiOptions {
+            history_path: None,
+            sidebar: true,
+            mouse: true,
+        },
+    );
+    let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    (app, terminal, RenderCache::new())
+}
+
+fn render(app: &mut App, terminal: &mut Terminal<TestBackend>, cache: &mut RenderCache) -> String {
+    terminal.draw(|f| draw(f, app, cache)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let width = terminal.size().unwrap().width as usize;
+    let content = buffer.content();
+    let mut out = String::new();
+    for row in content.chunks(width) {
+        let line: String = row.iter().map(|c| c.symbol()).collect();
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, mods)
+}
+
+fn sample_items() -> Vec<Item> {
+    let mut user = Item::new(
+        ItemKind::UserMessage {
+            text: "Fix the parser in src/parser.rs".into(),
+            images: vec![],
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    user.id = ItemId::from("item_user1");
+    let mut reasoning = Item::new(
+        ItemKind::Reasoning {
+            text: "Checking parser tests first.\nThen inspect tokenizer edge cases.".into(),
+            signature: None,
+            redacted: None,
+            model: Some("claude-opus-5-5".into()),
+            duration_ms: Some(2100),
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    reasoning.id = ItemId::from("item_think1");
+    let mut agent = Item::new(
+        ItemKind::AgentMessage {
+            text: "Sure — I'll inspect `src/parser.rs` first.\n\n- Read the failing test\n- Patch the tokenizer\n\n```rust\nfn parse() -> Result<()> { todo!() }\n```".into(),
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    agent.id = ItemId::from("item_agent1");
+    let mut read = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("call_1"),
+            name: "read".into(),
+            arguments: json!({"path": "src/parser.rs"}),
+            output: Some(
+                "    1| fn hidden_read_line() {\n    2|     secret_body_line\n    3| }".into(),
+            ),
+            is_error: false,
+            presentation: Some(
+                ToolPresentation::new(ToolKind::Read, "Read src/parser.rs")
+                    .with_summary("lines 1-20 of 120"),
+            ),
+            progress: None,
+            duration_ms: Some(210),
+            file_changes: vec![],
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    read.id = ItemId::from("item_read1");
+    let diff = "--- a/src/parser.rs\n+++ b/src/parser.rs\n@@ -1,2 +1,2 @@\n-fn parse() {\n+fn parse() -> Result<()> {\n     Ok(())\n";
+    let mut edit = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("call_2"),
+            name: "edit".into(),
+            arguments: json!({"path": "src/parser.rs"}),
+            output: Some("Edited `src/parser.rs` (+1 -1 lines).".into()),
+            is_error: false,
+            presentation: Some(
+                ToolPresentation::new(ToolKind::Edit, "Edit src/parser.rs")
+                    .with_summary("+1 -1")
+                    .with_diff(diff),
+            ),
+            progress: None,
+            duration_ms: Some(12),
+            file_changes: vec![FileChange {
+                path: "src/parser.rs".into(),
+                before_hash: Some("a".into()),
+                after_hash: Some("b".into()),
+                added: 1,
+                removed: 1,
+            }],
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    edit.id = ItemId::from("item_edit1");
+    let mut comp = Item::new(
+        ItemKind::Compaction {
+            summary: "## Goal\nFix parser".into(),
+            tokens_before: 48_200,
+            tokens_after: 9_100,
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    comp.id = ItemId::from("item_comp1");
+    vec![user, reasoning, agent, read, edit, comp]
+}
+
+fn todos() -> Vec<TodoItem> {
+    vec![
+        TodoItem::completed("Read failing test"),
+        TodoItem::in_progress("Patch tokenizer"),
+        TodoItem::pending("Run cargo test"),
+    ]
+}
+
+#[test]
+fn renders_transcript_header_sidebar_and_toggles_details() {
+    let mut app_snapshot = snapshot_with(sample_items(), todos(), false);
+    app_snapshot.meta.cwd = "/tmp/project".into();
+    let (mut app, mut terminal, mut cache) = harness(app_snapshot, 124, 38);
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("RIS"), "{text}");
+    assert!(text.contains("Fix the parser"), "{text}");
+    assert!(text.contains("DEFAULT"), "{text}");
+    assert!(text.contains("anthropic/claude-opus-5-5"), "{text}");
+    assert!(text.contains("You"), "{text}");
+    assert!(text.contains("Fix the parser in src/parser.rs"), "{text}");
+    assert!(text.contains("Ris"), "{text}");
+    assert!(text.contains("Sure — I'll inspect"), "{text}");
+    assert!(text.contains("Read src/parser.rs"), "{text}");
+    assert!(text.contains("Edit src/parser.rs"), "{text}");
+    assert!(text.contains("Thinking"), "{text}");
+    assert!(text.contains("Context compacted"), "{text}");
+    // Sidebar
+    assert!(text.contains("SESSION"), "{text}");
+    assert!(text.contains("CONTEXT"), "{text}");
+    assert!(text.contains("PLAN"), "{text}");
+    assert!(text.contains("FILES"), "{text}");
+    assert!(text.contains("Patch tokenizer"), "{text}");
+    assert!(
+        text.contains("ctx 12%"),
+        "context percent in header/sidebar: {text}"
+    );
+    assert!(text.contains("12%"), "sidebar percent: {text}");
+    // Collapsed tool details hide output and diff.
+    assert!(
+        !text.contains("hidden_read_line"),
+        "collapsed read output should be hidden: {text}"
+    );
+    assert!(
+        !text.contains("+fn parse() -> Result"),
+        "collapsed diff should be hidden: {text}"
+    );
+    // Collapsed thinking shows only a preview line, not the full block.
+    assert!(text.contains("Thinking · 2.1s"), "{text}");
+    assert!(!text.contains("Checking parser tests first."), "{text}");
+    assert!(!text.contains('\u{1b}'));
+
+    // Ctrl+O expands tools (output + diff).
+    app.handle_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        text.contains("hidden_read_line"),
+        "expanded read output: {text}"
+    );
+    assert!(text.contains("secret_body_line"), "{text}");
+    assert!(
+        text.contains("+fn parse() -> Result<()>"),
+        "expanded diff: {text}"
+    );
+    assert!(text.contains("-fn parse() {"), "{text}");
+
+    // Ctrl+T expands thinking.
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Checking parser tests first."), "{text}");
+    assert!(
+        text.contains("Then inspect tokenizer edge cases."),
+        "{text}"
+    );
+
+    // Narrow terminal hides the sidebar gracefully.
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)); // toggle sidebar back on
+    let (mut narrow_app, mut narrow_term, mut narrow_cache) =
+        harness(snapshot_with(sample_items(), todos(), false), 80, 24);
+    let text = render(&mut narrow_app, &mut narrow_term, &mut narrow_cache);
+    assert!(
+        !text.contains("SESSION"),
+        "sidebar must be hidden on narrow terminals: {text}"
+    );
+    assert!(text.contains("Fix the parser"), "{text}");
+    assert!(
+        text.contains("Plan 1/3"),
+        "todo strip shows when sidebar is hidden: {text}"
+    );
+    for line in text.lines() {
+        assert!(line.chars().count() <= 80, "line overflow: {line}");
+    }
+}
+
+#[test]
+fn approval_and_question_modals_render_and_emit_choices() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 32);
+    let req = ApprovalRequest {
+        request_id: RequestId::from("req_1"),
+        call_id: CallId::from("call_1"),
+        tool: "shell".into(),
+        arguments: json!({"command": "cargo test --all"}),
+        summary: "cargo test --all".into(),
+        preview: Some("Sandbox: seatbelt\n$ cargo test --all".into()),
+        provenance: PermissionProvenance::new(
+            "mode_default",
+            Some("default"),
+            Some("shell execution requires approval in this mode"),
+        ),
+    };
+    app.handle_event(AgentEvent {
+        seq: 1,
+        session_id: app.session_id(),
+        turn_id: None,
+        timestamp: 0,
+        payload: EventPayload::ApprovalRequested { request: req },
+    });
+    assert!(matches!(app.overlay, Some(Overlay::Approval(_))));
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Permission required"), "{text}");
+    assert!(text.contains("cargo test --all"), "{text}");
+    assert!(text.contains("Allow once"), "{text}");
+    assert!(text.contains("Allow for session"), "{text}");
+    assert!(text.contains("Deny"), "{text}");
+    assert!(text.contains("mode_default"), "{text}");
+    let _ = app.take_actions();
+
+    app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::Approve {
+            choice: ApprovalChoice::AllowSession,
+            ..
+        }
+    )));
+    assert!(app.overlay.is_none());
+
+    // Resolve event closes/reopens nothing; then a question with options.
+    app.handle_event(AgentEvent {
+        seq: 2,
+        session_id: app.session_id(),
+        turn_id: None,
+        timestamp: 0,
+        payload: EventPayload::ApprovalResolved {
+            request_id: RequestId::from("req_1"),
+            choice: Some(ApprovalChoice::AllowSession),
+            cancelled: false,
+        },
+    });
+    let q = QuestionRequest {
+        request_id: RequestId::from("req_q"),
+        question: "Which database should I use?".into(),
+        options: vec!["Postgres".into(), "SQLite".into()],
+        allow_free_text: true,
+    };
+    app.handle_event(AgentEvent {
+        seq: 3,
+        session_id: app.session_id(),
+        turn_id: None,
+        timestamp: 0,
+        payload: EventPayload::QuestionRequested { request: q },
+    });
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Question"), "{text}");
+    assert!(text.contains("Which database"), "{text}");
+    assert!(text.contains("Postgres"), "{text}");
+    assert!(text.contains("Other"), "{text}");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)); // selects "Other…" -> custom input
+    assert!(matches!(&app.overlay, Some(Overlay::Question(q)) if q.custom));
+    for ch in "duckdb".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("duckdb"), "{text}");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = app.take_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::Answer { answer, .. } if answer == "duckdb"))
+    );
+
+    // Delayed FIFO: an approval requested while a user overlay is open waits.
+    let (mut app2, _t, _c) = harness(snapshot_with(vec![], vec![], true), 100, 30);
+    app2.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(matches!(app2.overlay, Some(Overlay::Palette(_))));
+    let req2 = ApprovalRequest {
+        request_id: RequestId::from("req_2"),
+        call_id: CallId::from("call_2"),
+        tool: "write".into(),
+        arguments: json!({}),
+        summary: "Write x".into(),
+        preview: None,
+        provenance: PermissionProvenance::new("mode_default", None, None),
+    };
+    app2.handle_event(AgentEvent {
+        seq: 4,
+        session_id: app2.session_id(),
+        turn_id: None,
+        timestamp: 0,
+        payload: EventPayload::ApprovalRequested { request: req2 },
+    });
+    assert!(
+        matches!(app2.overlay, Some(Overlay::Palette(_))),
+        "approval must wait behind an open palette"
+    );
+    app2.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        matches!(app2.overlay, Some(Overlay::Approval(_))),
+        "approval appears after the palette closes"
+    );
+}
+
+#[test]
+fn slash_commands_palette_pickers_and_input_modes() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+    for ch in "/mod".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let sugg: Vec<&str> = app.slash_suggestions().iter().map(|c| c.name).collect();
+    assert!(
+        sugg.contains(&"model") && sugg.contains(&"mode"),
+        "{sugg:?}"
+    );
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("/model"), "{text}");
+    assert!(text.contains("/mode"), "{text}");
+    // Enter executes the highlighted command (/model) which asks for models and opens the picker.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(a, TuiAction::ListModels)));
+    assert!(matches!(app.overlay, Some(Overlay::Models(_))));
+
+    // Feed models result and pick with the keyboard.
+    app.handle_result(ris_tui::ActionResult::Models(Ok(models_response())));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(a, TuiAction::SetModel { provider, model, .. } if provider == "anthropic" && model == "claude-opus-5-5")));
+    assert!(app.overlay.is_none());
+
+    // Command palette: search "rew" and run rewind (no messages -> toast, overlay closes).
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    for ch in "rew".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.overlay.is_none());
+    assert!(
+        app.toast
+            .as_ref()
+            .map(|t| t.text.contains("rewind"))
+            .unwrap_or(false)
+    );
+
+    // /new emits CreateSession.
+    app.input.set_text("/new");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::CreateSession))
+    );
+
+    // Enter while idle submits; Tab while running queues; Enter while running steers.
+    app.input.set_text("hello");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(a, TuiAction::Submit { req, .. } if req.text == "hello" && req.mode == SubmitMode::StartOrSteer)));
+    // Rejected submission restores the input.
+    app.handle_result(ris_tui::ActionResult::Submit(Ok(SubmitOutcome::rejected(
+        "busy",
+    ))));
+    assert_eq!(app.input.text, "hello");
+
+    let (mut running, _t, _c) = harness(snapshot_with(vec![], vec![], true), 100, 30);
+    running.input.set_text("steer me");
+    running.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = running.take_actions();
+    assert!(actions.iter().any(
+        |a| matches!(a, TuiAction::Submit { req, .. } if req.mode == SubmitMode::StartOrSteer)
+    ));
+    running.input.set_text("queue me");
+    running.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    let actions = running.take_actions();
+    assert!(actions.iter().any(|a| matches!(a, TuiAction::Submit { req, .. } if req.text == "queue me" && req.mode == SubmitMode::StartOrQueue)));
+
+    // Shift+Tab cycles the mode.
+    let (mut modal, _t2, _c2) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+    modal.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert!(modal.take_actions().iter().any(|a| matches!(
+        a,
+        TuiAction::SetMode {
+            mode: PermissionMode::AcceptEdits,
+            ..
+        }
+    )));
+
+    // /rewind picker on a session with user messages selects the latest message and emits Rewind.
+    let (mut rw, mut rt, mut rc) = harness(snapshot_with(sample_items(), vec![], false), 100, 30);
+    rw.run_command("rewind", "");
+    assert!(matches!(rw.overlay, Some(Overlay::Rewind(_))));
+    let text = render(&mut rw, &mut rt, &mut rc);
+    assert!(text.contains("Rewind to before a message"), "{text}");
+    rw.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = rw.take_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::Rewind { entry_id, .. } if entry_id.0 == "item_user1"))
+    );
+
+    // Fork emits Fork when idle.
+    rw.run_command("fork", "");
+    assert!(
+        rw.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::Fork { .. }))
+    );
+
+    // /mode picker selects Plan.
+    let (mut md, _t3, _c3) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+    md.run_command("mode", "");
+    md.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    md.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    md.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(md.take_actions().iter().any(|a| matches!(
+        a,
+        TuiAction::SetMode {
+            mode: PermissionMode::Plan,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn scrolling_anchors_when_reading_and_new_output_hint_appears() {
+    let items: Vec<Item> = (0..60)
+        .map(|i| {
+            let mut it = Item::new(ItemKind::AgentMessage { text: format!("Message number {i} with enough text to wrap across several lines when the terminal is only eighty columns wide, ensuring the transcript overflows the viewport comfortably.") }, None).finish(ItemStatus::Completed);
+            it.id = ItemId::from(format!("item_m{i}"));
+            it
+        })
+        .collect();
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(items, vec![], false), 80, 24);
+    let _ = render(&mut app, &mut terminal, &mut cache);
+    assert!(app.scroll.follow);
+    assert!(
+        app.scroll.max > 20,
+        "transcript must overflow: max={}",
+        app.scroll.max
+    );
+    assert_eq!(app.scroll.top, app.scroll.max);
+
+    // Scroll up with the wheel.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 10,
+        row: 10,
+        modifiers: KeyModifiers::NONE,
+    });
+    let _ = render(&mut app, &mut terminal, &mut cache);
+    assert!(!app.scroll.follow);
+    let anchored_top = app.scroll.top;
+    assert!(anchored_top < app.scroll.max);
+
+    // New output arrives while scrolled up: viewport stays anchored and a hint appears.
+    let last_id = app.session.items.last().unwrap().id.clone();
+    app.handle_event(AgentEvent {
+        seq: 43,
+        session_id: app.session_id(),
+        turn_id: None,
+        timestamp: 0,
+        payload: EventPayload::ItemDelta {
+            item_id: last_id,
+            delta: ItemDelta::Text {
+                delta: "\n\nmore streaming text\nmore lines\nand more".into(),
+            },
+        },
+    });
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert_eq!(
+        app.scroll.top, anchored_top,
+        "reader position must not jump while scrolled up"
+    );
+    assert!(app.scroll.new_output);
+    assert!(
+        text.contains("new output"),
+        "hint should be visible: {text}"
+    );
+
+    // Page down to the bottom resumes following and clears the hint.
+    for _ in 0..30 {
+        app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE));
+    }
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(app.scroll.follow);
+    assert_eq!(app.scroll.top, app.scroll.max);
+    assert!(!app.scroll.new_output);
+    assert!(!text.contains("new output"));
+    assert!(
+        text.contains("Message number 59"),
+        "bottom content visible: {text}"
+    );
+
+    // Escape/PageUp semantics don't mutate input and remain panic-free at 80x24.
+    let _ = render(&mut app, &mut terminal, &mut cache);
+}
+
+#[test]
+fn streaming_items_and_running_states_render_without_panics() {
+    let snap = snapshot_with(vec![], vec![], true);
+    let (mut app, mut terminal, mut cache) = harness(snap, 100, 30);
+    let sid = app.session_id();
+    let mut ev_seq = 10u64;
+    let mut next = |payload: EventPayload| {
+        ev_seq += 1;
+        AgentEvent {
+            seq: ev_seq,
+            session_id: sid.clone(),
+            turn_id: Some(TurnId::from("turn_1")),
+            timestamp: 0,
+            payload,
+        }
+    };
+    let item = Item::new(
+        ItemKind::AgentMessage {
+            text: String::new(),
+        },
+        Some(TurnId::from("turn_1")),
+    );
+    let id = item.id.clone();
+    app.handle_event(next(EventPayload::TurnStarted {
+        trigger: "user".into(),
+    }));
+    app.handle_event(next(EventPayload::ItemStarted { item }));
+    app.handle_event(next(EventPayload::ItemDelta {
+        item_id: id.clone(),
+        delta: ItemDelta::Text {
+            delta: "Hello ".into(),
+        },
+    }));
+    app.handle_event(next(EventPayload::ItemDelta {
+        item_id: id.clone(),
+        delta: ItemDelta::Text {
+            delta: "**Ris**".into(),
+        },
+    }));
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Hello"), "{text}");
+    assert!(app.activity.contains("Writing"), "{}", app.activity);
+    assert!(
+        text.contains("Thinking") || text.contains("Working") || text.contains("Writing"),
+        "{text}"
+    );
+
+    // Tool call running with spinner and progress.
+    let tool = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("call_9"),
+            name: "shell".into(),
+            arguments: json!({"command": "cargo test"}),
+            output: None,
+            is_error: false,
+            presentation: Some(
+                ToolPresentation::new(ToolKind::Exec, "Shell").with_summary("cargo test"),
+            ),
+            progress: None,
+            duration_ms: None,
+            file_changes: vec![],
+        },
+        Some(TurnId::from("turn_1")),
+    );
+    let tid = tool.id.clone();
+    app.handle_event(next(EventPayload::ItemStarted { item: tool }));
+    app.handle_event(next(EventPayload::ItemProgress {
+        item_id: tid.clone(),
+        message: "compiling ris-core".into(),
+    }));
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Shell"), "{text}");
+    assert!(text.contains("cargo test"), "{text}");
+    assert!(text.contains("compiling ris-core"), "{text}");
+
+    // A hostile output full of ANSI escapes must be sanitized.
+    let evil = Item::new(
+        ItemKind::AgentMessage {
+            text: "safe text \u{1b}[2J\u{1b}]0;pwned\u{07} after".into(),
+        },
+        Some(TurnId::from("turn_1")),
+    );
+    let evil_id = evil.id.clone();
+    app.verbose_tools = true;
+    app.handle_event(next(EventPayload::ItemStarted { item: evil }));
+    app.handle_event(next(EventPayload::ItemCompleted {
+        item: Item::new(
+            ItemKind::AgentMessage {
+                text: "safe text  after".into(),
+            },
+            Some(TurnId::from("turn_1")),
+        )
+        .finish(ItemStatus::Completed),
+    }));
+    let _ = evil_id;
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("safe text"), "{text}");
+    assert!(!text.contains('\u{1b}'));
+    assert!(!text.contains("pwned"));
+    assert!(!text.contains("[2J"));
+
+    app.handle_event(next(EventPayload::TurnCompleted(TurnCompletedInfo {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+        error: None,
+    })));
+    assert!(!app.running);
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Enter send"), "{text}");
+}

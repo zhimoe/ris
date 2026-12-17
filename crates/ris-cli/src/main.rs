@@ -1,0 +1,662 @@
+mod local_host;
+mod misc;
+mod remote_host;
+mod run_cmd;
+
+use clap::{Parser, Subcommand};
+use local_host::LocalHost;
+use remote_host::RemoteHost;
+use ris_client::RisClient;
+use ris_core::AgentRuntime;
+use ris_core::config::{CliOverrides, RuntimeConfig};
+use ris_protocol::*;
+use ris_store::JsonlStore;
+use ris_tui::TuiOptions;
+use run_cmd::OutputFormat;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "ris",
+    version,
+    about = "Ris — an agent runtime for the terminal and the cloud",
+    long_about = "Ris is a coding and general-purpose agent CLI. Run `ris` for the full-screen TUI, `ris run` for headless execution, or `ris serve` for the HTTP/SSE + Web UI server."
+)]
+struct Cli {
+    /// Model id to use (overrides config).
+    #[arg(long, global = true)]
+    model: Option<String>,
+    /// Provider id to use (anthropic, openai, deepseek, mock, ...).
+    #[arg(long, global = true)]
+    provider: Option<String>,
+    /// Permission mode: plan, default, accept-edits, yolo.
+    #[arg(long, global = true, value_name = "MODE")]
+    mode: Option<String>,
+    /// Shorthand for --mode yolo (approvals bypassed; hard blocks remain).
+    #[arg(long, global = true)]
+    yolo: bool,
+    /// Working directory / workspace root (default: current directory).
+    #[arg(long, global = true)]
+    cwd: Option<String>,
+    /// Explicit config file (overrides the user config path).
+    #[arg(long, global = true)]
+    config: Option<String>,
+    /// API key for the selected provider (prefer env vars in normal use).
+    #[arg(long, global = true, hide_env_values = true)]
+    api_key: Option<String>,
+    /// Base URL override for the selected provider.
+    #[arg(long, global = true)]
+    base_url: Option<String>,
+    /// Data directory for sessions/history (default: ~/.ris or $RIS_HOME).
+    #[arg(long, global = true)]
+    data_dir: Option<String>,
+    /// Sandbox mode: read_only, workspace_write, danger_full_access.
+    #[arg(long, global = true)]
+    sandbox: Option<String>,
+    /// Continue the most recent session in the workspace.
+    #[arg(short = 'c', long = "continue", global = true)]
+    continue_: bool,
+    /// Resume a session (latest when no id is given).
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "", value_name = "ID")]
+    resume: Option<String>,
+    /// Verbose diagnostics on stderr.
+    #[arg(long, global = true)]
+    verbose: bool,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run one prompt headlessly (text or JSONL output).
+    Run(RunArgs),
+    /// Manage persisted sessions.
+    Sessions {
+        #[command(subcommand)]
+        cmd: SessionsCmd,
+    },
+    /// List configured providers and models.
+    Models,
+    /// Inspect MCP servers.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
+    /// Discover and inspect skills and instruction files.
+    Skills {
+        #[command(subcommand)]
+        cmd: SkillsCmd,
+    },
+    /// Start the HTTP + SSE API and Web UI server.
+    Serve(ServeArgs),
+    /// Attach the full-screen TUI to a remote Ris server.
+    Attach(AttachArgs),
+    /// Diagnose configuration, providers, sandbox and data directory.
+    Doctor,
+    /// Create a starter .ris/config.toml and AGENTS.md.
+    Init(InitArgs),
+    /// Internal mock MCP stdio server used by tests and demos.
+    #[command(name = "debug-mcp-server", hide = true)]
+    DebugMcpServer,
+}
+
+#[derive(clap::Args, Debug)]
+struct RunArgs {
+    /// The prompt. Reads from stdin when omitted.
+    #[arg(value_name = "PROMPT")]
+    prompt: Vec<String>,
+    /// Output format.
+    #[arg(long, value_enum, default_value = "text")]
+    format: OutputFormat,
+    /// Shorthand for --format json (JSONL AgentEvent stream).
+    #[arg(long)]
+    json: bool,
+    /// Maximum agent steps for this run.
+    #[arg(long)]
+    max_steps: Option<u32>,
+    /// Print only assistant text (suppress tool/context diagnostics on stderr).
+    #[arg(long)]
+    quiet: bool,
+    /// Run against a remote Ris server instead of the local runtime.
+    #[arg(long, value_name = "URL")]
+    remote: Option<String>,
+    /// Bearer token for the remote server (or RIS_TOKEN).
+    #[arg(long, env = "RIS_TOKEN")]
+    token: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct ServeArgs {
+    /// Address to bind (default: [server].bind or 127.0.0.1:8787).
+    #[arg(long)]
+    bind: Option<String>,
+    /// Bearer token required for /v1 requests (overrides config/env).
+    #[arg(long)]
+    token: Option<String>,
+    /// Workspace root: sessions cannot escape this directory.
+    #[arg(long)]
+    workspace_root: Option<String>,
+    /// Allow CORS from this origin for browser clients on another host.
+    #[arg(long)]
+    cors_origin: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct AttachArgs {
+    /// Base URL of the Ris server, e.g. http://127.0.0.1:8787
+    url: String,
+    /// Bearer token (or RIS_TOKEN).
+    #[arg(long, env = "RIS_TOKEN")]
+    token: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionsCmd {
+    /// List sessions.
+    List,
+    /// Show one session (accepts a unique id prefix).
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a session.
+    Delete { id: String },
+    /// Export a session as Markdown.
+    Export {
+        id: String,
+        #[arg(long, short)]
+        output: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum McpCmd {
+    /// List configured MCP servers.
+    List,
+    /// Connect and list tools/resources/prompts (optionally for one server).
+    Test { name: Option<String> },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillsCmd {
+    /// List discovered skills and instruction files.
+    List,
+    /// Show a skill's expanded instructions.
+    Show {
+        name: String,
+        /// Arguments substituted into the skill's placeholders.
+        #[arg(long, default_value = "")]
+        args: String,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct InitArgs {
+    #[arg(long)]
+    force: bool,
+}
+
+#[tokio::main]
+async fn main() {
+    #[cfg(unix)]
+    unsafe {
+        // Behave like a normal Unix filter when stdout is piped to `head`, etc.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let cli = Cli::parse();
+    let is_tui = cli.command.is_none();
+    let is_mcp_stdio = matches!(cli.command, Some(Commands::DebugMcpServer));
+    if !is_tui && !is_mcp_stdio {
+        let filter = if cli.verbose { "debug" } else { "warn" };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
+            )
+            .with_writer(std::io::stderr)
+            .with_target(false)
+            .try_init();
+    }
+    let code = run(cli).await;
+    std::process::exit(code);
+}
+
+async fn run(mut cli: Cli) -> i32 {
+    match cli.command.take() {
+        None => cmd_tui(cli).await,
+        Some(cmd) => match cmd {
+            Commands::Run(args) => cmd_run(cli, args).await,
+            Commands::Serve(args) => cmd_serve(cli, args).await,
+            Commands::Attach(args) => cmd_attach(cli, args).await,
+            Commands::Sessions { cmd } => cmd_sessions(cli, cmd).await,
+            Commands::Models => match load_cfg(&cli) {
+                Ok(cfg) => {
+                    misc::models_list(&cfg);
+                    0
+                }
+                Err(e) => fail(e),
+            },
+            Commands::Mcp { cmd } => cmd_mcp(cli, cmd).await,
+            Commands::Skills { cmd } => cmd_skills(cli, cmd),
+            Commands::Doctor => match load_cfg(&cli) {
+                Ok(cfg) => {
+                    misc::doctor(&cfg);
+                    0
+                }
+                Err(e) => fail(e),
+            },
+            Commands::Init(args) => cmd_init(cli, args),
+            Commands::DebugMcpServer => match ris_mcp::mock_server::run_stdio().await {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("ris-mcp-mock: {e}");
+                    1
+                }
+            },
+        },
+    }
+}
+
+fn fail(msg: String) -> i32 {
+    eprintln!("ris: {msg}");
+    1
+}
+
+fn workspace_dir(cli: &Cli) -> Result<PathBuf, String> {
+    let p = match &cli.cwd {
+        Some(c) => PathBuf::from(c),
+        None => std::env::current_dir()
+            .map_err(|e| format!("cannot determine current directory: {e}"))?,
+    };
+    let canon = p
+        .canonicalize()
+        .map_err(|e| format!("workspace `{}` is not accessible: {e}", p.display()))?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "workspace `{}` is not a directory",
+            canon.display()
+        ));
+    }
+    Ok(canon)
+}
+
+fn parse_mode(cli: &Cli) -> Result<Option<PermissionMode>, String> {
+    cli.mode
+        .as_deref()
+        .map(|m| {
+            PermissionMode::parse(m).ok_or_else(|| {
+                format!("unknown mode `{m}` (use plan, default, accept-edits, yolo)")
+            })
+        })
+        .transpose()
+}
+
+fn load_cfg_at(cli: &Cli, cwd: &Path) -> Result<RuntimeConfig, String> {
+    let canon = cwd
+        .canonicalize()
+        .map_err(|e| format!("workspace `{}` is not accessible: {e}", cwd.display()))?;
+    if !canon.is_dir() {
+        return Err(format!(
+            "workspace `{}` is not a directory",
+            canon.display()
+        ));
+    }
+    let overrides = CliOverrides {
+        provider: cli.provider.clone(),
+        model: cli.model.clone(),
+        api_key: cli.api_key.clone(),
+        base_url: cli.base_url.clone(),
+        mode: parse_mode(cli)?,
+        workspace: None,
+        data_dir: cli.data_dir.clone(),
+        config_file: cli.config.clone(),
+        sandbox_mode: cli.sandbox.clone(),
+        max_steps: None,
+        yolo: cli.yolo,
+        extra_writable: Vec::new(),
+    };
+    RuntimeConfig::load(&canon, &overrides).map_err(|e| e.to_string())
+}
+
+fn load_cfg(cli: &Cli) -> Result<RuntimeConfig, String> {
+    let cwd = workspace_dir(cli)?;
+    load_cfg_at(cli, &cwd)
+}
+
+fn provider_hint() -> &'static str {
+    "hint: set the provider API key, configure `.ris/config.toml`, or try the offline demo:\n      ris --provider mock --model mock-demo\n      ris run --provider mock --model mock-demo --yolo \"demo\""
+}
+
+async fn cmd_tui(cli: Cli) -> i32 {
+    let cfg = match load_cfg(&cli) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ris: {e}");
+            return 1;
+        }
+    };
+    let history_path = cfg.paths.history_file.clone();
+    let sidebar = cfg.ui.sidebar;
+    let mouse = cfg.ui.mouse;
+    let data_dir = cfg.paths.data_dir.clone();
+    let default_provider = cfg.model.provider.clone();
+    let default_model = cfg.model.name.clone();
+    let runtime = match AgentRuntime::new(cfg).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ris: {e}");
+            eprintln!("{hint}", hint = provider_hint());
+            return 1;
+        }
+    };
+    for w in runtime.startup_warnings() {
+        eprintln!("ris: warning: {w}");
+    }
+    let store = JsonlStore::new(data_dir);
+
+    // Resolve which session to open.
+    let want_resume = cli.continue_ || cli.resume.is_some();
+    let snapshot = if let Some(resume) = &cli.resume {
+        if resume.is_empty() {
+            resume_latest(&runtime).await
+        } else {
+            match misc::resolve_session(&store, resume).await {
+                Ok(id) => runtime.snapshot(&id).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            }
+        }
+    } else if want_resume {
+        resume_latest(&runtime).await
+    } else {
+        runtime
+            .create_session(CreateSessionRequest::default())
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let snapshot = match snapshot {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ris: {e}");
+            runtime.shutdown().await;
+            return 1;
+        }
+    };
+    let models = ModelsResponse {
+        providers: runtime.model_catalog(),
+        default_provider: Some(default_provider),
+        default_model: Some(default_model),
+    };
+    let host = Arc::new(LocalHost::new(runtime.clone()));
+    let options = TuiOptions {
+        history_path: Some(history_path),
+        sidebar,
+        mouse,
+    };
+    let result = ris_tui::run(host, snapshot, models, options).await;
+    runtime.shutdown().await;
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("ris: {e}");
+            1
+        }
+    }
+}
+
+async fn resume_latest(runtime: &Arc<AgentRuntime>) -> Result<SessionSnapshot, String> {
+    let sessions = runtime.list_sessions().await.map_err(|e| e.to_string())?;
+    match sessions.first() {
+        Some(s) => runtime.snapshot(&s.id).await.map_err(|e| e.to_string()),
+        None => runtime
+            .create_session(CreateSessionRequest::default())
+            .await
+            .map_err(|e| e.to_string()),
+    }
+}
+
+async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
+    let format = if args.json {
+        OutputFormat::Json
+    } else {
+        args.format
+    };
+    let mut prompt = args.prompt.join(" ");
+    if prompt.trim().is_empty() {
+        use tokio::io::AsyncReadExt;
+        let mut buf = String::new();
+        if tokio::io::stdin().read_to_string(&mut buf).await.is_ok() {
+            prompt = buf;
+        }
+    }
+    if prompt.trim().is_empty() {
+        eprintln!("ris: no prompt provided (pass it as an argument or on stdin)");
+        return 1;
+    }
+    if let Some(url) = &args.remote {
+        let client = RisClient::new(url.clone(), args.token.clone());
+        let mode = if cli.yolo {
+            Some(PermissionMode::Yolo)
+        } else {
+            match parse_mode(&cli) {
+                Ok(m) => m,
+                Err(e) => return fail(e),
+            }
+        };
+        let create = CreateSessionRequest {
+            provider: cli.provider.clone(),
+            model: cli.model.clone(),
+            mode,
+            ..Default::default()
+        };
+        return run_cmd::run_remote(client, create, prompt, format, args.quiet).await;
+    }
+    let mut cfg = match load_cfg(&cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    if let Some(steps) = args.max_steps {
+        cfg.agent.max_steps = steps.clamp(1, 500);
+    }
+    run_cmd::run_local(cfg, prompt, format, args.quiet).await
+}
+
+async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
+    let cwd = match workspace_dir(&cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let base_cfg = match load_cfg_at(&cli, &cwd) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let mut root = match &args.workspace_root {
+        Some(p) => PathBuf::from(p),
+        None => base_cfg.server.workspace_root.clone(),
+    };
+    if !root.is_absolute() {
+        root = cwd.join(root);
+    }
+    let workspace_root = match root.canonicalize() {
+        Ok(r) if r.is_dir() => r,
+        Ok(r) => {
+            return fail(format!(
+                "workspace root `{}` is not a directory",
+                r.display()
+            ));
+        }
+        Err(e) => {
+            return fail(format!(
+                "workspace root `{}` is not accessible: {e}",
+                root.display()
+            ));
+        }
+    };
+    // Re-load configuration with the workspace root as the project directory.
+    let mut cfg = if workspace_root != cwd {
+        match load_cfg_at(&cli, &workspace_root) {
+            Ok(c) => c,
+            Err(e) => return fail(e),
+        }
+    } else {
+        base_cfg
+    };
+    let token = args.token.clone().or(cfg.server.token.clone());
+    let bind = args.bind.clone().unwrap_or_else(|| cfg.server.bind.clone());
+    let cors = args.cors_origin.clone().or(cfg.server.cors_origin.clone());
+    if let Err(e) = ris_server::validate_bind(&bind, &token) {
+        eprintln!("ris: {e}");
+        return 1;
+    }
+    cfg.server.bind = bind.clone();
+    cfg.server.token = token.clone();
+    cfg.server.workspace_root = workspace_root.clone();
+    cfg.server.cors_origin = cors.clone();
+
+    let runtime = match AgentRuntime::new(cfg).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ris: {e}");
+            eprintln!("{hint}", hint = provider_hint());
+            return 1;
+        }
+    };
+    for w in runtime.startup_warnings() {
+        eprintln!("ris: warning: {w}");
+    }
+    let state =
+        ris_server::server_state(runtime.clone(), token.clone(), workspace_root.clone(), cors);
+    println!("Ris server");
+    println!("  url:            http://{bind}");
+    println!("  workspace root: {}", workspace_root.display());
+    println!(
+        "  auth:           {}",
+        if token.is_some() {
+            "bearer token required"
+        } else {
+            "none (loopback only)"
+        }
+    );
+    println!("  web ui:         http://{bind}/");
+    let res = tokio::select! {
+        r = ris_server::run_server(state, &bind) => r,
+        _ = tokio::signal::ctrl_c() => {
+            println!("\nShutting down…");
+            runtime.shutdown().await;
+            return 0;
+        }
+    };
+    runtime.shutdown().await;
+    match res {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+async fn cmd_attach(cli: Cli, args: AttachArgs) -> i32 {
+    let client = RisClient::new(args.url.clone(), args.token.clone());
+    let models = match client.models().await {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("ris: cannot connect to {}: {e}", args.url);
+            return 1;
+        }
+    };
+    let sessions = match client.list_sessions().await {
+        Ok(s) => s,
+        Err(e) => return fail(e.to_string()),
+    };
+    let snapshot = if let Some(first) = sessions.first() {
+        match client.snapshot(&first.id).await {
+            Ok(s) => s,
+            Err(e) => return fail(e.to_string()),
+        }
+    } else {
+        match client
+            .create_session(&CreateSessionRequest::default())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return fail(e.to_string()),
+        }
+    };
+    let (history_path, sidebar, mouse) = match load_cfg(&cli) {
+        Ok(c) => (Some(c.paths.history_file.clone()), c.ui.sidebar, c.ui.mouse),
+        Err(_) => (
+            Some(ris_core::config::default_data_dir().join("history.jsonl")),
+            true,
+            true,
+        ),
+    };
+    let host = Arc::new(RemoteHost::new(Arc::new(client)));
+    let options = TuiOptions {
+        history_path,
+        sidebar,
+        mouse,
+    };
+    match ris_tui::run(host, snapshot, models, options).await {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+async fn cmd_sessions(cli: Cli, cmd: SessionsCmd) -> i32 {
+    let cfg = match load_cfg(&cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let res = match cmd {
+        SessionsCmd::List => misc::sessions_list(&cfg).await,
+        SessionsCmd::Show { id, json } => misc::sessions_show(&cfg, &id, json).await,
+        SessionsCmd::Delete { id } => misc::sessions_delete(&cfg, &id).await,
+        SessionsCmd::Export { id, output } => {
+            misc::sessions_export(&cfg, &id, output.as_deref()).await
+        }
+    };
+    match res {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}
+
+async fn cmd_mcp(cli: Cli, cmd: McpCmd) -> i32 {
+    let cfg = match load_cfg(&cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    match cmd {
+        McpCmd::List => {
+            misc::mcp_list(&cfg).await;
+            0
+        }
+        McpCmd::Test { name } => {
+            misc::mcp_test(&cfg, name.as_deref()).await;
+            0
+        }
+    }
+}
+
+fn cmd_skills(cli: Cli, cmd: SkillsCmd) -> i32 {
+    let cfg = match load_cfg(&cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    match cmd {
+        SkillsCmd::List => {
+            misc::skills_list(&cfg);
+            0
+        }
+        SkillsCmd::Show { name, args } => match misc::skills_show(&cfg, &name, &args) {
+            Ok(()) => 0,
+            Err(e) => fail(e),
+        },
+    }
+}
+
+fn cmd_init(cli: Cli, args: InitArgs) -> i32 {
+    match workspace_dir(&cli).and_then(|ws| misc::init(&ws, args.force)) {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
+}

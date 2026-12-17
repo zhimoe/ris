@@ -1,0 +1,266 @@
+use super::{Tool, ToolContext, ToolError, ToolOutcome, head_tail_bytes, parse_args};
+use async_trait::async_trait;
+use ris_protocol::{PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec};
+use ris_sandbox::{ExecRequest, platform_shell_command};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
+const MODEL_OUTPUT_BUDGET: usize = 32_000;
+
+pub struct ShellTool;
+
+#[derive(Deserialize)]
+struct ShellArgs {
+    command: String,
+    #[serde(default, alias = "timeoutMs")]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[async_trait]
+impl Tool for ShellTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "shell".into(),
+            description: "Run a shell command in the workspace inside the configured sandbox. Returns exit code, stdout and stderr (bounded; full output is saved to a spill file when truncated). Use for builds, tests, git, and other commands. Commands run non-interactively; do not use for long-running servers (use a timeout and background shell operator if needed).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to execute."},
+                    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000).", "minimum": 100, "maximum": 600000},
+                    "cwd": {"type": "string", "description": "Working directory relative to the workspace root (default workspace root)."}
+                },
+                "required": ["command"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let command = args
+            .get("command")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        let preview = Some(format!(
+            "Sandbox: {} | network: {}\n$ {}",
+            self.sandbox_label(),
+            "policy",
+            command
+        ));
+        PermissionDescriptor {
+            effect: ToolEffect::Exec,
+            summary: command.clone(),
+            target: Some(command),
+            preview,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: ShellArgs = parse_args(&args)?;
+        let command = args.command.trim().to_string();
+        if command.is_empty() {
+            return Err(ToolError::InvalidArgs("command must not be empty".into()));
+        }
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let cwd = match &args.cwd {
+            Some(c) => {
+                let (full, rel) = super::fs::resolve_workspace_path(&ctx.workspace, c)?;
+                if !full.is_dir() {
+                    return Err(ToolError::Failed(format!("cwd `{rel}` is not a directory")));
+                }
+                full
+            }
+            None => ctx.cwd.clone(),
+        };
+        let timeout_ms = args
+            .timeout_ms
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .clamp(100, MAX_TIMEOUT_MS);
+        let mut req: ExecRequest = platform_shell_command(&command);
+        req.cwd = Some(cwd);
+        req.timeout_ms = Some(timeout_ms);
+        req.max_output_bytes = Some(4 * 1024 * 1024);
+        req.env
+            .push(("RIS_SESSION_ID".into(), ctx.session_id.0.clone()));
+        req.env
+            .push(("RIS_WORKSPACE".into(), ctx.workspace.display().to_string()));
+
+        let info = ctx.sandbox.info();
+        let output = ctx
+            .sandbox
+            .execute(req, Some(ctx.cancel.clone()))
+            .await
+            .map_err(|e| ToolError::Failed(format!("failed to run command: {e}")))?;
+        if output.cancelled || ctx.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+
+        let exit = output.exit_code;
+        let mut full = String::new();
+        if !output.stdout.is_empty() {
+            full.push_str(output.stdout.trim_end_matches('\n'));
+            full.push('\n');
+        }
+        if !output.stderr.is_empty() {
+            if !full.is_empty() {
+                full.push_str("\n[stderr]\n");
+            } else {
+                full.push_str("[stderr]\n");
+            }
+            full.push_str(output.stderr.trim_end_matches('\n'));
+            full.push('\n');
+        }
+        let mut status_line = match exit {
+            Some(code) => format!("exit_code: {code}"),
+            None => "exit_code: (terminated by signal)".to_string(),
+        };
+        if output.timed_out {
+            status_line.push_str(&format!(" | timed out after {timeout_ms}ms"));
+        }
+        if output.truncated {
+            status_line.push_str(" | process output exceeded capture limit");
+        }
+        status_line.push_str(&format!(" | {:.2}s", output.duration_ms as f64 / 1000.0));
+        status_line.push_str(&format!(
+            " | sandbox: {} ({})",
+            info.backend,
+            if info.enforced {
+                "enforced"
+            } else {
+                "not enforced"
+            }
+        ));
+
+        let (body, omitted) = head_tail_bytes(&full, MODEL_OUTPUT_BUDGET);
+        let mut content = format!("{status_line}\n{body}");
+        if omitted > 0 {
+            let spill_name = format!("{}.log", ctx.call_id.0);
+            match ctx.host.spill(&spill_name, full.as_bytes()).await {
+                Ok(path) => content.push_str(&format!("\n[full output: {path}]")),
+                Err(e) => content.push_str(&format!("\n[could not save full output: {e}]")),
+            }
+        }
+        let is_error = exit != Some(0) || output.timed_out;
+        let presentation = ToolPresentation::new(ToolKind::Exec, "Shell")
+            .with_summary(ris_protocol::truncate_chars(&command, 100))
+            .with_exit_code(exit);
+        Ok(ToolOutcome {
+            output: ris_protocol::ToolOutput {
+                content,
+                is_error,
+                presentation: Some(presentation),
+            },
+            mutations: Vec::new(),
+        })
+    }
+}
+
+impl ShellTool {
+    fn sandbox_label(&self) -> &'static str {
+        "configured"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{ProgressFn, SubagentRequest, ToolHost};
+    use ris_protocol::{CallId, SessionId, TodoItem, TurnId};
+    use ris_sandbox::{SandboxPolicy, create_sandbox};
+    use ris_skills::SkillRegistry;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct TestHost;
+    #[async_trait]
+    impl ToolHost for TestHost {
+        async fn set_todos(&self, _: Vec<TodoItem>) -> Result<(), String> {
+            Ok(())
+        }
+        async fn spawn_subagent(
+            &self,
+            _: SubagentRequest,
+            _: ProgressFn,
+            _: CancellationToken,
+        ) -> Result<String, String> {
+            Ok(String::new())
+        }
+        async fn ask_user(&self, _: String, _: Vec<String>) -> Result<String, String> {
+            Ok(String::new())
+        }
+        async fn spill(&self, name: &str, data: &[u8]) -> Result<String, String> {
+            let p = std::env::temp_dir().join(format!("ris-test-{name}"));
+            std::fs::write(&p, data).map_err(|e| e.to_string())?;
+            Ok(p.display().to_string())
+        }
+    }
+
+    fn ctx(ws: &std::path::Path) -> ToolContext {
+        ToolContext {
+            workspace: ws.to_path_buf(),
+            cwd: ws.to_path_buf(),
+            session_id: SessionId::from("sess_t"),
+            call_id: CallId::from("call_shell"),
+            turn_id: TurnId::from("turn_t"),
+            cancel: CancellationToken::new(),
+            sandbox: create_sandbox(SandboxPolicy::workspace_write(ws)),
+            skills: Arc::new(SkillRegistry::default()),
+            host: Arc::new(TestHost),
+            progress: Arc::new(|_| {}),
+            depth: 0,
+            allow_private_network: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_command_captures_exit_and_marks_errors() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = ctx(ws.path());
+        let out = ShellTool
+            .execute(
+                json!({"command": "echo hello; echo oops >&2; exit 4"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.output.is_error);
+        assert!(out.output.content.contains("exit_code: 4"));
+        assert!(out.output.content.contains("hello"));
+        assert!(out.output.content.contains("oops"));
+        assert_eq!(
+            out.output.presentation.as_ref().unwrap().kind,
+            ToolKind::Exec
+        );
+    }
+
+    #[tokio::test]
+    async fn spills_large_output_and_keeps_tail() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = ctx(ws.path());
+        let out = ShellTool.execute(json!({"command": "for i in $(seq 1 6000); do echo line-$i-xxxxxxxxxxxxxxxxxxxxxxxxxxxx; done"}), &ctx).await.unwrap();
+        assert!(out.output.content.contains("bytes omitted"));
+        assert!(out.output.content.contains("full output:"));
+        assert!(out.output.content.contains("line-6000-"));
+    }
+
+    #[tokio::test]
+    async fn timeout_marks_error() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = ctx(ws.path());
+        let out = ShellTool
+            .execute(json!({"command": "sleep 3", "timeout_ms": 100}), &ctx)
+            .await
+            .unwrap();
+        assert!(out.output.is_error);
+        assert!(out.output.content.contains("timed out"));
+    }
+}

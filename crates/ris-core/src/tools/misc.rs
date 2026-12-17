@@ -1,0 +1,340 @@
+use super::{SubagentRequest, Tool, ToolContext, ToolError, ToolOutcome, parse_args};
+use async_trait::async_trait;
+use ris_protocol::{
+    PermissionDescriptor, TodoItem, TodoStatus, ToolEffect, ToolKind, ToolPresentation, ToolSpec,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+// ---------------------------------------------------------------------------
+// update_plan
+// ---------------------------------------------------------------------------
+
+pub struct UpdatePlanTool;
+
+#[derive(Deserialize)]
+struct PlanTodoInput {
+    content: String,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdatePlanArgs {
+    todos: Vec<PlanTodoInput>,
+}
+
+#[async_trait]
+impl Tool for UpdatePlanTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "update_plan".into(),
+            description: "Create or replace the visible task plan. Use for multi-step work: keep 2-8 concise tasks and update statuses as you progress (only one task in_progress at a time).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
+        }
+    }
+
+    fn permission(&self, _args: &Value) -> PermissionDescriptor {
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: "Update plan".into(),
+            target: None,
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: UpdatePlanArgs = parse_args(&args)?;
+        if args.todos.len() > 50 {
+            return Err(ToolError::InvalidArgs(
+                "at most 50 todos are allowed".into(),
+            ));
+        }
+        let mut todos = Vec::new();
+        for t in args.todos {
+            let content = t.content.trim().to_string();
+            if content.is_empty() {
+                continue;
+            }
+            let status = match t.status.as_deref().unwrap_or("pending") {
+                "pending" | "todo" => TodoStatus::Pending,
+                "in_progress" | "doing" | "active" => TodoStatus::InProgress,
+                "completed" | "done" => TodoStatus::Completed,
+                other => {
+                    return Err(ToolError::InvalidArgs(format!(
+                        "invalid todo status `{other}` (use pending, in_progress, completed)"
+                    )));
+                }
+            };
+            todos.push(TodoItem { content, status });
+        }
+        ctx.host
+            .set_todos(todos.clone())
+            .await
+            .map_err(ToolError::Failed)?;
+        let completed = todos
+            .iter()
+            .filter(|t| t.status == TodoStatus::Completed)
+            .count();
+        let pres = ToolPresentation::new(ToolKind::Plan, "Update plan")
+            .with_summary(format!("{completed}/{} done", todos.len()));
+        Ok(ToolOutcome::ok(
+            format!(
+                "Plan updated: {} tasks, {completed} completed.",
+                todos.len()
+            ),
+            pres,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// use_skill
+// ---------------------------------------------------------------------------
+
+pub struct UseSkillTool;
+
+#[derive(Deserialize)]
+struct UseSkillArgs {
+    name: String,
+    #[serde(default)]
+    args: Option<String>,
+}
+
+#[async_trait]
+impl Tool for UseSkillTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "use_skill".into(),
+            description: "Load the full instructions of a skill listed in the Available skills section. Call this before doing work the skill covers. `args` is substituted into the skill's $ARGUMENTS / $1 placeholders.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Skill name from the catalog."},
+                    "args": {"type": "string", "description": "Optional arguments for the skill."}
+                },
+                "required": ["name"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let name = args
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("?")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("Load skill: {name}"),
+            target: Some(name),
+            preview: None,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: UseSkillArgs = parse_args(&args)?;
+        let expansion = match ctx
+            .skills
+            .expand(&args.name, args.args.as_deref().unwrap_or(""))
+        {
+            Ok(e) => e,
+            Err(e) => {
+                let available: Vec<&str> = ctx
+                    .skills
+                    .skills()
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect();
+                return Err(ToolError::Failed(format!(
+                    "{e}. Available skills: {}",
+                    if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                )));
+            }
+        };
+        let mut out = format!("# Skill: {}\n\n{}", expansion.skill.name, expansion.content);
+        if !expansion.resources.is_empty() {
+            let dir = expansion
+                .skill
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            out.push_str(&format!("\n\n## Bundled resources ({dir})\n"));
+            for r in &expansion.resources {
+                out.push_str(&format!("- {r}\n"));
+            }
+        }
+        let pres =
+            ToolPresentation::new(ToolKind::Skill, format!("Skill: {}", expansion.skill.name))
+                .with_summary(ris_protocol::truncate_chars(
+                    &expansion.skill.description,
+                    80,
+                ));
+        Ok(ToolOutcome::ok(out, pres))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// task (subagent)
+// ---------------------------------------------------------------------------
+
+pub struct TaskTool;
+
+#[derive(Deserialize)]
+struct TaskArgs {
+    description: String,
+    prompt: String,
+    #[serde(default, alias = "readOnly")]
+    read_only: Option<bool>,
+}
+
+#[async_trait]
+impl Tool for TaskTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "task".into(),
+            description: "Delegate a focused subtask to a subagent that works in its own persisted child session and returns a concise final report. The subagent inherits the workspace and model, cannot ask the user questions, and may delegate further only within the configured depth limit. In default (and plan) mode the subagent runs read-only; in accept-edits it may edit files; in yolo it has full tools. Best for independent exploration, research, or well-scoped read-only analysis.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Short 3-6 word label for the subtask."},
+                    "prompt": {"type": "string", "description": "Complete, self-contained instructions for the subagent, including what to report back."},
+                    "read_only": {"type": "boolean", "description": "Force the subagent to be read-only (recommended)."}
+                },
+                "required": ["description", "prompt"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let description = args
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("subtask")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("Subagent: {description}"),
+            target: Some(description),
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: TaskArgs = parse_args(&args)?;
+        let description = args.description.trim().to_string();
+        let prompt = args.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err(ToolError::InvalidArgs("prompt must not be empty".into()));
+        }
+        let req = SubagentRequest {
+            description: description.clone(),
+            prompt,
+            read_only: args.read_only.unwrap_or(false),
+            depth: ctx.depth,
+        };
+        let result = ctx
+            .host
+            .spawn_subagent(req, ctx.progress.clone(), ctx.cancel.clone())
+            .await
+            .map_err(ToolError::Failed)?;
+        let pres = ToolPresentation::new(ToolKind::Task, format!("Subagent: {description}"))
+            .with_summary("completed");
+        Ok(ToolOutcome::ok(format!("Subagent report:\n{result}"), pres))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ask_user
+// ---------------------------------------------------------------------------
+
+pub struct AskUserTool;
+
+#[derive(Deserialize)]
+struct AskUserArgs {
+    question: String,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+}
+
+#[async_trait]
+impl Tool for AskUserTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask_user".into(),
+            description: "Ask the user a clarifying question when you are blocked on a decision that only they can make. Prefer making reasonable assumptions and proceeding when the question is not blocking. Provide 2-4 short options when the answer is a choice.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "The question to show the user."},
+                    "options": {"type": "array", "items": {"type": "string"}, "description": "Optional suggested answers."}
+                },
+                "required": ["question"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let q = args
+            .get("question")
+            .and_then(|q| q.as_str())
+            .unwrap_or("?")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("Ask user: {q}"),
+            target: None,
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: AskUserArgs = parse_args(&args)?;
+        let question = args.question.trim().to_string();
+        if question.is_empty() {
+            return Err(ToolError::InvalidArgs("question must not be empty".into()));
+        }
+        let options = args.options.unwrap_or_default();
+        let answer = ctx
+            .host
+            .ask_user(question.clone(), options)
+            .await
+            .map_err(ToolError::Failed)?;
+        let pres = ToolPresentation::new(ToolKind::Other, "Ask user")
+            .with_summary(ris_protocol::truncate_chars(&question, 70));
+        Ok(ToolOutcome::ok(format!("User answered: {answer}"), pres))
+    }
+}

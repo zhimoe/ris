@@ -1,0 +1,713 @@
+# Ris
+
+**Ris** 是一个用 Rust 编写的 Agent Runtime + 编码/通用任务 CLI。它同时提供：
+
+- **终端 TUI**（ratatui）：面向程序员日常开发的全屏交互体验 —— 流式 Markdown、可折叠思考与工具卡、diff 预览、审批模态框、计划清单、上下文与队列面板、会话切换/回滚/分叉。
+- **无头 CLI**：`ris run` 支持文本流式或 JSONL 事件流输出，可用于脚本、CI 与自动化。
+- **云端与 Web 服务**：同一个 Runtime 通过 `ris serve` 暴露 REST + SSE API 和零构建嵌入式 Web UI；`ris attach` / `ris run --remote` 让本地终端连接远程会话。
+- **可扩展底座**：Provider 注册表（Anthropic / OpenAI 兼容 / Mock）、MCP（stdio 与 Streamable HTTP）、Skills、指令文件、Hooks、子代理、会话持久化与文件级回滚。
+
+> 设计来源与调研笔记见 [docs/RESEARCH.md](docs/RESEARCH.md)，架构细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，实施计划见 [docs/PLAN.md](docs/PLAN.md)。
+
+---
+
+## 目录
+
+1. [核心特性](#核心特性)
+2. [架构分层](#架构分层)
+3. [快速开始](#快速开始)
+4. [TUI 使用](#tui-使用)
+5. [CLI 命令](#cli-命令)
+6. [配置参考](#配置参考)
+7. [Provider 接入](#provider-接入)
+8. [Server、Web UI 与远程客户端](#serverweb-ui-与远程客户端)
+9. [MCP、Skills、指令文件与 Hooks](#mcpskills指令文件与-hooks)
+10. [权限、审批与沙箱](#权限审批与沙箱)
+11. [运行时语义](#运行时语义)
+12. [测试与验证](#测试与验证)
+13. [已知限制与后续演进](#已知限制与后续演进)
+
+---
+
+## 核心特性
+
+- **单一领域模型**：`Session → Turn → Item`；所有 UI（TUI / Web / CLI / 远程客户端）都消费同一份 `AgentEvent` 事件流和 `SessionSnapshot` 快照。
+- **追加式会话树**：`session.jsonl` + 原子 `meta.json` + `leaf` 游标；支持分支、`fork`、按消息回滚对话与文件。
+- **显式 Turn 状态机**：流式推理、工具批次、取消不变量、重试与退避、最大步数/Token 预算、压缩失败显式报错而非静默截断。
+- **可控并发输入**：运行中输入可按 `StartOrSteer`（步边界注入）或 `StartOrQueue`（后续队列）处理；`StartOrReject` 保证 HTTP 忙时返回 409。
+- **精确会话授权**：`AllowSession` 只放行本次调用的规范化签名，不会“一次允许整个 Shell”。
+- **硬性安全边界**：Plan 只读边界、受保护路径、危险命令、显式 deny 规则在 Yolo 模式下仍然生效。
+- **平台沙箱**：macOS Seatbelt（真实文件/网络隔离）、Linux bubblewrap（不可用时诚实降级并声明 `enforced=false`）、Windows 简化版（工作目录 + 清洗环境 + 超时 + 进程树终止，声明非 OS 隔离）。
+- **上下文压缩**：接近阈值时生成结构化摘要检查点（目标/进度/决策/文件/错误/待办/下一步），保留最近用户消息边界；手动 `/compact` 同样可用。
+- **文件回滚**：`write`/`edit` 记录修改前后内容哈希（内容寻址 blob）；回滚时先预检当前文件是否被外部修改，冲突则整体拒绝。
+- **多 Provider 归一化流**：Anthropic Messages（adaptive thinking、prompt caching、server-side refusal fallback）、OpenAI Chat Completions（OpenAI / DeepSeek / OpenRouter / Ollama / LM Studio）以及可离线运行的 Mock Provider。
+- **MCP**：自实现 stdio（逐行 JSON-RPC）与 Streamable HTTP（JSON/SSE）客户端；工具名 `mcp__<server>__<tool>` 消毒与 64 字符限制；分页、超时、资源与提示列表。
+- **远程与 Web**：Bearer Token（`/v1/*` 鉴权 + 常量时间比较）、loopback/非 loopback 绑定保护、2MB 请求体限制、SSE 回放/去重/心跳/失步 `resync`、嵌入式单文件 Web UI。
+- **终端安全**：外部文本在渲染前清除 ANSI/控制序列；Web UI 使用安全 DOM 构建，不将未信任文本注入 `innerHTML`。
+
+---
+
+## 架构分层
+
+依赖方向严格单向：`ris-protocol` 无内部依赖；能力 crate 互不依赖；`ris-tui` 仅依赖协议层；`ris-cli` 是唯一组合根。
+
+```
+                          ┌──────────────────────┐
+                          │    ris-protocol    │  领域模型 / 事件 / 命令 / DTO
+                          └──────────┬───────────┘
+        ┌──────────────┬───────────┼────────────┬──────────────┐
+        ▼              ▼           ▼            ▼              ▼
+ ┌──────────────┐ ┌───────────┐ ┌───────────┐ ┌───────────┐ ┌──────────────┐
+ │ris-provider│ │ris-skills│ │ris-sandbox│ │ ris-mcp │ │  ris-store │
+ │ 模型适配/流   │ │ 发现/展开  │ │ 进程隔离   │ │ MCP 客户端 │ │ JSONL/快照   │
+ └──────┬───────┘ └─────┬─────┘ └─────┬─────┘ └─────┬─────┘ └──────┬───────┘
+        └───────────────┴─────────────┼─────────────┴──────────────┘
+                                      ▼
+                          ┌──────────────────────┐
+                          │     ris-core       │  Runtime / Actor / Turn 状态机 /
+                          │                      │  工具 / 策略 / 上下文 / Hooks / 子代理
+                          └──────┬────────┬──────┘
+                                 │        │
+               ┌─────────────────┘        └────────────────┐
+               ▼                                           ▼
+      ┌────────────────┐   ┌───────────────┐   ┌──────────────┐   ┌──────────────┐
+      │  ris-client  │──▶│ ris-server  │   │  ris-tui   │   │  ris-cli   │
+      │   HTTP/SSE     │   │ axum + Web UI │   │  ratatui     │   │   组合根     │
+      └────────────────┘   └───────────────┘   └──────────────┘   └──────────────┘
+```
+
+| Crate | 职责 | 主要内部依赖 |
+|---|---|---|
+| `ris-protocol` | ID、消息/内容块、`Item`、`SessionEntry`、`AgentEvent`、命令与 DTO、Token 估算 | 无 |
+| `ris-provider` | `ModelProvider` trait、Anthropic / OpenAI Chat / Mock 适配器、SSE 解码、模型目录 | protocol |
+| `ris-skills` | `SKILL.md` 发现与参数展开、`AGENTS.md` 等指令文件层级 | protocol |
+| `ris-sandbox` | 沙箱策略、macOS Seatbelt / Linux bwrap / Windows 简化 / Host 执行后端 | protocol |
+| `ris-mcp` | MCP stdio 与 Streamable HTTP 客户端、连接池、工具注册与 mock server | protocol |
+| `ris-store` | `SessionStore` trait、`JsonlStore`、`MemoryStore`、blob/spill | protocol |
+| `ris-core` | 配置、策略引擎、工具系统、上下文/压缩、Turn 引擎、Actor、回滚/fork、子代理、Hooks | protocol + 上述能力 crate |
+| `ris-tui` | `TuiHost` 抽象、纯 reducer `App`、编辑器、Markdown、Aurora 主题、渲染缓存 | **仅 protocol** |
+| `ris-client` | `RisClient` REST 封装与 SSE `EventStream` | protocol |
+| `ris-server` | axum 路由、鉴权中间件、SSE 中心、嵌入式 Web UI | protocol + core |
+| `ris-cli` | `ris` 二进制：TUI、无头 run、serve/attach、会话/MCP/Skills/doctor/init | 全部 |
+
+---
+
+## 快速开始
+
+### 构建
+
+需要 Rust 工具链（edition 2024；本项目在 `rustc 1.100.0` 上开发与验证）。
+
+```bash
+git clone <repo> ris && cd ris
+cargo build --release -p ris-cli
+# 产物：target/release/ris
+export PATH="$PWD/target/release:$PATH"
+```
+
+### 不需要 API Key：离线体验
+
+Mock Provider 内置两个模型：
+
+- `mock`：回显最后一条用户消息；
+- `mock-demo`：按脚本执行「写文件 → 读文件 → 总结」，在 `default` 模式下触发真实审批流程。
+
+```bash
+# 1) 无头运行：默认模式下审批自动拒绝（明确说明未写入）
+ris run --provider mock --model mock-demo "demo"
+
+# 2) 无头运行并允许写入
+ris run --provider mock --model mock-demo --yolo "demo"
+cat ris-demo/hello.txt
+
+# 3) 启动全屏 TUI，按 1 允许写入
+ris --provider mock --model mock-demo
+```
+
+TUI 中输入 `demo` 回车 → 出现审批模态框（显示工具、参数与策略来源）→ 按 `1` 允许一次 → 观察流式文本、工具卡、diff 与侧栏文件列表。
+
+### 接入真实模型
+
+Anthropic 为默认 Provider，默认模型 `claude-opus-5-5`：
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...
+ris                      # 本地 TUI
+ris run "总结这个仓库的模块结构"
+```
+
+OpenAI 或 DeepSeek 可在项目 `.ris/config.toml`（或用户 `~/.config/ris/config.toml`）声明：
+
+```toml
+[model]
+provider = "deepseek"
+name = "deepseek-chat"
+
+[providers.deepseek]
+kind = "openai_chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+default_model = "deepseek-chat"
+models = ["deepseek-chat"]
+reasoning_replay = true
+```
+
+```bash
+export DEEPSEEK_API_KEY=sk-...
+ris models              # 查看已配置 Provider / 模型 / 价格 / 上下文窗口
+ris doctor              # 诊断配置、凭据来源、沙箱、MCP、Skills
+```
+
+本地 OpenAI 兼容服务（Ollama / LM Studio）当 `base_url` 含 `localhost` 或 `127.0.0.1` 时可不填 Key；务必设置 `models = ["模型名"]`。
+
+首次在项目中使用可执行 `ris init`，生成带注释的 `.ris/config.toml` 与 `AGENTS.md` 模板。
+
+---
+
+## TUI 使用
+
+### 布局
+
+- **Header**：工作区与分支、当前 Provider/模型、权限模式徽标、上下文占用与成本。
+- **Transcript**：用户消息、助手 Markdown、可折叠思考块、工具卡（参数摘要、状态、耗时、diff/输出）、压缩分隔卡、错误消息。
+- **Sidebar**（`Ctrl+B` 开关）：会话信息、上下文进度、待办计划、输入队列、已修改文件。
+- **Dock**：活动状态/spinner、队列提示、计划条、slash 命令补全、多行输入框、上下文提示。
+- **浮层**：审批、提问、命令面板、会话选择、模型选择、模式选择、回滚选择、队列管理、历史搜索、帮助/状态信息。
+
+### 快捷键
+
+| 按键 | 作用 |
+|---|---|
+| `Enter` | 发送；运行中发送为「步边界 steer」 |
+| `Tab` | 运行中：加入 follow-up 队列；空闲时：补全 slash 命令 |
+| `Shift+Enter` / `Ctrl+J` | 输入换行 |
+| `Esc` | 关闭浮层；运行中无浮层时取消当前 Turn |
+| `Ctrl+C` | 取消运行 / 清空输入 / 连按两次退出 |
+| `Ctrl+P` | 命令面板（搜索 slash 命令与操作） |
+| `Shift+Tab` | 循环权限模式：Default → Accept edits → Plan → Yolo → Default |
+| `Ctrl+O` | 展开/折叠工具输出与 diff |
+| `Ctrl+T` | 展开/折叠思考内容 |
+| `Ctrl+B` | 切换侧栏 |
+| `Ctrl+R` | 搜索输入历史（持久化于 `<data_dir>/history.jsonl`） |
+| `PgUp` / `PgDn`、`Shift+↑/↓`、鼠标滚轮 | 滚动转录；上滚冻结跟随并显示新输出提示，回到底部恢复跟随 |
+| `F1` | 帮助（快捷键、slash 命令、审批键位） |
+| 编辑器 | `Ctrl+A/E` 行首/行尾，`Ctrl+K/U` 删除到行尾/行首，`Ctrl+W` 删词，`Alt+B/F` 按词移动 |
+
+### 审批与提问
+
+审批模态框选项：
+
+- `1` 或 `y`：仅本次允许；
+- `2` 或 `s`：本会话内允许这个**精确调用**（工具 + 规范化参数签名一致才命中）；
+- `3` 或 `n` 或 `Esc`：拒绝（工具返回 `User denied this tool call.`）。
+
+模态框展示策略来源（例如 `mode_default`、`allow_rule`、`protected_path` 等），多个审批/提问按 FIFO 排队展示；重连或切换会话时快照中的 `pending` 请求会恢复弹出。`ask_user` 工具触发提问模态框（可选预设选项或自由输入）。
+
+### Slash 命令
+
+| 命令 | 说明 |
+|---|---|
+| `/help` | 显示快捷键、命令与审批说明 |
+| `/new` | 新建会话 |
+| `/sessions` | 浏览并切换会话 |
+| `/model [provider/model]` | 切换模型（不带参数打开选择器） |
+| `/mode [plan\|default\|accept-edits\|yolo]` | 切换权限模式 |
+| `/plan` | 进入只读 Plan 模式 |
+| `/compact` | 摘要并压缩当前上下文 |
+| `/rewind` | 选择一条用户消息，回滚对话与文件到该消息之前 |
+| `/fork` | 将当前会话分叉为新会话 |
+| `/queue` | 查看或移除排队输入（也可在侧栏/Dock 查看） |
+| `/status` | 显示会话、模型、模式、上下文、队列等状态 |
+| `/quit` | 退出 |
+
+---
+
+## CLI 命令
+
+全局参数适用于所有子命令：`--provider`、`--model`、`--mode`、`--yolo`、`--cwd`、`--config`、`--api-key`、`--base-url`、`--data-dir`、`--sandbox`、`-c/--continue`、`--resume [ID]`、`--verbose`。
+
+```bash
+# TUI（无子命令）
+ris [--provider mock --model mock-demo]
+ris -c                         # 继续当前工作区最近会话
+ris --resume <session-id-prefix>
+
+# 无头执行
+ris run [PROMPT]...            # 无 PROMPT 时从 stdin 读取
+  --format text|json             # text：流式文本 + 工具摘要；json：JSONL AgentEvent
+  --json                         # 等价 --format json
+  --quiet                        # 仅输出助手文本
+  --max-steps N
+  --remote URL [--token T]       # 对远程 Ris Server 执行
+```
+
+`ris run` 在无头模式下对审批默认**拒绝**（安全），并自动以非交互说明回答 `ask_user`。使用 `--yolo`、`--mode accept-edits` 或 allow 规则可放行相应操作。退出码：完成 `0`，失败/错误 `1`，取消 `130`。
+
+```bash
+# 会话管理（ID 支持唯一前缀）
+ris sessions list
+ris sessions show <id> [--json]
+ris sessions export <id> [-o session.md]
+ris sessions delete <id>
+
+# 模型与诊断
+ris models
+ris doctor
+ris init [--force]
+
+# 扩展
+ris mcp list
+ris mcp test [server-name]
+ris skills list
+ris skills show <name> --args "prod env=eu"
+
+# 隐藏测试命令
+ris debug-mcp-server           # 内置 mock MCP stdio 服务器（用于测试/演示）
+```
+
+数据目录默认 `$RIS_HOME` 或 `~/.ris`，结构：
+
+```
+<data_dir>/
+  history.jsonl
+  sessions/<session-id>/
+    session.jsonl      # 第 1 行 SessionHeader，之后每行一个 SessionEntry
+    meta.json          # 原子写入的会话元数据与 leaf 游标
+    blobs/<sha256>     # 内容寻址的文件快照
+    spill/<name>       # 工具超长输出全文
+```
+
+---
+
+## 配置参考
+
+配置合并顺序（后者覆盖前者）：**内置默认值 → 用户配置 `$XDG_CONFIG_HOME/ris/config.toml`（默认 `~/.config/ris/config.toml`）→ 项目配置 `<workspace>/.ris/config.toml` → 环境变量 → CLI 参数**。`--config FILE` 会替换用户配置文件路径。
+
+```toml
+[model]
+provider = "anthropic"
+name = "claude-opus-5-5"
+# max_output_tokens = 32768
+
+[providers.anthropic]
+kind = "anthropic"                  # anthropic | openai_chat | mock
+api_key_env = "ANTHROPIC_API_KEY"
+# api_key = "..."                   # 不推荐；优先使用环境变量
+# base_url = "https://api.anthropic.com"
+# auth = "x-api-key"                # x-api-key | bearer
+# models = ["claude-opus-5-5", "claude-sonnet-5-5"]
+# context_window = 1000000
+max_output_tokens = 32768
+thinking = true                     # false 关闭 adaptive thinking
+# effort = "high"                   # low | medium | high | xhigh | max
+refusal_fallback = true             # 官方端点 + 支持的模型启用 server-side fallback
+
+[providers.openai]
+kind = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+default_model = "gpt-5"
+models = ["gpt-5"]
+context_window = 128000
+max_tokens_field = "max_tokens"     # max_tokens | max_completion_tokens
+# reasoning_replay = false
+# [providers.openai.headers]
+# "X-Custom" = "value"
+
+[providers.deepseek]
+kind = "openai_chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+default_model = "deepseek-chat"
+models = ["deepseek-chat"]
+reasoning_replay = true
+
+[permissions]
+mode = "default"                    # plan | default | accept-edits | yolo
+allow = ["shell(git status*)", "shell(cargo test*)"]
+deny = ["shell(rm -rf /*)", "shell(curl * | sh)", "write(**/.env)"]
+
+[sandbox]
+mode = "workspace_write"            # read_only | workspace_write | danger_full_access
+network = false
+# extra_writable = ["/tmp/build-cache"]
+
+[agent]
+max_steps = 32
+auto_compact = true
+compact_threshold = 0.8             # 0.3–0.98
+keep_ratio = 0.25                   # 压缩时保留末尾比例 0.05–0.7
+max_turn_tokens = 0                 # 0 = 不限制
+max_depth = 2                       # 子代理最大嵌套深度 0–5
+
+[skills]
+# extra_dirs = ["~/shared-skills"]
+
+[ui]
+sidebar = true
+mouse = true
+
+[server]
+bind = "127.0.0.1:8787"
+workspace_root = "."                # 所有会话 cwd 必须位于此目录内
+# token = "..."                     # 直接写 token（不推荐）
+# token_env = "RIS_SERVER_TOKEN"  # 默认环境变量名
+# cors_origin = "https://app.example.com"
+max_sessions = 64                   # 内存中活动会话句柄上限
+
+[mcp.servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+[[hooks]]
+event = "pre_tool_use"
+matcher = "shell"                   # 正则，匹配 tool_name
+command = "python3 ~/.ris/hooks/check_shell.py"
+timeout_ms = 5000
+```
+
+### 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `RIS_HOME` | 数据目录（会话、历史）；默认 `~/.ris` |
+| `RIS_PROVIDER` | 选择 Provider（覆盖配置文件） |
+| `RIS_MODEL` | 选择模型（覆盖配置文件） |
+| `RIS_API_KEY` | 所选 Provider 的 API Key（当 Provider 未显式配置 key/key_env 时生效） |
+| `RIS_BASE_URL` | 所选 Provider 的 Base URL |
+| `RIS_MODE` | 权限模式（`plan` / `default` / `accept-edits` / `yolo`） |
+| `RIS_SERVER_TOKEN` | `ris serve` 的 Bearer Token（或 `[server].token_env` 指定的变量） |
+| `RIS_TOKEN` | 客户端（`attach` / `run --remote`）Bearer Token（也可 `--token`） |
+| `XDG_CONFIG_HOME` | 决定用户配置目录 `$XDG_CONFIG_HOME/ris` |
+
+`ris doctor` 会打印最终合并后的配置路径、模型、模式、沙箱、各 Provider 凭据来源（不显示密钥）、MCP 与 Skills 统计。
+
+---
+
+## Provider 接入
+
+### Anthropic Messages
+
+- 端点：`POST {base_url}/v1/messages`，`x-api-key` 或 `Authorization: Bearer`。
+- 协议头 `anthropic-version: 2026-10-21`；流式 SSE。
+- 支持文本、思考（`adaptive` + summarized）、redacted thinking、工具调用与多块工具结果、usage/cache 字段、`stop_reason`（含 `refusal` / `max_tokens`）。
+- Prompt caching：在最后一个 system 块、最后一个工具定义、最后一条消息内容块设置 `cache_control: {type: "ephemeral"}`。
+- `thinking = true` 时发送 adaptive thinking；`effort` 映射到 `output_config.effort`。
+- 对官方端点且支持 fallback 的模型，`refusal_fallback = true` 时启用 `fallbacks: "default"` 与对应 beta 头；可关闭。
+- 内置模型目录：`claude-opus-5-5`（默认，1M 上下文，$4/$20 每百万 token）、`claude-sonnet-5-5`、`claude-haiku-5-5`、`claude-fable-5-2`、`claude-opus-5`、`claude-sonnet-5`。未知模型 ID 也可使用，上下文窗口估算为 200k，可用 `context_window` 覆盖。
+
+### OpenAI Chat Completions（兼容层）
+
+- 端点：`POST {base_url}/chat/completions`，覆盖 OpenAI、DeepSeek、OpenRouter、Ollama、LM Studio 等。
+- `stream_options.include_usage = true`；解析增量 `content`、`reasoning_content`/`reasoning`、`tool_calls`；结束时严格解析工具参数 JSON（失败则回传工具参数错误供模型纠正）。
+- 归一化 usage：缓存命中从输入中扣减（`prompt_tokens_details.cached_tokens` 或 DeepSeek 字段）。
+- `reasoning_replay = true`（DeepSeek 默认开启）在带工具调用的助手消息上回放 `reasoning_content`。
+- 本地端点（URL 含 `localhost`/`127.0.0.1`）允许无 Key。
+- `models` 不填时默认只有 `default_model`（默认 `gpt-5`）；自定义模型请显式列出。
+
+### Mock
+
+- `mock`：回显最后一条用户消息；
+- `mock-demo`：状态化演示脚本（写文件 → 读文件 → 总结）；工具被拒绝或失败时，最终回答如实说明未完成以及如何允许。
+
+---
+
+## Server、Web UI 与远程客户端
+
+### 启动 Server
+
+```bash
+# 本地开发（默认 127.0.0.1:8787，无 token 时仅允许 loopback）
+ris serve --provider mock --model mock-demo
+
+# 对公网/容器暴露：必须配置 token
+export RIS_SERVER_TOKEN="$(openssl rand -hex 32)"
+ris serve \
+  --bind 0.0.0.0:8787 \
+  --workspace-root /srv/ris-workspace \
+  --provider anthropic
+```
+
+- 绑定非 loopback 地址且未配置 Token 时，`serve` 直接拒绝启动。
+- 配置 Token 后，所有 `/v1/*` 请求需 `Authorization: Bearer <token>`（常量时间比较）；`GET /` 与 `GET /healthz` 公开，Web UI 在页面底部输入 Token 后调用 API。
+- `--cors-origin <ORIGIN>` 可允许指定来源的浏览器跨域调用；默认同源。
+- 请求体上限 2MB；`server.max_sessions` 限制内存中活动会话句柄数，超出返回 409。
+- 会话 `cwd`（创建时传 `cwd`）必须 canonicalize 后位于 `workspace_root` 内，`..` 或绝对路径越界返回 400。
+
+### 嵌入式 Web UI
+
+打开 `http://<bind>/`：
+
+- 左侧会话列表：新建、切换、删除；底部连接状态与 Token 输入；
+- Header：会话标题、模式选择（plan/default/accept-edits/yolo）、模型选择、上下文条、成本、Compact 与 Fork；
+- Transcript：用户/助手消息（安全 DOM Markdown）、思考块、工具卡（参数摘要、状态、耗时、可展开 diff/输出）、错误、压缩分隔卡；
+- 审批与提问模态框：允许一次 / 本会话精确允许 / 拒绝；
+- 输入区：发送、取消当前 Turn、Queue（follow-up）、待办与队列条（可移除排队项）；
+- 使用 `fetch` + `ReadableStream` 消费 SSE 并携带 `Authorization` 头；断线后自动重连，收到 `resync` 或重连时重新拉取快照并从 `last_seq` 继续订阅。
+
+### HTTP / SSE API
+
+| 方法 & 路径 | 说明 |
+|---|---|
+| `GET /` | 嵌入式 Web UI（公开） |
+| `GET /healthz` | `{status:"ok", name:"ris", version}`（公开） |
+| `GET /v1/models` | 可用 Provider/模型目录与默认选择 |
+| `GET /v1/sessions` | 会话摘要列表 |
+| `POST /v1/sessions` | 创建会话：`{title?, cwd?, provider?, model?, mode?}`，返回 `SessionSnapshot` |
+| `GET /v1/sessions/{id}` | 快照：meta、items、queue、running、context、last_seq、pending 审批/提问 |
+| `DELETE /v1/sessions/{id}` | 删除会话 |
+| `POST /v1/sessions/{id}/messages` | `{text, images?, mode?, client_id?}`；`mode` 默认 `start_or_steer`；`Started` 返回 200，`Steered`/`Queued` 返回 202，`Rejected` 返回 409 |
+| `GET /v1/sessions/{id}/events?after_seq=N` | SSE 流：`event: agent` + `id: <seq>` + `data: AgentEvent`；支持 `Last-Event-ID`；心跳 15s；失步时发 `event: resync` |
+| `POST /v1/sessions/{id}/cancel` | 取消当前 Turn |
+| `POST /v1/sessions/{id}/approvals/{request_id}` | `{ "choice": "allow_once" \| "allow_session" \| "deny" }` |
+| `POST /v1/sessions/{id}/questions/{request_id}` | `{ "answer": "..." }` |
+| `POST /v1/sessions/{id}/mode` | `{ "mode": "plan" \| "default" \| "accept_edits" \| "yolo" }` |
+| `POST /v1/sessions/{id}/model` | `{ "provider": "...", "model": "..." }` |
+| `POST /v1/sessions/{id}/compact` | 触发手动压缩 |
+| `POST /v1/sessions/{id}/rewind` | `{ "entry_id": "..." }`（Item ID 与 Entry ID 一致） |
+| `POST /v1/sessions/{id}/fork` | 分叉当前会话并返回新会话快照 |
+| `DELETE /v1/sessions/{id}/queue/{queue_id}` | 移除排队项 |
+
+SSE 语义：服务端先注册订阅再回放 `seq > after_seq` 的 backlog，随后推送实时事件并去重；若 `after_seq` 早于最旧缓冲或广播 lag，发送 `event: resync`，客户端重新拉取快照并从快照 `last_seq` 重新订阅，避免漏事件或重复展示。
+
+示例：
+
+```bash
+TOKEN=test-token
+BASE=http://127.0.0.1:8787
+
+SID=$(curl -s -X POST "$BASE/v1/sessions" \
+  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"mode":"default"}' | jq -r .meta.id)
+
+curl -N "$BASE/v1/sessions/$SID/events?after_seq=0" \
+  -H "Authorization: Bearer $TOKEN" &
+```
+
+### 远程 TUI 与远程无头执行
+
+```bash
+ris attach http://server:8787 --token "$RIS_TOKEN"
+ris run --remote http://server:8787 --token "$RIS_TOKEN" "修复测试失败"
+```
+
+`ris-client` 与 `ris-tui` 的 `TuiHost` 解耦：本地 TUI 使用 `LocalHost`（直接调用 Runtime），远程 TUI 使用 `RemoteHost`（HTTP + SSE），两者行为一致；同一会话重新订阅时会取消旧的转发任务。
+
+### 部署建议
+
+- 使用反向代理（Caddy/Nginx）终止 TLS，并仅暴露 `ris serve` 的端口。
+- 容器内仅挂载工作区目录为可写卷；`--workspace-root` 指向该卷。
+- 设置强随机 `RIS_SERVER_TOKEN`；不要将 `[providers.*].api_key` 明文写入镜像，使用环境变量或 `api_key_env`。
+- Linux 镜像安装 `bubblewrap`（如 `apt-get install -y bubblewrap ca-certificates`）以启用真实进程沙箱；缺少 `bwrap` 时 Ris 会回退到 Host 并在 `doctor`/工具状态中声明未强制执行。
+- 参考 `Dockerfile` 草案：
+
+```dockerfile
+FROM rust:1 AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p ris-cli
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates bubblewrap \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/ris /usr/local/bin/ris
+WORKDIR /workspace
+EXPOSE 8787
+ENV RIS_SERVER_TOKEN=change-me
+ENTRYPOINT ["ris", "serve", "--bind", "0.0.0.0:8787", "--workspace-root", "/workspace"]
+```
+
+---
+
+## MCP、Skills、指令文件与 Hooks
+
+### MCP
+
+在用户配置或项目 `.ris/config.toml` 中声明：
+
+```toml
+[mcp.servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# enabled = true
+# timeout_ms = 120000
+
+[mcp.servers.docs]
+url = "https://mcp.example.com/mcp"
+[mcp.servers.docs.headers]
+Authorization = "Bearer ${DOCS_TOKEN}"
+```
+
+- stdio：换行分隔 JSON-RPC 2.0；`initialize` → `notifications/initialized` → 分页 `tools/list` / `resources/list` / `prompts/list`；stderr 记入日志。
+- Streamable HTTP：`POST` 携带 `Accept: application/json, text/event-stream`，处理 `mcp-session-id` 与 JSON/SSE 响应，关闭时 `DELETE`。
+- 工具暴露为 `mcp__<server>__<tool>`（超过 64 字符时附加稳定哈希后缀）；默认 `External` 效果需要审批；支持 `readOnlyHint` 判断并发安全。
+- 验证：`ris mcp list`、`ris mcp test [server]`。
+
+### Skills
+
+技能目录扫描顺序（同名时前面优先）：项目 `.ris/skills`、`.agents/skills` → 用户 `~/.ris/skills`、`~/.agents/skills` → `[skills].extra_dirs`。每个技能是包含 `SKILL.md` 的目录（支持嵌套），frontmatter 使用简单 YAML 子集：
+
+```markdown
+---
+name: deploy
+description: Deploy the service
+allowed-tools: [shell, read]
+---
+# Deploy
+Deploy $1 to $env with $ARGUMENTS. See scripts/run.sh.
+```
+
+参数展开支持 `$ARGUMENTS`、`$1..$9`、`$ARGUMENTS[n]`、`$name`（由 `key=value` 或位置参数推导）。系统提示只注入技能名、描述与路径；模型匹配任务后调用 `use_skill` 工具按需加载正文与附带资源列表。`disable-model-invocation: true` 的技能不出现在目录中，但仍可通过名称加载。使用 `ris skills list` / `ris skills show <name> --args "..."` 检查。
+
+### 指令文件
+
+从工作区根到 `cwd` 的每一级目录，按顺序查找第一个存在的文件：`AGENTS.override.md` → `AGENTS.md` → `RIS.md` → `CLAUDE.md`；单文件上限 64KB，总预算受控并注明截断；注入系统提示的项目指令区。
+
+### Hooks
+
+```toml
+[[hooks]]
+event = "pre_tool_use"          # user_prompt_submit | pre_tool_use | post_tool_use |
+matcher = "shell|write"         # post_tool_use_failure | stop | subagent_stop
+command = "python3 ~/.ris/hooks/check.py"
+timeout_ms = 10000
+```
+
+- 在 workspace 中执行 `/bin/sh -c <command>`（Windows `cmd /C`），stdin 输入 JSON 事件字段：`hook_event_name`、`session_id`、`cwd`、`workspace` 以及事件特定字段（`prompt`、`tool_name`、`tool_input`、`tool_output`、`is_error`、`turn_id`、`last_assistant_message` 等）；环境变量为白名单 + `RIS_HOOK_EVENT`、`RIS_WORKSPACE`。
+- 退出码 `0`：可选解析 stdout JSON：`{"decision":"block","reason":"..."}` 阻止；`{"additional_context":"..."}` 注入额外上下文；
+- 退出码 `2`：阻止（stderr 优先，其次 stdout 作为原因）；
+- 其他非零码 / 超时 / 启动失败：发出 `Notice(Warn)` 并放行（fail-open，避免 hook 故障锁死 Agent）。
+- 已接入事件：`user_prompt_submit`（阻止会生成 Error Item 并失败 Turn）、`pre_tool_use`（阻止生成拒绝的工具结果）、`post_tool_use` / `post_tool_use_failure`（仅注入上下文或警告）、`stop`（阻止时把原因作为反馈注入并继续推理，最多连续 8 次）、`subagent_stop`。
+- `post_tool_use*` 不能反转工具结果；hook 不能把策略的 `Deny` 变为 `Allow`。
+
+示例 `pre_tool_use` 脚本：
+
+```python
+#!/usr/bin/env python3
+import json, sys
+payload = json.load(sys.stdin)
+cmd = (payload.get("tool_input") or {}).get("command", "")
+if "rm -rf /" in cmd:
+    print(json.dumps({"decision": "block", "reason": "refusing destructive command"}))
+    sys.exit(0)
+```
+
+---
+
+## 权限、审批与沙箱
+
+### 策略求值顺序（`ris-core::policy`）
+
+1. **Plan 边界**：`mode == plan` 且工具非只读 → `Deny`；
+2. **受保护路径**：写 `.git/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.ris`、`~/.config/ris`、`~/.config/gh` 等 → `Deny`；
+3. **危险命令**：破坏性 Shell 模式（如 `rm -rf /`、`mkfs.*`、`dd of=/dev/...`、fork bomb）→ `Deny`；
+4. **显式 deny 规则**：如 `shell(rm *)`、`write(**/.env)` → `Deny`；
+5. **显式 allow 规则** → `Allow`；
+6. **会话精确授权**（规范化参数哈希一致） → `Allow`；
+7. **模式默认**：按下表给出 `Allow` / `Ask`。
+
+规则语法：`tool` 或 `tool(glob)`，工具名与目标值（shell 命令文本、文件相对路径、URL、技能名等）支持 glob；`deny` 规则在用户配置与项目配置间累加。
+
+### 模式矩阵
+
+| 效果 | Plan | Default | AcceptEdits | Yolo |
+|---|---|---|---|---|
+| ReadOnly | Allow | Allow | Allow | Allow |
+| WorkspaceWrite | Deny | Ask | Allow | Allow |
+| Exec / Network / External | Deny | Ask | Ask | Allow |
+
+任何 `Ask` 生成带 `PermissionProvenance { stage, rule, detail }` 的 `ApprovalRequest`；无人应答（无头模式）默认拒绝。拒绝的工具结果为错误文本，Item 状态 `Denied`。`Shift+Tab` 顺序：Default → AcceptEdits → Plan → Yolo → Default。
+
+### 沙箱后端
+
+| 平台 | 实现 | 隔离 |
+|---|---|---|
+| macOS | `sandbox-exec -p <SBPL>`：写限制在工作区/临时目录/额外允许目录，只读模式禁止写，`network=false` 禁止网络 | 真实强制（`enforced=true`） |
+| Linux | `bwrap`：只读绑定根、可写绑定工作区、独立 `/tmp`、按策略 `--unshare-net`；找不到 `bwrap` 时回退 Host 并声明 `enforced=false` | 可用时强制 |
+| Windows | 简化版：工作目录、清洗后的最小环境、独立 TEMP、超时与 `taskkill /T /F` 进程树终止 | **非 OS 级隔离**（`enforced=false`, `detail="windows-basic"`） |
+| Host | `danger_full_access` 时直接执行 | 无 |
+
+Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB，返回给模型前截断为头 16KB + 尾 16KB，完整内容写入会话 `spill/`；Unix 上使用 `setsid` + 进程组终止保证超时/取消不会遗留子进程。
+
+---
+
+## 运行时语义
+
+### 事件与提交
+
+- `AgentEvent { seq, session_id, turn_id, timestamp, payload }`；`seq` 每会话单调递增；同时写入回放缓冲（4096）并广播（2048）。
+- `SubmitMode`：
+
+| 调用方 | `SubmitMode` | 空闲 | 运行中 | 取消中 |
+|---|---|---|---|---|
+| TUI Enter / `run` | `StartOrSteer` | Started | Steered | Queued |
+| TUI Tab / Web Queue | `StartOrQueue` | Started | Queued（follow-up） | Queued |
+| HTTP 需要严格拒绝时 | `StartOrReject` | Started | Rejected（409） | Rejected |
+
+- **Steer** 只在两次模型调用之间、工具结果全部落库后注入，并发送 `input_injected`；**Follow-up** 仅在 Turn 以 `Completed` 结束时按 FIFO 自动消费；失败/取消后保留在队列中，不阻塞下一次提交。
+- 取消不变量：流式已产生文本保留并完成 Item；未执行的 `tool_use` 合成取消/错误结果，保证请求中 `tool_use`/`tool_result` 严格配对；审批等待者被统一取消。
+
+### 工具与压缩
+
+- 内置工具：`read`、`ls`、`glob`、`grep`、`write`、`edit`、`shell`、`web_fetch`、`update_plan`、`use_skill`、`task`、`ask_user` 及动态 MCP 工具。
+- 只读工具批次可并发（`join_all`），其余顺序执行；完成事件可即时发出，但持久化与模型工具结果严格按调用顺序。
+- 自动压缩触发条件：估算上下文 > `context_window * compact_threshold`（默认 0.8）。摘要使用独立无工具模型调用（2 次尝试）；失败时持久化 Error Item 并告警，最多重试两轮压缩；若仍 > 98% 则 Turn 以明确错误失败。模型返回上下文超限时先尝试一次紧急压缩。手动 `/compact` 走同一摘要流程。
+- 推理重试只发生在尚未产出任何可见内容且错误可重试时（最多 4 次尝试，指数退避并尊重 `retry_after`）；已有流式输出的回合不重试，避免重复内容。
+
+### 会话、回滚、Fork 与子代理
+
+- `fork` 创建新会话并复制当前活动路径条目，`parent` 指向源会话。
+- `rewind(entry_id)` 把对话 leaf 移回目标用户消息之前，并对该路径上的文件变更按时间倒序折叠目标状态（写回或删除），逐文件预检当前哈希是否等于最后一次记录的 `after_hash`；任何冲突都会整体拒绝并列出冲突文件。无法追踪的 Shell 副作用不回滚，并在通知中说明。
+- 子代理通过 `task` 工具启动，运行在持久化的子会话中（`parent` 指向父会话）：默认模式/Plan 只读，AcceptEdits 可编辑文件，Yolo 拥有完整工具；不弹审批，Ask 类调用在子会话中被拒绝；`[agent].max_depth` 限制嵌套深度；进度通过 `ItemProgress` 回传父工具项；完成后触发 `subagent_stop` hook。
+
+---
+
+## 测试与验证
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+当前测试覆盖 11 个 crate，共 116 个测试（单元 + 集成）：
+
+- **protocol / provider**：序列化形状、请求体与 SSE 解析（本地 mock HTTP 服务）、Anthropic/OpenAI 流式文本+工具+思考+usage/cache、错误分类与重试字段、MockProvider 脚本。
+- **sandbox**：策略生成；macOS 上真实 `sandbox-exec` 测试工作区写成功、工作区外写失败、只读模式写失败、禁网；超时/取消杀进程组。
+- **skills / store / mcp**：发现优先级、参数展开、指令层级、JSONL 往返、损坏尾行容错、blob/spill、stdio 握手与工具调用、HTTP JSON/SSE 响应。
+- **core**：纯文本回合、工具循环、审批（allow once / session / deny）、steer/followup 队列与移除、流中取消、工具中取消杀进程、压缩成功与失败显式报错、回滚与冲突检测、子代理持久化子会话、hooks block/stop、Plan 只读边界、模式/模型切换、事件回放与 fork、事件中心 backlog/gap 去重。
+- **tui**：reducer 键位/事件、TestBackend 渲染（用户/流式/工具/diff/审批/侧栏/队列/帮助/窄屏）、滚动缓存与不越界断言。
+- **server / client / cli**：鉴权与公开页面、workspace_root 越界拒绝、创建→消息→SSE→审批→完成、409 忙冲突、SSE 回放与实时投递、回滚/fork/模式/模型/队列 HTTP 接口、`ris run` 文本与 JSONL、mock-demo 拒绝诚实性与 yolo 写入、会话前缀操作、MCP CLI 端到端、init/doctor/skills/serve 保护、环境变量覆盖配置。
+
+交叉目标编译检查（仅语法/类型隔离验证）：
+
+```bash
+cargo check -p ris-sandbox --target x86_64-pc-windows-msvc
+cargo check -p ris-sandbox --target x86_64-unknown-linux-musl
+```
+
+真实终端与浏览器验证已完成：本地 TUI（tmux：审批、工具卡展开、思考展开、slash 补全、状态浮层、退出清理）、远程 TUI（`ris attach`）、真实浏览器 Web UI（token 连接、审批模态框、工具 diff、模式切换与响应式布局）。
+
+---
+
+## 已知限制与后续演进
+
+- **认证模型**：当前是共享 Bearer Token 级别的最小认证，不含多租户账号/RBAC/OAuth；公网部署请依赖 TLS 反向代理与强随机 Token。
+- **Windows 沙箱**：只做简化可信声明版本，不提供 OS 级文件系统/网络隔离。
+- **Linux 沙箱**：依赖 `bwrap`；缺失时回退 Host 并明确声明 `enforced=false`。
+- **图片输入**：协议与 Provider 支持 `InputImage`，但当前 TUI/Web UI 输入框仅支持文本；图片附件可通过 HTTP API 直接提交。
+- **持久化恢复**：不保存进行中 Turn 的审批等待现场；进程崩溃后重新加载会话会跳过损坏尾行并修复 leaf，但不会恢复未完成的 Turn。
+- **回滚范围**：仅覆盖 `write`/`edit` 记录的文件变更；Shell 命令产生的副作用不可回滚并在通知中说明。
+- **MCP**：未实现 OAuth 授权流程与延迟工具搜索；stdio server 配置视为运维侧可信配置。
+- **Hooks**：已接入 6 类事件（见上文），未提供 `session_start` / `pre_compact` / `post_compact` 事件。
+- **存储**：`JsonlStore` 适合单机与中小规模部署；多实例共享存储需要替换为数据库/对象存储实现（`SessionStore` trait 已抽象）。
+- **可演进方向**：Turn 级检查点恢复、SQLite/S3 存储、能力锁级工具并发、Worktree 子代理、Web 端图片上传与多用户鉴权、MCP OAuth、ACP 前端接入。
+
+---
+
+## 文档
+
+- [docs/RESEARCH.md](docs/RESEARCH.md)：对 niya、mote、codex-rs、goose/oi-kit、pi、agy、Claude Code 的调研与 Ris 的 TUI 语法提炼。
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：Crate 分层、领域模型、事件/命令、Turn 状态机、工具/权限/沙箱、Provider、上下文压缩、持久化与回滚、MCP、Hooks、Server/TUI/CLI 与安全模型。
+- [docs/PLAN.md](docs/PLAN.md)：分阶段实施计划与验收状态。
