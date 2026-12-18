@@ -1,4 +1,4 @@
-name: Cross-compile Windows
+name: Build Windows x64
 
 on:
   push:
@@ -9,8 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  windows-gnu:
+  windows-x64:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +25,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-zigbuild
         run: cargo install cargo-zigbuild --locked

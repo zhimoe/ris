@@ -134,8 +134,14 @@ target/x86_64-pc-windows-gnu/release/ris.exe   # PE32+ console x86-64
 
 - 依赖环境：`zig`（在 Zig 0.17.1 上验证）、`cargo-zigbuild`（0.25.0 验证）、Rust target `x86_64-pc-windows-gnu`。
 - 选择 GNU target 是因为 Zig 自带 MinGW 头文件与库，可直接交叉编译 `reqwest → rustls → aws-lc-sys` 的原生 C 代码；`x86_64-pc-windows-msvc` 需要额外的 Windows SDK 头文件（可用 `xwin`/`cargo-xwin`），当前脚本会明确拒绝并提示。
-- 脚本会检查产物是否为 PE（`MZ` magic）；`.github/workflows/cross-windows.yml` 在 CI 中执行同样构建并上传 `ris.exe` artifact。
+- 脚本会检查产物是否为 PE（`MZ` magic）；`.github/workflows/cross-windows.yml` 在 CI 中执行同样构建、校验 PE 并上传 `ris-windows-x64` artifact。
 - 交叉编译验证的是 Windows 可执行产物；真实 Windows 运行时行为（尤其简化版 Windows 沙箱）仍建议在 Windows 机器或 CI runner 上做冒烟测试。
+
+#### 平台构建与测试 CI
+
+- `.github/workflows/ci.yml`：在 Ubuntu x86-64 与 macOS（`macos-latest`，Apple Silicon / arm64）上运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。macOS 任务同时覆盖 Seatbelt 沙箱测试；测试大量使用 Unix shell 命令，因此不在 Windows 上运行。
+- `.github/workflows/build-macos.yml`：在 Apple Silicon runner 上以 `aarch64-apple-darwin` 构建 release 版 `ris-cli`，校验产物为 Mach-O arm64 后上传 `ris-macos-arm64` artifact。
+- `.github/workflows/cross-windows.yml`：在 Ubuntu 上用 Zig + `cargo-zigbuild` 交叉编译 Windows x86-64 `ris.exe`，校验 PE 后上传 `ris-windows-x64` artifact。
 
 ### 不需要 API Key：离线体验
 
@@ -741,7 +747,11 @@ cargo check -p ris-sandbox --target x86_64-unknown-linux-musl
 cargo win64
 ```
 
-CI 工作流 `.github/workflows/cross-windows.yml` 会在 push/PR 时构建并校验 `ris.exe` 产物。
+CI 工作流（push/PR 时触发）：
+
+- `.github/workflows/ci.yml`：Ubuntu x86-64 与 macOS arm64 上执行 fmt、clippy 与全部 workspace 测试；
+- `.github/workflows/build-macos.yml`：构建并上传 macOS arm64 `ris` 可执行文件；
+- `.github/workflows/cross-windows.yml`：Zig 交叉编译并上传 Windows x64 `ris.exe`。
 
 真实终端与浏览器验证已完成：本地 TUI（tmux：审批、工具卡展开、思考展开、slash 补全、状态浮层、退出清理）、远程 TUI（`ris attach`）、真实浏览器 Web UI（token 连接、审批模态框、工具 diff、模式切换与响应式布局）。
 

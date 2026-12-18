@@ -1,0 +1,45 @@
+name: Build macOS ARM64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner
+        run: 'test "$(uname -m)" = "arm64"'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ris-cli (release)
+        run: cargo build --release --locked -p ris-cli --target aarch64-apple-darwin
+
+      - name: Verify Mach-O arm64 executable
+        run: |
+          BIN=target/aarch64-apple-darwin/release/ris
+          test -f "$BIN"
+          file "$BIN"
+          lipo -archs "$BIN"
+          lipo -archs "$BIN" | grep -qw arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ris-macos-arm64
+          path: target/aarch64-apple-darwin/release/ris
+          if-no-files-found: error

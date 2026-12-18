@@ -520,7 +520,7 @@ ris debug-mcp-server   内置测试用 MCP stdio 服务器（隐藏子命令）
 - 无头 `run` 的审批默认拒绝（安全）；若策略允许（如 `--mode accept-edits`、`--yolo` 或规则 allow）则直接执行；`ask_user` 自动以非交互说明回答。`--format json` 输出 JSONL `AgentEvent`，`--format text` 流式打印助手文本、工具摘要与错误，`--quiet` 仅打印助手文本。退出码：完成 0，失败/错误 1，被取消 130。`run --remote URL` 通过 `RisClient` 在服务端创建会话、提交、订阅 SSE 并同样无头处理审批/提问。
 - `ris serve` 启动时打印 URL 与 token 是否启用；Web UI 在 `/`。
 - 隐藏 `debug-mcp-server` 让 CLI 的端到端测试可以真实走 stdio MCP 握手、列工具与调用，而不依赖外部脚本。
-- **交叉编译（Windows）**：`scripts/build-windows.sh`（及 `.cargo/config.toml` 的 `cargo win64` alias）使用 `cargo-zigbuild` + Zig 以 `x86_64-pc-windows-gnu` 目标构建 `target/x86_64-pc-windows-gnu/release/ris.exe`；Zig 提供 MinGW 头文件/库并编译 `aws-lc-sys` 的 C/汇编部分。脚本校验 `MZ`/PE 头；MSVC target 因缺少 Windows SDK 头文件被拒绝并提示使用 `xwin`/`cargo-xwin`。`.github/workflows/cross-windows.yml` 负责 CI 构建与 artifact 上传。
+- **交叉编译（Windows）**：`scripts/build-windows.sh`（及 `.cargo/config.toml` 的 `cargo win64` alias）使用 `cargo-zigbuild` + Zig 以 `x86_64-pc-windows-gnu` 目标构建 `target/x86_64-pc-windows-gnu/release/ris.exe`；Zig 提供 MinGW 头文件/库并编译 `aws-lc-sys` 的 C/汇编部分。脚本校验 `MZ`/PE 头；MSVC target 因缺少 Windows SDK 头文件被拒绝并提示使用 `xwin`/`cargo-xwin`。`.github/workflows/cross-windows.yml` 负责 CI 构建与 `ris-windows-x64` artifact 上传；`.github/workflows/build-macos.yml` 在 Apple Silicon runner 上构建并上传 `ris-macos-arm64`；`.github/workflows/ci.yml` 在 Ubuntu x86-64 与 macOS arm64 上运行 fmt/clippy/`cargo test --workspace`（Windows 未纳入测试矩阵，因为测试依赖 Unix shell 命令）。
 
 ---
 
