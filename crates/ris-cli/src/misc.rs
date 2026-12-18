@@ -1,5 +1,6 @@
 //! Non-runtime CLI commands: sessions, models, mcp, skills, doctor, init.
 
+use ris_core::audit::{audit_path, read_entries, verify_file};
 use ris_core::config::RuntimeConfig;
 use ris_mcp::McpManager;
 use ris_protocol::*;
@@ -49,6 +50,68 @@ pub async fn resolve_session(store: &JsonlStore, id_or_prefix: &str) -> Result<S
                 .join(", ")
         )),
     }
+}
+
+fn resolve_audit_path(data_dir: &Path, file: Option<&str>) -> std::path::PathBuf {
+    file.map(std::path::PathBuf::from)
+        .unwrap_or_else(|| audit_path(data_dir))
+}
+
+pub fn audit_verify(data_dir: &Path, file: Option<&str>) -> Result<(), String> {
+    let path = resolve_audit_path(data_dir, file);
+    match verify_file(&path) {
+        Ok(v) => {
+            let short = &v.last_hash[..12.min(v.last_hash.len())];
+            println!("audit chain OK: {} entries (last hash {short})", v.entries);
+            Ok(())
+        }
+        Err(e) => Err(format!("audit verification failed: {e}")),
+    }
+}
+
+pub fn audit_list(
+    data_dir: &Path,
+    limit: usize,
+    json: bool,
+    file: Option<&str>,
+) -> Result<(), String> {
+    let path = resolve_audit_path(data_dir, file);
+    let mut entries = read_entries(&path).map_err(e)?;
+    if limit > 0 && entries.len() > limit {
+        entries = entries.split_off(entries.len() - limit);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries).map_err(e)?);
+        return Ok(());
+    }
+    for entry in entries {
+        let tool = entry
+            .tool
+            .as_deref()
+            .map(|t| format!(" tool={t}"))
+            .unwrap_or_default();
+        let status = entry
+            .status
+            .as_deref()
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        let detail = entry
+            .detail
+            .as_deref()
+            .map(|d| format!(" — {d}"))
+            .unwrap_or_default();
+        println!(
+            "{:>5}  {}  {}  {}{}{}{}",
+            entry.seq,
+            format_ts(entry.timestamp),
+            entry.session_id,
+            entry.action,
+            tool,
+            status,
+            detail
+        );
+    }
+    Ok(())
 }
 
 pub async fn sessions_list(cfg: &RuntimeConfig) -> Result<(), String> {

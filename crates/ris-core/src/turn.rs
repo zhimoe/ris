@@ -23,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_INFER_ATTEMPTS: u32 = 4;
 const MAX_STOP_HOOK_BLOCKS: u32 = 8;
+const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
+const OUTPUT_CONTINUATION_PROMPT: &str = "Your previous response was cut off at the model's maximum output token limit. Continue directly from where it stopped. Do not repeat text that was already produced, do not add any preamble, and finish the response.";
 
 #[derive(Clone, Debug)]
 pub struct TurnReport {
@@ -123,27 +125,7 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
 }
 
 fn max_output_for(shared: &SharedSession, info: &ModelInfo) -> u32 {
-    let wanted = shared
-        .inner
-        .config
-        .model
-        .max_output_tokens
-        .or_else(|| {
-            shared
-                .inner
-                .config
-                .providers
-                .get(&shared.inner.config.model.provider)
-                .and_then(|p| {
-                    if p.max_output_tokens > 0 {
-                        Some(p.max_output_tokens)
-                    } else {
-                        None
-                    }
-                })
-        })
-        .unwrap_or(16_384);
-    wanted.min(info.max_output_tokens.max(256))
+    shared.inner.config.max_output_for(info)
 }
 
 fn backoff_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
@@ -227,6 +209,9 @@ async fn run_turn_inner(
     let mut compact_failures = 0u32;
     let mut emergency_compactions = 0u32;
     let mut stop_blocks = 0u32;
+    let mut continuation_count = 0u32;
+    let mut pending_continuation: Option<String> = None;
+    let mut appending_final_text = false;
     let max_steps = shared.inner.config.agent.max_steps;
 
     loop {
@@ -313,7 +298,11 @@ async fn run_turn_inner(
                 };
                 let messages = {
                     let path = active_path(&entries, meta.leaf.as_ref());
-                    build_messages(&path)
+                    let mut msgs = build_messages(&path);
+                    if let Some(note) = &pending_continuation {
+                        msgs.push(Message::user(note.clone()));
+                    }
+                    msgs
                 };
                 let system = assemble_system(&shared, &meta, &extra_sections);
                 let estimate = estimate_tokens_messages(&system, &messages);
@@ -387,6 +376,7 @@ async fn run_turn_inner(
         ));
 
         let outcome = infer_step(&shared, &control, &request).await;
+        pending_continuation = None;
 
         // Accounting + context usage.
         total_usage += outcome.usage;
@@ -481,20 +471,60 @@ async fn run_turn_inner(
         }
 
         if !outcome.text.trim().is_empty() {
-            final_text = Some(outcome.text.clone());
+            if appending_final_text {
+                let prev = final_text.take().unwrap_or_default();
+                final_text = Some(format!("{prev}{}", outcome.text));
+            } else {
+                final_text = Some(outcome.text.clone());
+            }
         }
+        appending_final_text = false;
         let stop_reason = outcome.stop_reason.unwrap_or(StopReason::EndTurn);
         if stop_reason == StopReason::MaxTokens {
-            let msg = "Response was truncated at the maximum output token limit; partial output was kept. Send a follow-up like \"continue\" to finish.".to_string();
-            emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
-            return build_report(
-                &shared,
-                TurnStatus::Failed,
-                total_usage,
-                cost_usd,
-                Some(msg),
-                final_text,
+            if continuation_count < MAX_OUTPUT_CONTINUATIONS {
+                continuation_count += 1;
+                pending_continuation = Some(OUTPUT_CONTINUATION_PROMPT.to_string());
+                appending_final_text = true;
+                shared.emit(
+                    Some(turn_id.clone()),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Warn,
+                        message: format!(
+                            "Output reached the maximum token limit; continuing automatically ({}/{MAX_OUTPUT_CONTINUATIONS})",
+                            continuation_count
+                        ),
+                    },
+                );
+                step_no += 1;
+                continue;
+            }
+            let has_text = final_text
+                .as_deref()
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false);
+            if !has_text {
+                let msg = "Response was truncated at the maximum output token limit before any visible output was produced.".to_string();
+                emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
+                return build_report(
+                    &shared,
+                    TurnStatus::Failed,
+                    total_usage,
+                    cost_usd,
+                    Some(msg),
+                    final_text,
+                );
+            }
+            shared.emit(
+                Some(turn_id.clone()),
+                EventPayload::Notice {
+                    level: NoticeLevel::Warn,
+                    message: format!(
+                        "Response reached the maximum output token limit after {MAX_OUTPUT_CONTINUATIONS} automatic continuations; partial output was kept."
+                    ),
+                },
             );
+            // Truncated tool calls are never executed; fall through to normal
+            // completion (steering, stop hooks, Completed) with the partial text.
         }
         if stop_reason == StopReason::Refusal {
             let msg = "The model refused to complete this request.".to_string();
@@ -522,7 +552,7 @@ async fn run_turn_inner(
             );
         }
 
-        if !outcome.tool_calls.is_empty() {
+        if stop_reason != StopReason::MaxTokens && !outcome.tool_calls.is_empty() {
             control.emit_progress(&format!(
                 "running {} tool call(s)",
                 outcome.tool_calls.len()
@@ -1350,7 +1380,7 @@ async fn execute_tool_batch(
         for (plan, (res, duration_ms)) in plans.into_iter().zip(results) {
             let name = plan.call.name.clone();
             let args = plan.call.arguments.clone();
-            let (status, outcome) = if cancelled_now {
+            let (status, mut outcome) = if cancelled_now {
                 (
                     ItemStatus::Cancelled,
                     synthetic_failure(
@@ -1383,6 +1413,7 @@ async fn execute_tool_batch(
                     ),
                 }
             };
+            crate::redact::redact_tool_outcome(&mut outcome);
             let text = outcome.output.content.clone();
             let is_err = outcome.output.is_error;
             run_post_hook(
@@ -1539,7 +1570,7 @@ async fn execute_tool_batch(
         let duration_ms = started.elapsed().as_millis() as u64;
         let name = plan.call.name.clone();
         let args = plan.call.arguments.clone();
-        let (status, outcome) = match res {
+        let (status, mut outcome) = match res {
             Ok(out) => {
                 let st = if out.output.is_error {
                     ItemStatus::Failed
@@ -1564,6 +1595,7 @@ async fn execute_tool_batch(
                 synthetic_failure(&name, ItemStatus::Failed, format!("Error: {e}")),
             ),
         };
+        crate::redact::redact_tool_outcome(&mut outcome);
         let text = outcome.output.content.clone();
         let is_err = outcome.output.is_error;
         run_post_hook(

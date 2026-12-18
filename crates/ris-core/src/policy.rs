@@ -160,17 +160,25 @@ impl PolicyEngine {
                 Some("Plan mode is read-only; switch mode to run this tool."),
             );
         }
-        // 2. Protected paths.
-        if !desc.effect.is_read_only()
-            && let Some(target) = desc.target.as_deref()
-            && let Some(reason) = self.protected_path_reason(target)
-        {
-            return PolicyDecision::new(
-                Decision::Deny,
-                "protected_path",
-                Some("protected_path"),
-                Some(&reason),
-            );
+        // 2. Protected paths. File tools describe a concrete target path;
+        // shell commands are scanned for write-like operations that target a
+        // protected path (read-only commands mentioning `.git/` stay allowed).
+        if !desc.effect.is_read_only() {
+            let reason = match desc.effect {
+                ToolEffect::Exec => self.shell_protected_write_reason(&desc.summary),
+                _ => desc
+                    .target
+                    .as_deref()
+                    .and_then(|target| self.protected_path_reason(target)),
+            };
+            if let Some(reason) = reason {
+                return PolicyDecision::new(
+                    Decision::Deny,
+                    "protected_path",
+                    Some("protected_path"),
+                    Some(&reason),
+                );
+            }
         }
         let target = desc.target.as_deref().unwrap_or(desc.summary.as_str());
         // 3. Dangerous commands.
@@ -251,6 +259,91 @@ impl PolicyEngine {
         )
     }
 
+    /// Shell-aware protected path check: only reject commands that perform a
+    /// write-like operation (redirection, mutating command, `sed -i`, `-delete`)
+    /// touching `.git` or a protected home directory. Commands like
+    /// `cat .git/HEAD` or `grep -r --exclude-dir=.git` remain allowed.
+    fn shell_protected_write_reason(&self, command: &str) -> Option<String> {
+        let lower = command.to_ascii_lowercase();
+        for segment in lower.split([';', '&', '|', '\n']) {
+            let tokens: Vec<&str> = segment.split_whitespace().collect();
+            if tokens.is_empty() {
+                continue;
+            }
+            let cmd = tokens[0].rsplit('/').next().unwrap_or(tokens[0]);
+            let mutating = matches!(
+                cmd,
+                "rm" | "mv"
+                    | "cp"
+                    | "tee"
+                    | "touch"
+                    | "mkdir"
+                    | "chmod"
+                    | "chown"
+                    | "truncate"
+                    | "ln"
+            ) || (cmd == "sed"
+                && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i")))
+                || (cmd == "perl" && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i")))
+                || tokens.contains(&"-delete");
+            let mut protected_reason: Option<String> = None;
+            let mut redirects_to_protected = false;
+            for (i, tok) in tokens.iter().enumerate() {
+                let next = tokens.get(i + 1).copied();
+                if let Some(reason) = self.shell_token_protected_reason(tok) {
+                    protected_reason = Some(reason);
+                }
+                if let Some(target) = redirect_target(tok, next)
+                    && let Some(reason) = self.shell_token_protected_reason(target)
+                {
+                    redirects_to_protected = true;
+                    protected_reason = Some(reason);
+                }
+            }
+            if redirects_to_protected || (mutating && protected_reason.is_some()) {
+                return protected_reason;
+            }
+        }
+        None
+    }
+
+    fn shell_token_protected_reason(&self, token: &str) -> Option<String> {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | ';' | ',' | ':' | '[' | ']' | '{' | '}'
+            )
+        });
+        if cleaned.is_empty() {
+            return None;
+        }
+        let path_part = cleaned
+            .rsplit_once('=')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(cleaned);
+        if let Some(reason) = self.protected_path_reason(path_part) {
+            return Some(reason);
+        }
+        // Home-relative protected roots (`~/.ssh`, `~/.aws`, `~/.config/ris`, …).
+        let expanded = if let Some(rest) = path_part.strip_prefix("~/") {
+            crate::config::home_dir()?.join(rest)
+        } else {
+            PathBuf::from(path_part)
+        };
+        if expanded.is_absolute() {
+            let norm = lexical_normalize(&expanded);
+            for root in &self.protected_roots {
+                if norm.starts_with(root) {
+                    return Some(format!(
+                        "writing under protected path `{}` is blocked",
+                        root.display()
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     fn protected_path_reason(&self, target: &str) -> Option<String> {
         let rel = target.trim_start_matches("./");
         if rel == ".git"
@@ -277,6 +370,17 @@ impl PolicyEngine {
         }
         None
     }
+}
+
+fn redirect_target<'a>(token: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+    let t = token.trim_start_matches(|c: char| c.is_ascii_digit());
+    if t == ">" || t == ">>" || t == ">|" {
+        return next;
+    }
+    t.strip_prefix(">>")
+        .or_else(|| t.strip_prefix(">|"))
+        .or_else(|| t.strip_prefix('>'))
+        .filter(|rest| !rest.is_empty())
 }
 
 fn lexical_normalize(p: &Path) -> PathBuf {
@@ -466,6 +570,50 @@ mod tests {
         // Session grants never override deny rules.
         let granted = p.evaluate("shell", &desc(ToolEffect::Exec, "rm notes.txt"), true);
         assert!(matches!(granted.decision, Decision::Deny));
+    }
+
+    #[test]
+    fn shell_protected_paths_allow_reads_but_block_writes() {
+        let ws = tempfile::tempdir().unwrap();
+        let p = PolicyEngine::new(PermissionMode::Yolo, &[], &[], ws.path());
+        for cmd in [
+            "cat .git/HEAD",
+            "grep -rn TODO --exclude-dir=.git .",
+            "git status",
+            "git diff -- .gitignore",
+            "ls .git/refs/heads",
+            "find . -path ./.git -prune -o -type f -print",
+        ] {
+            let d = p.evaluate("shell", &desc(ToolEffect::Exec, cmd), false);
+            assert!(
+                matches!(d.decision, Decision::Allow),
+                "read-only command should be allowed: {cmd} -> {d:?}"
+            );
+        }
+        for cmd in [
+            "echo x > .git/config",
+            "echo x >> .git/hooks/pre-commit",
+            "rm -rf .git",
+            "mv .git/config .git/config.bak",
+            "sed -i s/a/b/ .git/config",
+            "tee .git/config",
+            "find .git -type f -delete",
+            "echo key >> ~/.ssh/authorized_keys",
+        ] {
+            let d = p.evaluate("shell", &desc(ToolEffect::Exec, cmd), false);
+            assert!(
+                matches!(d.decision, Decision::Deny),
+                "protected write should be denied: {cmd} -> {d:?}"
+            );
+            assert_eq!(d.provenance.stage, "protected_path", "{cmd}");
+        }
+        // Ordinary redirections and normal shell writes stay allowed under Yolo.
+        let d = p.evaluate(
+            "shell",
+            &desc(ToolEffect::Exec, "cargo test > /tmp/out.txt 2>&1"),
+            false,
+        );
+        assert!(matches!(d.decision, Decision::Allow));
     }
 
     #[test]

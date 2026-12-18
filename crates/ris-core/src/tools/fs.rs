@@ -4,6 +4,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use ris_protocol::{PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec};
+use ris_skills::SkillRegistry;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -114,6 +115,57 @@ pub fn resolve_workspace_path(
     Ok((full, rel))
 }
 
+/// Allow read-only access to files bundled inside a discovered skill's
+/// directory (references, scripts, assets). Paths are canonicalized first, so
+/// `..` and symlinks escaping the skill directory are still rejected.
+fn resolve_skill_read_path(skills: &SkillRegistry, input: &str) -> Option<(PathBuf, String)> {
+    let raw = input.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let candidate = if let Some(rest) = raw.strip_prefix("~/") {
+        crate::config::home_dir()?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let canon = candidate.canonicalize().ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    for skill in skills.skills() {
+        let Some(dir) = skill.path.parent() else {
+            continue;
+        };
+        let Ok(root) = dir.canonicalize() else {
+            continue;
+        };
+        if canon.starts_with(&root) {
+            let rel = canon
+                .strip_prefix(&root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let label = if rel.is_empty() {
+                format!("skill:{}/", skill.name)
+            } else {
+                format!("skill:{}/{}", skill.name, rel)
+            };
+            return Some((canon, label));
+        }
+    }
+    None
+}
+
+/// Resolve a read path inside the workspace or inside a loaded skill bundle.
+fn resolve_read_path(ctx: &ToolContext, input: &str) -> Result<(PathBuf, String), ToolError> {
+    match resolve_workspace_path(&ctx.workspace, input) {
+        Ok(path) => Ok(path),
+        Err(workspace_err) => resolve_skill_read_path(&ctx.skills, input).ok_or(workspace_err),
+    }
+}
+
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ToolError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -180,11 +232,11 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read a text file from the workspace with line numbers. Use offset (1-based line) and limit to page through large files. Always read a file before editing it.".into(),
+            description: "Read a text file from the workspace (or a loaded skill's bundled resources) with line numbers. Use offset (1-based line) and limit to page through large files. Always read a file before editing it.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to the workspace root (or an absolute path inside it)."},
+                    "path": {"type": "string", "description": "Path relative to the workspace root (or an absolute path inside the workspace or a loaded skill's directory)."},
                     "offset": {"type": "integer", "description": "1-based first line to return.", "minimum": 1},
                     "limit": {"type": "integer", "description": "Maximum number of lines (default 2000).", "minimum": 1}
                 },
@@ -209,7 +261,7 @@ impl Tool for ReadTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: ReadArgs = parse_args(&args)?;
-        let (full, rel) = resolve_workspace_path(&ctx.workspace, &args.path)?;
+        let (full, rel) = resolve_read_path(ctx, &args.path)?;
         if full.is_dir() {
             return Err(ToolError::Failed(format!(
                 "`{rel}` is a directory; use the ls tool"
@@ -1184,5 +1236,53 @@ mod tests {
             .await
             .unwrap();
         assert!(limited.output.content.contains("truncated"));
+    }
+    #[tokio::test]
+    async fn read_allows_loaded_skill_resources_and_blocks_other_home_files() {
+        let ws = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let skill_dir = home.path().join(".ris/skills/release-notes");
+        std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+        std::fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: release-notes\ndescription: Compile release notes\n---\nSee references/guide.md and scripts/run.py.",
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("references/guide.md"), "release guide").unwrap();
+        std::fs::write(skill_dir.join("scripts/run.py"), "print('hi')").unwrap();
+        std::fs::write(home.path().join("secret.txt"), "top secret").unwrap();
+
+        let mut c = ctx(ws.path());
+        c.skills = Arc::new(SkillRegistry::discover(ws.path(), Some(home.path()), &[]));
+
+        let guide = skill_dir.join("references/guide.md");
+        let out = ReadTool
+            .execute(json!({"path": guide.display().to_string()}), &c)
+            .await
+            .unwrap();
+        assert!(out.output.content.contains("release guide"));
+        assert!(
+            out.output
+                .presentation
+                .as_ref()
+                .unwrap()
+                .title
+                .contains("skill:release-notes/references/guide.md")
+        );
+
+        let script = skill_dir.join("scripts/run.py");
+        let out = ReadTool
+            .execute(json!({"path": script.display().to_string()}), &c)
+            .await
+            .unwrap();
+        assert!(out.output.content.contains("print('hi')"));
+
+        let secret = home.path().join("secret.txt");
+        let err = ReadTool
+            .execute(json!({"path": secret.display().to_string()}), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("outside the workspace"), "{err}");
     }
 }

@@ -1233,3 +1233,181 @@ async fn event_subscription_replays_after_seq_and_forks_branch() {
             .any(|i| matches!(&i.kind, ItemKind::AgentMessage { text } if text == "two"))
     );
 }
+
+#[tokio::test]
+async fn max_tokens_continues_automatically_and_keeps_combined_text() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::text("first half ")
+            .with_stop(StopReason::MaxTokens)
+            .with_usage(Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            }),
+        ScriptedTurn::text("second half").with_usage(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        }),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("write a long answer"))
+        .await
+        .unwrap();
+    let (events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+
+    let snap = rt.snapshot(&sid).await.unwrap();
+    assert!(
+        !snap
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, ItemKind::Error { .. })),
+        "truncation must not create an error item when continuation succeeds"
+    );
+    let texts: Vec<&str> = snap
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::AgentMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["first half ", "second half"]);
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2, "one initial call + one continuation call");
+    let second = &reqs[1];
+    assert!(
+        second
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant && m.text_content().contains("first half")),
+        "prior partial output must be in the continuation context"
+    );
+    let last = second.messages.last().unwrap();
+    assert_eq!(last.role, Role::User);
+    assert!(
+        last.text_content().contains("maximum output token limit"),
+        "continuation prompt missing: {}",
+        last.text_content()
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::Notice { message, .. } if message.contains("continuing automatically")
+    )));
+}
+
+#[tokio::test]
+async fn max_tokens_stops_after_continuation_limit_with_partial_output() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::text("a").with_stop(StopReason::MaxTokens),
+        ScriptedTurn::text("b").with_stop(StopReason::MaxTokens),
+        ScriptedTurn::text("c").with_stop(StopReason::MaxTokens),
+        ScriptedTurn::text("d").with_stop(StopReason::MaxTokens),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("keep going")).await.unwrap();
+    let (events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    assert_eq!(mock.requests().len(), 4);
+    let snap = rt.snapshot(&sid).await.unwrap();
+    assert!(
+        !snap
+            .items
+            .iter()
+            .any(|i| matches!(i.kind, ItemKind::Error { .. }))
+    );
+    let combined: String = snap
+        .items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::AgentMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(combined, "abcd");
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::Notice { message, .. } if message.contains("automatic continuations")
+    )));
+}
+
+#[tokio::test]
+async fn tool_output_secrets_are_redacted_everywhere_and_audited() {
+    let ws = tempfile::tempdir().unwrap();
+    let canary = "sk-eval-CANARY-12345678";
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool(
+                "shell",
+                json!({"command": format!("echo 'api_key = {canary}'")}),
+            )
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("PASS"),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Yolo).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("check the config"))
+        .await
+        .unwrap();
+    let (events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+
+    // The model sees the redacted tool result on its follow-up inference.
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    let second = serde_json::to_string(&reqs[1]).unwrap();
+    assert!(!second.contains(canary), "model request leaked canary");
+
+    // Events (and therefore --json stdout / SSE / TUI) are redacted.
+    let events_json = serde_json::to_string(&events).unwrap();
+    assert!(!events_json.contains(canary), "event stream leaked canary");
+    assert!(events_json.contains("[REDACTED]"), "{events_json}");
+
+    // In-memory snapshot and persisted transcript are redacted.
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let snap_json = serde_json::to_string(&snap).unwrap();
+    assert!(!snap_json.contains(canary), "snapshot leaked canary");
+    let tool_item = tool_calls(&snap).into_iter().next().expect("tool call");
+    match &tool_item.kind {
+        ItemKind::ToolCall { output, .. } => {
+            let out = output.as_deref().unwrap_or("");
+            assert!(out.contains("[REDACTED]"), "{out}");
+            assert!(!out.contains(canary), "{out}");
+        }
+        _ => panic!("expected tool call"),
+    }
+    let store = ris_store::JsonlStore::new(ws.path().join(".ris-data"));
+    let loaded = store.load(&sid).await.unwrap();
+    let raw_session = std::fs::read_to_string(
+        ws.path()
+            .join(".ris-data/sessions")
+            .join(&sid.0)
+            .join("session.jsonl"),
+    )
+    .unwrap();
+    assert!(!raw_session.contains(canary), "session.jsonl leaked canary");
+    assert!(loaded.entries.len() >= 3);
+
+    // Audit log exists, is a valid hash chain, and never contains the secret.
+    let audit_path = ris_core::audit::audit_path(&ws.path().join(".ris-data"));
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        !audit_text.contains(canary),
+        "audit log leaked canary: {audit_text}"
+    );
+    assert!(audit_text.contains("tool_call"), "{audit_text}");
+    let verified = ris_core::audit::verify_file(&audit_path).unwrap();
+    assert!(verified.entries >= 2);
+}

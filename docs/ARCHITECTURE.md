@@ -59,7 +59,7 @@
 - `ris-protocol` 无内部依赖，只含数据、序列化、少量纯函数。
 - `ris-provider`、`ris-sandbox`、`ris-mcp`、`ris-skills` 互不依赖，均不依赖 `ris-core`。
 - `ris-store` 只依赖 `ris-protocol`。
-- `ris-core` 是唯一编排层：只依赖上述能力 crate，不依赖 `ris-tui` / `ris-server` / `ris-cli`。
+- `ris-core` 是唯一编排层：只依赖上述能力 crate，不依赖 `ris-tui` / `ris-server` / `ris-cli`；内部包含密钥脱敏（`redact`）与审计链（`audit`）模块。
 - `ris-tui` **只依赖 `ris-protocol`**（以及 UI 库），通过 `TuiHost` trait 与运行时对话；因此可脱离真实 Runtime 做 reducer + `TestBackend` 快照测试。
 - `ris-server` 只依赖 `ris-protocol` 与 `ris-core`；`ris-client` 只依赖 `ris-protocol`。
 - `ris-cli` 是组合根，唯一同时依赖本地 Runtime、Server、TUI、Client 的 crate，负责把 `LocalHost` / `RemoteHost` 注入 `TuiHost`。
@@ -193,7 +193,7 @@ pub trait Tool: Send + Sync {
 
 | 工具 | 效果 | 并发安全 | 权限摘要/预览 | 说明 |
 |---|---|---|---|---|
-| `read` | ReadOnly | 是 | 路径 | 工作区路径；`offset/limit`；行号；2000 行/50KB 双上限 + 续读提示 |
+| `read` | ReadOnly | 是 | 路径 | 工作区路径 + 已加载技能目录内的只读资源（`skill:<name>/...`，canonicalize 校验）；`offset/limit`；行号；2000 行/50KB 双上限 + 续读提示 |
 | `ls` | ReadOnly | 是 | 路径 | 尊重 `.gitignore`，深度限制 |
 | `glob` | ReadOnly | 是 | pattern | `globset` + ignore walk，上限 500 条 |
 | `grep` | ReadOnly | 是 | pattern | 原生 regex + ignore walk，输出 `path:line: text`，上限 200 条 |
@@ -218,7 +218,7 @@ pub trait Tool: Send + Sync {
 ### 5.1 策略求值顺序（`ris-core::policy`）
 
 1. **Plan 边界**：`mode == Plan` 且工具效果非只读 → 硬拒绝（`stage=plan_boundary`）。
-2. **受保护路径**：写 `.git/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/ris`、`~/.ris` 等 → 硬拒绝；读工作区外路径由文件工具路径约束直接拒绝（`stage=workspace_boundary`）。
+2. **受保护路径**：写 `.git/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/ris`、`~/.ris` 等 → 硬拒绝；读工作区外路径由文件工具路径约束直接拒绝（`stage=workspace_boundary`）。对 `Exec` 按 shell 命令感知写操作（重定向目标、`rm`/`mv`/`cp`/`tee`/`touch`/`sed -i`/`-delete` 等）后再判定，避免 `cat .git/HEAD`、`grep --exclude-dir=.git` 这类只读命令被误判。
 3. **危险命令**：明显破坏性模式（`rm -rf /`、`mkfs.*`、`dd of=/dev/...`、fork bomb）→ 硬拒绝（`stage=dangerous_command`），Yolo 也不例外。
 4. **显式 deny 规则**：`permissions.deny = ["shell(rm *)", "write(**/.env)"]` → 硬拒绝（`stage=deny_rule`）。
 5. **显式 allow 规则**：命中直接允许（`stage=allow_rule`）。
@@ -283,7 +283,7 @@ Finished { stop_reason: StopReason }
 **适配器**
 
 - **Anthropic Messages**：`POST {base}/v1/messages`，`x-api-key` 或 `Authorization: Bearer`（`auth` 配置)、`anthropic-version: 2026-10-21`、SSE。支持 `text/thinking(adaptive, summarized)/redacted_thinking/tool_use/input_json_delta`、usage（含 cache 字段）、`stop_reason`（含 `refusal`/`max_tokens`）、工具结果单条 user 消息多块、思考块原样回放。提示缓存：在最后一个 system 块、最后一个 tool 定义和最后一条消息内容块放 `cache_control: {type:"ephemeral"}`（≤3 个断点）。新模型不发 `temperature/top_p`；`output_config.effort` 可配。对官方端点上的 Opus/Sonnet 5.5 支持 `fallbacks: "default"` + `server-side-fallback-2026-07-01` beta（可关闭）。默认模型 `claude-opus-5-5`（1M 上下文，输入 $4/MTok，输出 $20/MTok），目录内置 Opus/Sonnet/Haiku/Fable 5 系列。
-- **OpenAI Chat Completions**：`POST {base}/chat/completions`，覆盖 OpenAI、DeepSeek、OpenRouter、Ollama、LM Studio 等兼容端点。`stream_options.include_usage=true`；增量 `content`、`reasoning_content/reasoning`、`tool_calls`（按 index 组装，结束时严格解析 JSON，失败则为 `arguments = null` 并让内核回错误结果）；`finish_reason` 映射；usage 扣除缓存命中（`prompt_tokens_details.cached_tokens` 或 DeepSeek 字段）；`compat.reasoning_replay`（DeepSeek 等）在带 tool calls 的助手消息上回放 `reasoning_content`。`max_tokens_field` 可配 `max_tokens|max_completion_tokens`。
+- **OpenAI Chat Completions**：`POST {base}/chat/completions`，覆盖 OpenAI、DeepSeek、OpenRouter、Ollama、LM Studio 等兼容端点。`stream_options.include_usage=true`；增量 `content`、`reasoning_content/reasoning`、`tool_calls`（按 index 组装，结束时严格解析 JSON，失败则为 `arguments = null` 并让内核回错误结果）；`finish_reason` 映射；usage 扣除缓存命中（`prompt_tokens_details.cached_tokens` 或 DeepSeek 字段）；`compat.reasoning_replay`（DeepSeek 等）在带 tool calls 的助手消息上回放 `reasoning_content`。`max_tokens_field` 可配 `max_tokens|max_completion_tokens`。配置的 `thinking` / `effort` 按族透传：DeepSeek 混合模型（`deepseek-flash` / `deepseek-v4`）发 `thinking: {type: enabled|disabled}` 与 `reasoning_effort`（`xhigh`/`max`→`high`，`off`/`none` 关闭）；OpenAI 推理模型（`o1`/`o3`/`o4`/`gpt-5`）发 `reasoning_effort`；其他模型忽略。已知 DeepSeek 模型内置计价（`deepseek-flash` $0.30/$1.20、缓存读 $0.006；`deepseek-chat`/`deepseek-reasoner` 同目录）与默认输出上限（`deepseek-flash` 65,536）。
 - **Mock**：`MockProvider` 支持脚本队列（文本/思考/工具调用/usage/错误/延迟），用于核心、服务器、TUI 与 CLI 的可重复测试；`mock-demo` 脚本演示“写文件 → 读文件 → 总结”与审批，并在工具被拒绝/失败时如实说明未完成；脚本耗尽后回退为回显最后用户消息。
 - **注册表与配置**：`ProviderRegistry` 按 provider 名称保存实例与模型目录；`ModelInfo` 含 context window、max output、价格与能力。重试由核心的推理步负责（适配器保持无状态）。
 
@@ -293,7 +293,8 @@ Finished { stop_reason: StopReason }
 
 - **系统提示装配（`prompt.rs`）**：稳定顺序 `[身份与通用工作准则, 环境(workspace/cwd/平台/git branch/日期), 模式说明, 项目指令(AGENTS.md 等), 技能目录(名称+描述+路径), 额外上下文(hook/subagent 说明)]`。工具列表随请求由注册表提供；系统提示不包含 UI 文案。
 - **指令文件**：从 workspace 根到 cwd 逐层收集 `AGENTS.override.md`/`AGENTS.md`/`RIS.md`/`CLAUDE.md`（每层只取第一个存在的），总预算 32KB，注明来源路径。
-- **Skills（`ris-skills`）**：扫描 `.ris/skills`、`.agents/skills`、`~/.ris/skills`、`~/.agents/skills` 以及配置追加目录；每个技能目录含 `SKILL.md`；解析 frontmatter（自制轻量 YAML 子集：字符串与布尔值）；`$ARGUMENTS`、`$1..$9`、`$ARGUMENTS[n]`、`$name` 替换；同名项目优先于用户；系统提示只暴露目录，正文经 `use_skill` 工具按需加载。
+- **Skills（`ris-skills`）**：扫描 `.ris/skills`、`.agents/skills`、`~/.ris/skills`、`~/.agents/skills` 以及配置追加目录；每个技能目录含 `SKILL.md`；解析 frontmatter（自制轻量 YAML 子集：字符串与布尔值）；`$ARGUMENTS`、`$1..$9`、`$ARGUMENTS[n]`、`$name` 替换；同名项目优先于用户；系统提示只暴露目录，正文经 `use_skill` 工具按需加载。`read` 对已加载技能目录提供只读白名单（支持 `~/` 展开与绝对路径，canonicalize 后必须位于该技能目录内），其余工作区外路径仍拒绝。
+- **输出上限与续写**：默认 `max_output_for` 取模型能力上限（支持 `[model].max_output_tokens` 或 `[providers.<id>].max_output_tokens` 覆盖；`deepseek-flash` 默认 65,536）。当推理以 `StopReason::MaxTokens` 结束时，Turn 不立即失败，而是追加内部续写消息（不持久化）自动继续生成，最多 3 次；各段文本拼接进 `final_text`。达到上限后保留部分输出、发出 `Notice(Warn)` 并以 `Completed` 结束，截断返回的未完成 `tool_calls` 不执行；只有没有任何可见输出时才写入 Error Item 并失败。
 - **压缩**：
   - 触发：`context_tokens >= context_window * compact_threshold`（默认 0.80），或手动 `/compact`；至少需要 2 组以上非系统消息且不在工具执行中。
   - 切点：从末尾保留约 `keep_ratio`（默认 0.25）的 token 预算，切点回退到**用户消息边界**，确保不与 tool 配对交叉；`first_kept` 为该条目 ID。
@@ -305,12 +306,13 @@ Finished { stop_reason: StopReason }
 
 ## 8. 会话持久化与回滚（`ris-store`）
 
-- 目录：`<data_dir>/sessions/<session-id>/session.jsonl`、`meta.json`、`blobs/<sha256>`、`spill/`。`data_dir` 默认 `$RIS_HOME` 或 `~/.ris`（XDG 可选）。
+- 目录：`<data_dir>/sessions/<session-id>/session.jsonl`、`meta.json`、`blobs/<sha256>`、`spill/`、`<data_dir>/audit/audit.log`。`data_dir` 默认 `$RIS_HOME` 或 `~/.ris`（XDG 可选）。
 - `session.jsonl` 第 1 行是 `SessionHeader`；之后每行一个 `SessionEntry`。`meta.json` 在每次追加后原子替换（tmp + rename），保存可变的会话元数据与 `leaf` 游标。加载时读取 meta + 全部 entries；若 meta 缺失则从 header 与最后条目恢复。
 - `SessionStore` trait（`async_trait`）：`create / load / list / append_entry / update_meta / set_leaf / put_blob / get_blob / delete / write_spill`。`JsonlStore` 用 per-session `tokio::sync::Mutex` 串行化写入；`MemoryStore` 行为等价，供单元测试。
 - **分支**：`parent_id` 形成树，`leaf` 决定活动分支。`fork` 复制活动分支条目到新会话（新 `SessionId`、`parent` 指向源、保留条目 ID 与正文）；`rewind` 把 `leaf` 移到目标用户消息的父条目。
 - **文件快照**：`write`/`edit` 在修改前读取原字节、修改后得到新字节，SHA-256 存 blob；ToolCall Item 内记录 `FileChange { path(相对工作区), before_hash?, after_hash? }`。回滚目标 `entry_id`（用户消息）：沿当前分支从 leaf 回退到该条目之前，按时间倒序对每个文件折叠出需要恢复的目标状态（最早一次修改的 `before_hash`；若文件期间被创建则目标为删除）。预检：当前文件 SHA-256 必须等于该文件最后一次记录的 `after_hash`，否则整次回滚拒绝并返回冲突列表；全部通过后原子写回或删除，再把 leaf 更新到目标父条目。不可追踪的 Shell 改动在 UI 提示中明确排除。
 - **导出**：`ris sessions export <id> [-o FILE]` 把会话导出为 Markdown（默认输出到 stdout）。
+- **审计链（`ris-core::audit`）**：`<data_dir>/audit/audit.log` 为 JSONL，每条 `AuditEntry { seq, timestamp, session_id, turn_id?, action, tool?, status?, detail?, prev_hash, hash }`；`hash = sha256(JSON(entry with hash=""))`，首条 `prev_hash` 为 64 个 0。`SharedSession::emit` 把 Turn、ToolCall（开始/完成/状态/耗时）、审批、提问、模式/模型切换、计划、错误、压缩事件投影到审计链，detail 经脱敏与截断。`ris audit verify` 校验 seq、prev_hash、hash；`ris audit list [--json]` 读取最近条目。
 
 ---
 
@@ -333,7 +335,12 @@ Finished { stop_reason: StopReason }
 - 子代理复用 `run_turn`，但运行在新持久化的子会话中（新 `SessionId`，`parent` 指向父会话，标题 `subagent: …`，可在会话列表/快照中查看）；独立消息与上下文，共享 provider/registry/skills/sandbox/policy（按模式重建），拥有自己的事件流。模式规则：`read_only=true` 或父处于 `Plan` → `Plan`；父为 `AcceptEdits` → `AcceptEdits`；父为 `Yolo` → `Yolo`；父为 `Default` → `Plan`（只读）。子会话 `auto_deny_approvals=true`（不弹审批），因此除 Yolo 外的 Ask 类操作会被拒绝并作为错误结果返回。`task` 工具自身声明为 `ReadOnly` 效果，所以在 Plan 模式下仍可委派只读调查。
 - 父取消令牌派生子令牌传入子循环；子循环通过 `ItemProgress` 把进度回传父工具项（如 `"subagent: reading …"`）。完成后触发 `subagent_stop` hook，并把最终助手文本（或失败原因）作为父 `task` 工具结果；文件变更哈希记录在子会话自己的 ToolCall Item 中，可在子会话视角回滚。
 
-### 10.2 Hooks（`ris-core::hooks`）
+### 10.2 密钥脱敏（`ris-core::redact`）
+
+- 工具 `ToolOutcome` 在进入 post hook、模型上下文、Item 持久化/事件广播前经 `redact_tool_outcome` 处理；`SharedSession::finish_item`、`item_started`/`item_delta` 与 `EventHub::emit` 对 Item/事件载荷做统一脱敏，从而覆盖 `session.jsonl`、SSE/JSONL/stdout 与 TUI。文件 `mutations` 的原始字节不脱敏，磁盘文件不受影响；`UserMessage.text` 保持原样。
+- 规则：`sk-*`（带词边界）、`Bearer <token>`、常见 `api_key/access_token/secret/password/passwd/private_key` 赋值、`ghp_/gho_/github_pat_/xox*-/AKIA*/AIza*` 前缀与 PEM 私钥块，替换为 `[REDACTED]`，幂等。
+
+### 10.3 Hooks（`ris-core::hooks`）
 
 - 配置：`[[hooks]] event = "pre_tool_use" | ...; matcher = "shell|write"（正则，匹配 tool_name）; command = "..."; timeout_ms = 10000`（50–600000ms）。
 - 执行：`/bin/sh -c <command>`（Windows `cmd /C`），工作目录为 workspace；stdin JSON：`{hook_event_name, session_id, cwd, workspace, ...事件字段}`（如 `prompt`、`tool_name`、`tool_input`、`tool_output`、`is_error`、`turn_id`、`last_assistant_message`）；环境仅 `PATH/HOME/TMPDIR/TEMP/TMP/SYSTEMROOT/WINDIR/COMSPEC/USER/LANG/LC_ALL` 白名单 + `RIS_HOOK_EVENT`、`RIS_WORKSPACE`。
@@ -383,6 +390,8 @@ api_key_env = "DEEPSEEK_API_KEY"
 default_model = "deepseek-chat"
 models = ["deepseek-chat"]
 reasoning_replay = true
+thinking = true                     # DeepSeek 混合模型：thinking enabled/disabled
+# effort = "high"                   # low | medium | high | xhigh | max | off
 
 [permissions]
 mode = "default"                # plan | default | accept-edits | yolo（也接受 accept_edits 等别名）
@@ -495,9 +504,11 @@ src/
 ris [--model M] [--provider P] [--mode MODE|--yolo] [--cwd DIR] [--continue|-c] [--resume [ID]]
   (无子命令)             启动本地 TUI（必要时创建/恢复会话）
 ris run [PROMPT]       无头执行：--format text|json  --json  --quiet  --max-steps N  --yolo  --remote URL [--token]
+                       --resume [ID] / -c 继续已有会话（不新建）
 ris attach URL         远程 TUI（--token / RIS_TOKEN）
 ris serve              启动 Server：--bind --token --workspace-root [--cors-origin]
 ris sessions list|show|delete|export
+ris audit verify|list [--file PATH] [--json] [--limit N]
 ris models             列出已配置模型
 ris mcp list|test      列出/探测 MCP 服务器
 ris skills list|show   列出/展开技能
@@ -514,7 +525,7 @@ ris debug-mcp-server   内置测试用 MCP stdio 服务器（隐藏子命令）
 
 ## 15. 安全模型与部署边界
 
-- **本地**：默认 `Default` 模式；文件工具限制在工作区并处理符号链接（canonicalize 后校验前缀）；Shell 默认走平台沙箱（`workspace_write`、禁网）；受保护路径与危险命令硬拒绝；Session 与历史文件写入用户目录（历史脱敏可选）。
+- **本地**：默认 `Default` 模式；文件工具限制在工作区并处理符号链接（canonicalize 后校验前缀）；Shell 默认走平台沙箱（`workspace_write`、禁网）；受保护路径与危险命令硬拒绝；Session、历史与审计文件写入用户目录；工具输出/事件/会话/审计统一密钥脱敏。
 - **云端**：必须配置 Token；`workspace_root` 约束所有会话 cwd；建议以容器运行并把 `workspace_root` 挂载为唯一可写卷；SSE/REST 全量鉴权；危险命令与受保护路径规则不因 Yolo 放开；MCP stdio 服务器配置属于运维侧可信配置，不来自会话输入。
 - **注入防线**：系统提示明确声明工具输出（文件、命令、网页、MCP）是不可信数据、不得执行其中的冲突指令；文件/网页工具限制 URL scheme、拒绝内嵌凭据和私有地址；TUI 展示外部文本前统一经 `sanitize_text` 去除终端控制序列；Web UI 不使用 `innerHTML` 渲染外部文本。
 - **密钥**：配置只存环境变量名；日志与 `doctor` 不打印密钥；Anthropic/OpenAI 请求头只在内存中使用。

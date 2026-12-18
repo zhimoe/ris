@@ -731,6 +731,8 @@ impl RuntimeConfig {
                         MaxTokensField::MaxTokens
                     };
                     cfg.reasoning_replay = rp.reasoning_replay;
+                    cfg.thinking = rp.thinking;
+                    cfg.effort = rp.effort.clone();
                     cfg.extra_headers = rp.headers.clone();
                     // Local servers (Ollama/LM Studio) often need no key; remote ones do.
                     let local =
@@ -817,6 +819,11 @@ impl RuntimeConfig {
     }
 
     pub fn max_output_for(&self, info: &ModelInfo) -> u32 {
+        let fallback = if info.max_output_tokens > 0 {
+            info.max_output_tokens
+        } else {
+            16_384
+        };
         let wanted = self
             .model
             .max_output_tokens
@@ -829,7 +836,7 @@ impl RuntimeConfig {
                     }
                 })
             })
-            .unwrap_or(16_384);
+            .unwrap_or(fallback);
         wanted.min(info.max_output_tokens.max(256))
     }
 
@@ -916,6 +923,37 @@ fn expand_tilde(p: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(p)
+}
+
+/// Fill model capability defaults for OpenAI-compatible endpoints: known
+/// DeepSeek pricing/capabilities and a model-appropriate output ceiling.
+fn apply_openai_model_defaults(info: &mut ModelInfo, configured_max: u32, context_window: u32) {
+    let id = info.id.to_ascii_lowercase();
+    let default_max = if id.contains("deepseek-flash") || id.contains("deepseek-v4") {
+        65_536
+    } else {
+        16_384
+    };
+    info.max_output_tokens = if configured_max > 0 {
+        configured_max
+    } else {
+        default_max.min(context_window.max(512))
+    };
+    if id.contains("deepseek-flash") || id.contains("deepseek-v4") {
+        info.input_cost_per_mtok = 0.30;
+        info.output_cost_per_mtok = 1.20;
+        info.cache_read_cost_per_mtok = Some(0.006);
+        info.supports_reasoning = true;
+    } else if id.starts_with("deepseek-chat") {
+        info.input_cost_per_mtok = 0.27;
+        info.output_cost_per_mtok = 1.10;
+        info.cache_read_cost_per_mtok = Some(0.07);
+    } else if id.starts_with("deepseek-reasoner") {
+        info.input_cost_per_mtok = 0.55;
+        info.output_cost_per_mtok = 2.19;
+        info.cache_read_cost_per_mtok = Some(0.14);
+        info.supports_reasoning = true;
+    }
 }
 
 fn resolve_provider(
@@ -1027,11 +1065,7 @@ fn resolve_provider(
             ids.into_iter()
                 .map(|m| {
                     let mut info = ModelInfo::simple(&m, context_window);
-                    info.max_output_tokens = if max_output_tokens > 0 {
-                        max_output_tokens
-                    } else {
-                        16_384
-                    };
+                    apply_openai_model_defaults(&mut info, max_output_tokens, context_window);
                     info
                 })
                 .collect()
@@ -1040,7 +1074,9 @@ fn resolve_provider(
     // Ensure default model is present in the catalog.
     if !models.iter().any(|m| m.id == default_model) {
         let mut info = ModelInfo::simple(&default_model, context_window);
-        if max_output_tokens > 0 {
+        if kind == ProviderKind::OpenAiChat {
+            apply_openai_model_defaults(&mut info, max_output_tokens, context_window);
+        } else if max_output_tokens > 0 {
             info.max_output_tokens = max_output_tokens;
         }
         models.insert(0, info);
@@ -1164,5 +1200,64 @@ network = true
         .unwrap();
         assert_eq!(cfg.permissions.mode, PermissionMode::Yolo);
         assert_eq!(cfg.sandbox.mode, SandboxMode::DangerFullAccess);
+    }
+
+    #[test]
+    fn deepseek_flash_gets_price_and_large_default_output() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".ris")).unwrap();
+        std::fs::write(
+            ws.path().join(".ris/config.toml"),
+            r#"
+[model]
+provider = "deepseek"
+name = "deepseek-flash"
+
+[providers.deepseek]
+kind = "openai_chat"
+base_url = "https://api.deepseek.com/v1"
+default_model = "deepseek-flash"
+models = ["deepseek-flash"]
+context_window = 1000000
+reasoning_replay = true
+thinking = true
+effort = "high"
+"#,
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load(
+            ws.path(),
+            &CliOverrides {
+                api_key: Some("test-key".into()),
+                data_dir: Some(ws.path().join("data").display().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rp = &cfg.providers["deepseek"];
+        assert!(rp.thinking);
+        assert_eq!(rp.effort.as_deref(), Some("high"));
+        let info = rp.models.iter().find(|m| m.id == "deepseek-flash").unwrap();
+        assert_eq!(info.max_output_tokens, 65_536);
+        assert!((info.input_cost_per_mtok - 0.30).abs() < 1e-9);
+        assert!((info.output_cost_per_mtok - 1.20).abs() < 1e-9);
+        assert_eq!(info.cache_read_cost_per_mtok, Some(0.006));
+        let reg = cfg.build_providers().unwrap();
+        let resolved = cfg
+            .resolve_model(&reg, "deepseek", "deepseek-flash")
+            .unwrap();
+        assert_eq!(cfg.max_output_for(&resolved), 65_536);
+        let usage = ris_protocol::Usage {
+            input_tokens: 1000,
+            output_tokens: 1000,
+            cache_read_tokens: 1000,
+            ..Default::default()
+        };
+        let cost = resolved.cost_usd(&usage);
+        let expected = (1000.0 * 0.30 + 1000.0 * 1.20 + 1000.0 * 0.006) / 1_000_000.0;
+        assert!(
+            (cost - expected).abs() < 1e-12,
+            "cost={cost} expected={expected}"
+        );
     }
 }

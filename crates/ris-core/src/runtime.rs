@@ -48,6 +48,7 @@ pub struct RuntimeInner {
     pub tools: ToolRegistry,
     pub store: DynStore,
     pub mcp: Arc<McpManager>,
+    pub audit: Arc<crate::audit::AuditLog>,
     pub startup_warnings: Vec<String>,
 }
 
@@ -238,6 +239,7 @@ impl AgentRuntime {
         }
         config.resolve_model(&providers, &config.model.provider, &config.model.name)?;
         let store: DynStore = Arc::new(JsonlStore::new(config.paths.data_dir.clone()));
+        let audit = crate::audit::AuditLog::open(&config.paths.data_dir);
 
         let mcp = Arc::new(McpManager::new());
         let startup_warnings = mcp.connect_all(&config.mcp_servers).await;
@@ -253,6 +255,7 @@ impl AgentRuntime {
             tools,
             store,
             mcp,
+            audit,
             config,
             startup_warnings,
         });

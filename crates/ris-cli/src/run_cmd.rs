@@ -12,11 +12,40 @@ pub enum OutputFormat {
     Json,
 }
 
+/// Which existing session headless `ris run` should continue.
+#[derive(Clone, Debug)]
+pub enum ResumeTarget {
+    /// Most recently updated session in the workspace/data dir.
+    Latest,
+    /// A specific resolved session id.
+    Session(SessionId),
+}
+
+async fn resolve_local_snapshot(
+    runtime: &Arc<AgentRuntime>,
+    target: ResumeTarget,
+) -> Result<SessionSnapshot, String> {
+    match target {
+        ResumeTarget::Session(id) => runtime.snapshot(&id).await.map_err(|e| e.to_string()),
+        ResumeTarget::Latest => {
+            let sessions = runtime.list_sessions().await.map_err(|e| e.to_string())?;
+            match sessions.first() {
+                Some(s) => runtime.snapshot(&s.id).await.map_err(|e| e.to_string()),
+                None => runtime
+                    .create_session(CreateSessionRequest::default())
+                    .await
+                    .map_err(|e| e.to_string()),
+            }
+        }
+    }
+}
+
 pub async fn run_local(
     cfg: RuntimeConfig,
     prompt: String,
     format: OutputFormat,
     quiet: bool,
+    resume: Option<ResumeTarget>,
 ) -> i32 {
     let runtime = match AgentRuntime::new(cfg).await {
         Ok(r) => r,
@@ -28,16 +57,26 @@ pub async fn run_local(
             return 1;
         }
     };
-    let snap = match runtime
-        .create_session(CreateSessionRequest::default())
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("ris: could not create session: {e}");
-            runtime.shutdown().await;
-            return 1;
-        }
+    let snap = match resume {
+        Some(target) => match resolve_local_snapshot(&runtime, target).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ris: could not resume session: {e}");
+                runtime.shutdown().await;
+                return 1;
+            }
+        },
+        None => match runtime
+            .create_session(CreateSessionRequest::default())
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ris: could not create session: {e}");
+                runtime.shutdown().await;
+                return 1;
+            }
+        },
     };
     let sid = snap.meta.id.clone();
     let mut sub = match runtime.subscribe(&sid, Some(snap.last_seq)).await {
@@ -114,17 +153,68 @@ impl Ctl<'_> {
     }
 }
 
+async fn resolve_remote_snapshot(
+    client: &RisClient,
+    create: &CreateSessionRequest,
+    resume: Option<ResumeTarget>,
+) -> Result<SessionSnapshot, String> {
+    match resume {
+        None => client
+            .create_session(create)
+            .await
+            .map_err(|e| e.to_string()),
+        Some(ResumeTarget::Latest) => {
+            let sessions = client.list_sessions().await.map_err(|e| e.to_string())?;
+            match sessions.first() {
+                Some(s) => client.snapshot(&s.id).await.map_err(|e| e.to_string()),
+                None => client
+                    .create_session(create)
+                    .await
+                    .map_err(|e| e.to_string()),
+            }
+        }
+        Some(ResumeTarget::Session(id)) => match client.snapshot(&id).await {
+            Ok(s) => Ok(s),
+            Err(err) => {
+                let sessions = client.list_sessions().await.map_err(|e| e.to_string())?;
+                let matches: Vec<SessionId> = sessions
+                    .into_iter()
+                    .map(|s| s.id)
+                    .filter(|sid| sid.0.starts_with(&id.0) || sid.short().starts_with(&id.0))
+                    .collect();
+                match matches.len() {
+                    1 => client
+                        .snapshot(&matches[0])
+                        .await
+                        .map_err(|e| e.to_string()),
+                    0 => Err(format!("no session matches `{}`: {err}", id.0)),
+                    _ => Err(format!(
+                        "`{}` is ambiguous: matches {}",
+                        id.0,
+                        matches
+                            .iter()
+                            .map(|m| m.short())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                }
+            }
+        },
+    }
+}
+
 pub async fn run_remote(
     client: RisClient,
     create: CreateSessionRequest,
     prompt: String,
     format: OutputFormat,
     quiet: bool,
+    resume: Option<ResumeTarget>,
 ) -> i32 {
-    let snap = match client.create_session(&create).await {
+    let snap = match resolve_remote_snapshot(&client, &create, resume).await {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("ris: could not create remote session: {e}");
+            eprintln!("ris: could not open remote session: {e}");
             return 1;
         }
     };

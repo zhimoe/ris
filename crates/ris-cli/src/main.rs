@@ -76,6 +76,11 @@ enum Commands {
         #[command(subcommand)]
         cmd: SessionsCmd,
     },
+    /// Inspect or verify the append-only audit log.
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
     /// List configured providers and models.
     Models,
     /// Inspect MCP servers.
@@ -172,6 +177,28 @@ enum SessionsCmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum AuditCmd {
+    /// Verify the SHA-256 hash chain
+    Verify {
+        /// Audit log path (defaults to <data-dir>/audit/audit.log)
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// List recent audit entries
+    List {
+        /// Maximum entries to print (0 = all)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Print JSON array instead of a text table
+        #[arg(long)]
+        json: bool,
+        /// Audit log path (defaults to <data-dir>/audit/audit.log)
+        #[arg(long)]
+        file: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum McpCmd {
     /// List configured MCP servers.
     List,
@@ -231,6 +258,10 @@ async fn run(mut cli: Cli) -> i32 {
             Commands::Serve(args) => cmd_serve(cli, args).await,
             Commands::Attach(args) => cmd_attach(cli, args).await,
             Commands::Sessions { cmd } => cmd_sessions(cli, cmd).await,
+            Commands::Audit { cmd } => match load_cfg(&cli) {
+                Ok(cfg) => cmd_audit(cfg, cmd),
+                Err(e) => fail(e),
+            },
             Commands::Models => match load_cfg(&cli) {
                 Ok(cfg) => {
                     misc::models_list(&cfg);
@@ -434,6 +465,13 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
         eprintln!("ris: no prompt provided (pass it as an argument or on stdin)");
         return 1;
     }
+    // Explicit --resume ID wins over -c; --resume without an ID and -c both mean
+    // "latest session".
+    let resume_spec: Option<String> = match (&cli.resume, cli.continue_) {
+        (Some(id), _) if !id.is_empty() => Some(id.clone()),
+        (Some(_), _) | (None, true) => Some(String::new()),
+        (None, false) => None,
+    };
     if let Some(url) = &args.remote {
         let client = RisClient::new(url.clone(), args.token.clone());
         let mode = if cli.yolo {
@@ -450,7 +488,12 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             mode,
             ..Default::default()
         };
-        return run_cmd::run_remote(client, create, prompt, format, args.quiet).await;
+        let resume = match resume_spec {
+            None => None,
+            Some(id) if id.is_empty() => Some(run_cmd::ResumeTarget::Latest),
+            Some(id) => Some(run_cmd::ResumeTarget::Session(SessionId::from(id))),
+        };
+        return run_cmd::run_remote(client, create, prompt, format, args.quiet, resume).await;
     }
     let mut cfg = match load_cfg(&cli) {
         Ok(c) => c,
@@ -459,7 +502,32 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
     if let Some(steps) = args.max_steps {
         cfg.agent.max_steps = steps.clamp(1, 500);
     }
-    run_cmd::run_local(cfg, prompt, format, args.quiet).await
+    let resume = match resume_spec {
+        None => None,
+        Some(id) if id.is_empty() => Some(run_cmd::ResumeTarget::Latest),
+        Some(id) => {
+            let store = JsonlStore::new(cfg.paths.data_dir.clone());
+            match misc::resolve_session(&store, &id).await {
+                Ok(sid) => Some(run_cmd::ResumeTarget::Session(sid)),
+                Err(e) => return fail(e),
+            }
+        }
+    };
+    run_cmd::run_local(cfg, prompt, format, args.quiet, resume).await
+}
+
+fn cmd_audit(cfg: RuntimeConfig, cmd: AuditCmd) -> i32 {
+    let data_dir = cfg.paths.data_dir.clone();
+    let result = match cmd {
+        AuditCmd::Verify { file } => misc::audit_verify(&data_dir, file.as_deref()),
+        AuditCmd::List { limit, json, file } => {
+            misc::audit_list(&data_dir, limit, json, file.as_deref())
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
 }
 
 async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {

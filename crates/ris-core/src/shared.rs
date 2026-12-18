@@ -90,8 +90,9 @@ impl EventHub {
         &self,
         session_id: &SessionId,
         turn_id: Option<TurnId>,
-        payload: EventPayload,
+        mut payload: EventPayload,
     ) -> AgentEvent {
+        crate::redact::redact_event_payload(&mut payload);
         let ev = {
             let mut inner = self.inner.lock().unwrap();
             inner.next_seq += 1;
@@ -209,7 +210,11 @@ impl SharedSession {
 
     pub fn emit(&self, turn_id: Option<TurnId>, payload: EventPayload) -> AgentEvent {
         let sid = self.session_id();
-        self.hub.emit(&sid, turn_id, payload)
+        let ev = self.hub.emit(&sid, turn_id.clone(), payload);
+        self.inner
+            .audit
+            .record_event(&sid, turn_id.as_ref(), &ev.payload);
+        ev
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
@@ -232,20 +237,23 @@ impl SharedSession {
     // ---- item projection -------------------------------------------------
 
     pub fn item_started(&self, item: &Item) {
+        let mut view = item.clone();
+        crate::redact::redact_item(&mut view);
         {
             let mut st = self.state.lock().unwrap();
             if !st.items.iter().any(|i| i.id == item.id) {
-                st.items.push(item.clone());
+                st.items.push(view.clone());
             }
         }
         self.emit(
-            item.turn_id.clone(),
-            EventPayload::ItemStarted { item: item.clone() },
+            view.turn_id.clone(),
+            EventPayload::ItemStarted { item: view },
         );
     }
 
     /// Append a delta to the item's text/thinking and emit it.
     pub fn item_delta(&self, item_id: &ItemId, delta: ItemDelta, turn_id: Option<TurnId>) {
+        let delta = crate::redact::redact_item_delta(delta);
         {
             let mut st = self.state.lock().unwrap();
             if let Some(item) = st.items.iter_mut().find(|i| &i.id == item_id) {
@@ -270,19 +278,20 @@ impl SharedSession {
     }
 
     pub fn item_progress(&self, item_id: &ItemId, message: &str, turn_id: Option<TurnId>) {
+        let message = crate::redact::redact_secrets(message);
         {
             let mut st = self.state.lock().unwrap();
             if let Some(item) = st.items.iter_mut().find(|i| &i.id == item_id)
                 && let ItemKind::ToolCall { progress, .. } = &mut item.kind
             {
-                *progress = Some(message.to_string());
+                *progress = Some(message.clone());
             }
         }
         self.emit(
             turn_id,
             EventPayload::ItemProgress {
                 item_id: item_id.clone(),
-                message: message.to_string(),
+                message,
             },
         );
     }
@@ -305,6 +314,7 @@ impl SharedSession {
         if item.completed_at.is_none() {
             item.completed_at = Some(now_ms());
         }
+        crate::redact::redact_item(&mut item);
         let _guard = self.persist.lock().await;
         let (sid, entry, meta) = {
             let mut st = self.state.lock().unwrap();
@@ -347,6 +357,7 @@ impl SharedSession {
         tokens_before: u32,
         tokens_after: u32,
     ) -> Item {
+        let summary = crate::redact::redact_secrets(&summary);
         item.kind = ItemKind::Compaction {
             summary: summary.clone(),
             tokens_before,

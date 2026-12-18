@@ -23,6 +23,13 @@ pub struct OpenAiChatConfig {
     /// Replay accumulated reasoning as `reasoning_content` on assistant
     /// messages (required by DeepSeek/Kimi during tool-call loops).
     pub reasoning_replay: bool,
+    /// Whether hybrid reasoning models should think. For DeepSeek hybrid
+    /// models this maps to `thinking: {type: enabled|disabled}`; for OpenAI
+    /// reasoning models it gates `reasoning_effort`.
+    pub thinking: bool,
+    /// Reasoning effort (low/medium/high/xhigh/max/off) forwarded using the
+    /// provider's native request field.
+    pub effort: Option<String>,
     pub extra_headers: Vec<(String, String)>,
     pub models: Vec<ModelInfo>,
 }
@@ -38,6 +45,8 @@ impl OpenAiChatConfig {
             api_key,
             max_tokens_field: MaxTokensField::MaxTokens,
             reasoning_replay: false,
+            thinking: true,
+            effort: None,
             extra_headers: Vec::new(),
             models,
         }
@@ -180,6 +189,33 @@ impl ModelProvider for OpenAiChatProvider {
         )
         .flat_map(futures::stream::iter);
         Ok(Box::pin(output))
+    }
+}
+
+/// DeepSeek hybrid-reasoning models accept `thinking` + `reasoning_effort`;
+/// legacy `deepseek-chat` / `deepseek-reasoner` aliases do not.
+fn is_deepseek_thinking_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("deepseek-flash") || m.contains("deepseek-v4")
+}
+
+/// OpenAI reasoning model families that accept `reasoning_effort` on Chat Completions.
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.starts_with("gpt-5")
+        || m.starts_with("gpt5")
+}
+
+fn normalize_reasoning_effort(effort: &str) -> Option<String> {
+    let e = effort.trim().to_ascii_lowercase();
+    match e.as_str() {
+        "" | "off" | "none" => None,
+        "minimal" | "low" | "medium" | "high" => Some(e),
+        "xhigh" | "max" => Some("high".to_string()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -326,6 +362,32 @@ pub fn build_body(cfg: &OpenAiChatConfig, req: &ModelRequest) -> Value {
         MaxTokensField::MaxCompletionTokens => "max_completion_tokens",
     };
     body.insert(max_key.into(), json!(req.max_output_tokens.max(1)));
+    // Reasoning controls: DeepSeek hybrid models use thinking + reasoning_effort;
+    // OpenAI reasoning models use reasoning_effort; other models get neither.
+    let effort_raw = cfg
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    let effort_off = effort_raw
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "off" | "none"))
+        .unwrap_or(false);
+    if is_deepseek_thinking_model(&req.model) {
+        if !cfg.thinking || effort_off {
+            body.insert("thinking".into(), json!({"type": "disabled"}));
+        } else {
+            body.insert("thinking".into(), json!({"type": "enabled"}));
+            if let Some(eff) = effort_raw.and_then(normalize_reasoning_effort) {
+                body.insert("reasoning_effort".into(), json!(eff));
+            }
+        }
+    } else if is_openai_reasoning_model(&req.model)
+        && cfg.thinking
+        && !effort_off
+        && let Some(eff) = effort_raw.and_then(normalize_reasoning_effort)
+    {
+        body.insert("reasoning_effort".into(), json!(eff));
+    }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
             .tools
@@ -783,5 +845,66 @@ mod tests {
         ]));
         assert!(done);
         assert!(matches!(evs[0], Err(ProviderError::RateLimited { .. })));
+    }
+
+    fn body_req(model: &str) -> ModelRequest {
+        ModelRequest {
+            model: model.into(),
+            system: vec![],
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            max_output_tokens: 1024,
+        }
+    }
+
+    #[test]
+    fn deepseek_thinking_and_effort_are_forwarded() {
+        let mut cfg =
+            OpenAiChatConfig::new("https://api.deepseek.com/v1", Some("k".into()), vec![]);
+        cfg.thinking = true;
+        cfg.effort = Some("high".into());
+
+        let body = build_body(&cfg, &body_req("deepseek-flash"));
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["reasoning_effort"], "high");
+
+        // xhigh/max normalize to high, and "off" disables thinking.
+        cfg.effort = Some("max".into());
+        let body = build_body(&cfg, &body_req("deepseek-flash"));
+        assert_eq!(body["reasoning_effort"], "high");
+        cfg.effort = Some("off".into());
+        let body = build_body(&cfg, &body_req("deepseek-flash"));
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("reasoning_effort").is_none());
+
+        // thinking=false wins over an effort level.
+        cfg.thinking = false;
+        cfg.effort = Some("high".into());
+        let body = build_body(&cfg, &body_req("deepseek-flash"));
+        assert_eq!(body["thinking"]["type"], "disabled");
+        assert!(body.get("reasoning_effort").is_none());
+
+        // Legacy DeepSeek aliases must not receive hybrid-thinking fields.
+        cfg.thinking = true;
+        let body = build_body(&cfg, &body_req("deepseek-chat"));
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn openai_reasoning_effort_only_applies_to_reasoning_models() {
+        let mut cfg = OpenAiChatConfig::new("https://api.openai.com/v1", Some("k".into()), vec![]);
+        cfg.thinking = true;
+        cfg.effort = Some("low".into());
+        let body = build_body(&cfg, &body_req("o4-mini"));
+        assert_eq!(body["reasoning_effort"], "low");
+        assert!(body.get("thinking").is_none());
+
+        let body = build_body(&cfg, &body_req("gpt-4.1"));
+        assert!(body.get("reasoning_effort").is_none());
+
+        cfg.thinking = false;
+        let body = build_body(&cfg, &body_req("gpt-5"));
+        assert!(body.get("reasoning_effort").is_none());
     }
 }

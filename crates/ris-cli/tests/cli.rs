@@ -430,3 +430,235 @@ fn env_overrides_config_provider_model_and_mode() {
         "env RIS_MODE=yolo should override the config file mode"
     );
 }
+
+fn json_session_id(out: &str) -> String {
+    for line in out.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line)
+            && let Some(sid) = v.get("session_id").and_then(|s| s.as_str())
+        {
+            return sid.to_string();
+        }
+    }
+    panic!("no session_id in JSONL output: {out}");
+}
+
+#[test]
+fn run_resume_and_continue_reuse_existing_session() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join("data");
+    let data_s = data.display().to_string();
+    let cfg = isolate(ws.path());
+
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--json",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "remember alpha",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    let sid = json_session_id(&out);
+
+    // Resume by unique id prefix.
+    let prefix = &sid[..12.min(sid.len())];
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--json",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "--resume",
+            prefix,
+            "second turn",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(json_session_id(&out), sid, "resume must reuse the session");
+
+    // -c continues the latest session.
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--json",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "-c",
+            "third turn",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert_eq!(
+        json_session_id(&out),
+        sid,
+        "-c must reuse the latest session"
+    );
+
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "sessions",
+            "list",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines()
+            .filter(|l| l.trim_start().starts_with("sess_"))
+            .count(),
+        1,
+        "resumed runs must not create new sessions: {out}"
+    );
+
+    let (code, out, _) = run(
+        ws.path(),
+        &[
+            "sessions",
+            "show",
+            &sid,
+            "--json",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 0);
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let entries = v["entries"].as_array().unwrap();
+    assert!(
+        entries.len() >= 6,
+        "expected three turns of entries: {entries:?}"
+    );
+
+    // Missing resume target is an explicit error, not a silent new session.
+    let (code, _, err) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "--resume",
+            "sess_does_not_exist",
+            "hello",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("no session matches"), "{err}");
+}
+
+#[test]
+fn audit_verify_and_list_detect_tampering() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join("data");
+    let data_s = data.display().to_string();
+    let cfg = isolate(ws.path());
+    let (code, _, err) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--model",
+            "mock-demo",
+            "--yolo",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "demo",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "audit",
+            "verify",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("audit chain OK"), "{out}");
+
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "audit",
+            "list",
+            "--json",
+            "--limit",
+            "100",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let entries: Vec<Value> = serde_json::from_str(&out).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.get("action").and_then(|a| a.as_str()) == Some("tool_call")),
+        "expected tool_call audit entries: {out}"
+    );
+
+    // Tamper with the audit log: verification must fail.
+    let log_path = data.join("audit").join("audit.log");
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    let tampered = text.replacen("tool_call", "tool_calX", 1);
+    assert_ne!(text, tampered);
+    std::fs::write(&log_path, tampered).unwrap();
+    let (code, _, err) = run(
+        ws.path(),
+        &[
+            "audit",
+            "verify",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 1, "tampered audit log must fail verification");
+    assert!(err.contains("verification failed"), "{err}");
+}

@@ -40,10 +40,12 @@
 - **平台沙箱**：macOS Seatbelt（真实文件/网络隔离）、Linux bubblewrap（不可用时诚实降级并声明 `enforced=false`）、Windows 简化版（工作目录 + 清洗环境 + 超时 + 进程树终止，声明非 OS 隔离）。
 - **上下文压缩**：接近阈值时生成结构化摘要检查点（目标/进度/决策/文件/错误/待办/下一步），保留最近用户消息边界；手动 `/compact` 同样可用。
 - **文件回滚**：`write`/`edit` 记录修改前后内容哈希（内容寻址 blob）；回滚时先预检当前文件是否被外部修改，冲突则整体拒绝。
-- **多 Provider 归一化流**：Anthropic Messages（adaptive thinking、prompt caching、server-side refusal fallback）、OpenAI Chat Completions（OpenAI / DeepSeek / OpenRouter / Ollama / LM Studio）以及可离线运行的 Mock Provider。
+- **多 Provider 归一化流**：Anthropic Messages（adaptive thinking、prompt caching、server-side refusal fallback）、OpenAI Chat Completions（OpenAI / DeepSeek / OpenRouter / Ollama / LM Studio，支持 DeepSeek `thinking` / `reasoning_effort` 透传与模型计价）以及可离线运行的 Mock Provider。
 - **MCP**：自实现 stdio（逐行 JSON-RPC）与 Streamable HTTP（JSON/SSE）客户端；工具名 `mcp__<server>__<tool>` 消毒与 64 字符限制；分页、超时、资源与提示列表。
 - **远程与 Web**：Bearer Token（`/v1/*` 鉴权 + 常量时间比较）、loopback/非 loopback 绑定保护、2MB 请求体限制、SSE 回放/去重/心跳/失步 `resync`、嵌入式单文件 Web UI。
 - **终端安全**：外部文本在渲染前清除 ANSI/控制序列；Web UI 使用安全 DOM 构建，不将未信任文本注入 `innerHTML`。
+- **密钥脱敏**：工具输出在进入事件流、会话 JSONL、模型上下文与审计日志前统一脱敏（`sk-*`、`Bearer`、常见 API key/password 赋值、GitHub/AWS/Google/Token 前缀、PEM 私钥等），不会落盘或广播明文。
+- **可验证审计链**：`<data_dir>/audit/audit.log` 记录 turn/tool/approval/mode 等事件，采用 SHA-256 哈希链防篡改；`ris audit verify` 校验链完整性，`ris audit list --json` 查询（详情同样脱敏）。
 
 ---
 
@@ -150,6 +152,8 @@ api_key_env = "DEEPSEEK_API_KEY"
 default_model = "deepseek-chat"
 models = ["deepseek-chat"]
 reasoning_replay = true
+thinking = true                     # deepseek-flash/v4 混合模型：true=enabled
+# effort = "high"                   # low | medium | high | xhigh | max | off
 ```
 
 ```bash
@@ -239,9 +243,11 @@ ris run [PROMPT]...            # 无 PROMPT 时从 stdin 读取
   --quiet                        # 仅输出助手文本
   --max-steps N
   --remote URL [--token T]       # 对远程 Ris Server 执行
+  --resume [ID]                  # 继续已有会话（支持 ID 前缀；本地/远程）
+  -c, --continue                 # 继续最近会话
 ```
 
-`ris run` 在无头模式下对审批默认**拒绝**（安全），并自动以非交互说明回答 `ask_user`。使用 `--yolo`、`--mode accept-edits` 或 allow 规则可放行相应操作。退出码：完成 `0`，失败/错误 `1`，取消 `130`。
+`ris run` 在无头模式下对审批默认**拒绝**（安全），并自动以非交互说明回答 `ask_user`。使用 `--yolo`、`--mode accept-edits` 或 allow 规则可放行相应操作。`--resume [ID]`（支持 ID 前缀）与 `-c`/`--continue` 会加载已有会话并继续追加，不再新建会话；本地与 `--remote` 均支持。退出码：完成 `0`，失败/错误 `1`，取消 `130`。
 
 ```bash
 # 会话管理（ID 支持唯一前缀）
@@ -249,6 +255,10 @@ ris sessions list
 ris sessions show <id> [--json]
 ris sessions export <id> [-o session.md]
 ris sessions delete <id>
+
+# 审计链（<data_dir>/audit/audit.log）
+ris audit verify [--file PATH]                     # 校验 SHA-256 哈希链
+ris audit list [--limit N] [--json] [--file PATH]  # 查看最近审计事件
 
 # 模型与诊断
 ris models
@@ -271,10 +281,11 @@ ris debug-mcp-server           # 内置 mock MCP stdio 服务器（用于测试/
 <data_dir>/
   history.jsonl
   sessions/<session-id>/
-    session.jsonl      # 第 1 行 SessionHeader，之后每行一个 SessionEntry
+    session.jsonl      # 第 1 行 SessionHeader，之后每行一个 SessionEntry（已脱敏）
     meta.json          # 原子写入的会话元数据与 leaf 游标
     blobs/<sha256>     # 内容寻址的文件快照
     spill/<name>       # 工具超长输出全文
+  audit/audit.log      # 追加式 SHA-256 哈希链审计日志（已脱敏）
 ```
 
 ---
@@ -402,8 +413,10 @@ timeout_ms = 5000
 - `stream_options.include_usage = true`；解析增量 `content`、`reasoning_content`/`reasoning`、`tool_calls`；结束时严格解析工具参数 JSON（失败则回传工具参数错误供模型纠正）。
 - 归一化 usage：缓存命中从输入中扣减（`prompt_tokens_details.cached_tokens` 或 DeepSeek 字段）。
 - `reasoning_replay = true`（DeepSeek 默认开启）在带工具调用的助手消息上回放 `reasoning_content`。
+- **推理档位透传**：对 DeepSeek 混合推理模型（`deepseek-flash` / `deepseek-v4` 等），`thinking = true` + `effort = "high"` 会发送 `thinking: {"type":"enabled"}` 与 `reasoning_effort: "high"`；`thinking = false` 或 `effort = "off"` 发送 `thinking: {"type":"disabled"}`；`xhigh`/`max` 归一化为 `high`；旧版 `deepseek-chat`/`deepseek-reasoner` 别名不发送这些字段。OpenAI 推理模型（`o1`/`o3`/`o4`/`gpt-5` 系列）在配置 `effort` 时发送 `reasoning_effort`，其他模型不发送。
 - 本地端点（URL 含 `localhost`/`127.0.0.1`）允许无 Key。
 - `models` 不填时默认只有 `default_model`（默认 `gpt-5`）；自定义模型请显式列出。
+- **默认输出上限与计价**：`deepseek-flash` / `deepseek-v4` 未显式配置 `max_output_tokens` 时默认 65,536；内置 `deepseek-flash`（$0.30/$1.20，缓存读 $0.006 每百万 token）、`deepseek-chat`、`deepseek-reasoner` 计价，`cost_usd` 与 `ris models` 会显示真实价格，其他未知 OpenAI 兼容模型价格为 0，可在 `max_output_tokens` 中显式覆盖输出上限。
 
 ### Mock
 
@@ -558,7 +571,7 @@ allowed-tools: [shell, read]
 Deploy $1 to $env with $ARGUMENTS. See scripts/run.sh.
 ```
 
-参数展开支持 `$ARGUMENTS`、`$1..$9`、`$ARGUMENTS[n]`、`$name`（由 `key=value` 或位置参数推导）。系统提示只注入技能名、描述与路径；模型匹配任务后调用 `use_skill` 工具按需加载正文与附带资源列表。`disable-model-invocation: true` 的技能不出现在目录中，但仍可通过名称加载。使用 `ris skills list` / `ris skills show <name> --args "..."` 检查。
+参数展开支持 `$ARGUMENTS`、`$1..$9`、`$ARGUMENTS[n]`、`$name`（由 `key=value` 或位置参数推导）。系统提示只注入技能名、描述与路径；模型匹配任务后调用 `use_skill` 工具按需加载正文与附带资源列表。`read` 工具除工作区外，还允许只读访问已发现技能目录内的 `references/`、`scripts/`、assets 等资源（canonicalize 后校验前缀，`..` 与符号链接逃逸仍被拒绝）；写入工具仍限制在工作区内。`disable-model-invocation: true` 的技能不出现在目录中，但仍可通过名称加载。使用 `ris skills list` / `ris skills show <name> --args "..."` 检查。
 
 ### 指令文件
 
@@ -600,7 +613,7 @@ if "rm -rf /" in cmd:
 ### 策略求值顺序（`ris-core::policy`）
 
 1. **Plan 边界**：`mode == plan` 且工具非只读 → `Deny`；
-2. **受保护路径**：写 `.git/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.ris`、`~/.config/ris`、`~/.config/gh` 等 → `Deny`；
+2. **受保护路径**：写 `.git/`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.ris`、`~/.config/ris`、`~/.config/gh` 等 → `Deny`；对 shell 命令按写操作感知（重定向、`rm`/`mv`/`cp`/`tee`/`touch`/`sed -i`/`-delete` 等）判定，只读命令如 `cat .git/HEAD`、`grep --exclude-dir=.git` 不再误伤；
 3. **危险命令**：破坏性 Shell 模式（如 `rm -rf /`、`mkfs.*`、`dd of=/dev/...`、fork bomb）→ `Deny`；
 4. **显式 deny 规则**：如 `shell(rm *)`、`write(**/.env)` → `Deny`；
 5. **显式 allow 规则** → `Allow`；
@@ -654,6 +667,12 @@ Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB�
 - 只读工具批次可并发（`join_all`），其余顺序执行；完成事件可即时发出，但持久化与模型工具结果严格按调用顺序。
 - 自动压缩触发条件：估算上下文 > `context_window * compact_threshold`（默认 0.8）。摘要使用独立无工具模型调用（2 次尝试）；失败时持久化 Error Item 并告警，最多重试两轮压缩；若仍 > 98% 则 Turn 以明确错误失败。模型返回上下文超限时先尝试一次紧急压缩。手动 `/compact` 走同一摘要流程。
 - 推理重试只发生在尚未产出任何可见内容且错误可重试时（最多 4 次尝试，指数退避并尊重 `retry_after`）；已有流式输出的回合不重试，避免重复内容。
+- **输出上限续写**：若模型以 `MaxTokens`（截断）结束，Turn 会自动追加内部续写提示继续生成（最多 3 次，不写入持久转录），合并最终文本；达到续写上限后保留部分输出并以 `Completed` 结束并提示，截断产生的未完成工具调用不会被执行；只有在完全没有任何可见输出时才以明确错误失败。默认输出上限随模型能力选择（如 `deepseek-flash` 65,536），也可通过 `[providers.<id>].max_output_tokens` 或 `[model].max_output_tokens` 覆盖。
+
+### 密钥脱敏与审计链
+
+- **工具输出脱敏**：工具（Shell / 文件读取 / MCP 等）的结果在进入模型上下文、`ItemCompleted` 事件、会话 JSONL、TUI/Web/SSE 输出之前统一经 `ris-core::redact::redact_secrets` 处理。覆盖 `sk-*`、`Bearer <token>`、`api_key/password/secret/token` 等赋值、`ghp_*`/`github_pat_*`/`xox*-*`/`AKIA*`/`AIza*` 与 PEM 私钥块，替换为 `[REDACTED]`；文件 `mutations` 的原始字节不脱敏，真实磁盘文件不会被改写；用户消息内容保持原样。
+- **审计日志**：每次 runtime 事件（Turn 开始/完成、工具调用开始/结束与状态、审批请求/决议、提问、模式/模型切换、计划更新、错误、压缩）追加写入 `<data_dir>/audit/audit.log`（JSONL），每条包含 `seq`、时间戳、session/turn、action、tool、status、脱敏 detail、`prev_hash` 与 `hash`（`sha256(JSON(entry with hash=""))`，首条 `prev_hash` 为 64 个 0）。`ris audit verify` 校验序号、链接与哈希，篡改任意字段或删除条目都会报错；`ris audit list --json` 可检索。
 
 ### 会话、回滚、Fork 与子代理
 
@@ -671,14 +690,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-当前测试覆盖 11 个 crate，共 116 个测试（单元 + 集成）：
+当前测试覆盖 11 个 crate，共 131 个测试（单元 + 集成）：
 
-- **protocol / provider**：序列化形状、请求体与 SSE 解析（本地 mock HTTP 服务）、Anthropic/OpenAI 流式文本+工具+思考+usage/cache、错误分类与重试字段、MockProvider 脚本。
+- **protocol / provider**：序列化形状、请求体与 SSE 解析（本地 mock HTTP 服务）、Anthropic/OpenAI 流式文本+工具+思考+usage/cache、DeepSeek `thinking`/`reasoning_effort` 与 OpenAI `reasoning_effort` 请求体、错误分类与重试字段、MockProvider 脚本。
 - **sandbox**：策略生成；macOS 上真实 `sandbox-exec` 测试工作区写成功、工作区外写失败、只读模式写失败、禁网；超时/取消杀进程组。
 - **skills / store / mcp**：发现优先级、参数展开、指令层级、JSONL 往返、损坏尾行容错、blob/spill、stdio 握手与工具调用、HTTP JSON/SSE 响应。
-- **core**：纯文本回合、工具循环、审批（allow once / session / deny）、steer/followup 队列与移除、流中取消、工具中取消杀进程、压缩成功与失败显式报错、回滚与冲突检测、子代理持久化子会话、hooks block/stop、Plan 只读边界、模式/模型切换、事件回放与 fork、事件中心 backlog/gap 去重。
+- **core**：纯文本回合、工具循环、审批（allow once / session / deny）、steer/followup 队列与移除、流中取消、工具中取消杀进程、压缩成功与失败显式报错、回滚与冲突检测、子代理持久化子会话、hooks block/stop、Plan 只读边界、模式/模型切换、事件回放与 fork、事件中心 backlog/gap 去重、`MaxTokens` 自动续写与续写上限、DeepSeek 计价与输出上限、技能资源只读访问、shell 受保护路径读写区分、工具输出密钥脱敏（模型/事件/快照/JSONL/审计全链路）与哈希链审计校验/防篡改。
 - **tui**：reducer 键位/事件、TestBackend 渲染（用户/流式/工具/diff/审批/侧栏/队列/帮助/窄屏）、滚动缓存与不越界断言。
-- **server / client / cli**：鉴权与公开页面、workspace_root 越界拒绝、创建→消息→SSE→审批→完成、409 忙冲突、SSE 回放与实时投递、回滚/fork/模式/模型/队列 HTTP 接口、`ris run` 文本与 JSONL、mock-demo 拒绝诚实性与 yolo 写入、会话前缀操作、MCP CLI 端到端、init/doctor/skills/serve 保护、环境变量覆盖配置。
+- **server / client / cli**：鉴权与公开页面、workspace_root 越界拒绝、创建→消息→SSE→审批→完成、409 忙冲突、SSE 回放与实时投递、回滚/fork/模式/模型/队列 HTTP 接口、`ris run` 文本与 JSONL、mock-demo 拒绝诚实性与 yolo 写入、`run --resume/-c` 会话续跑（ID 前缀/最近会话/缺失报错）、`audit verify/list` 与篡改检测、会话前缀操作、MCP CLI 端到端、init/doctor/skills/serve 保护、环境变量覆盖配置。
 
 交叉目标编译检查（仅语法/类型隔离验证）：
 
