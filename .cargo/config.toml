@@ -1,0 +1,4 @@
+[alias]
+# Cross-compile the CLI to a Windows x86-64 executable with Zig.
+# Requires: zig + `cargo install cargo-zigbuild --locked` + `rustup target add x86_64-pc-windows-gnu`
+win64 = "zigbuild --release -p ris-cli --target x86_64-pc-windows-gnu"

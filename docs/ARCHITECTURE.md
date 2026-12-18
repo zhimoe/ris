@@ -520,6 +520,7 @@ ris debug-mcp-server   内置测试用 MCP stdio 服务器（隐藏子命令）
 - 无头 `run` 的审批默认拒绝（安全）；若策略允许（如 `--mode accept-edits`、`--yolo` 或规则 allow）则直接执行；`ask_user` 自动以非交互说明回答。`--format json` 输出 JSONL `AgentEvent`，`--format text` 流式打印助手文本、工具摘要与错误，`--quiet` 仅打印助手文本。退出码：完成 0，失败/错误 1，被取消 130。`run --remote URL` 通过 `RisClient` 在服务端创建会话、提交、订阅 SSE 并同样无头处理审批/提问。
 - `ris serve` 启动时打印 URL 与 token 是否启用；Web UI 在 `/`。
 - 隐藏 `debug-mcp-server` 让 CLI 的端到端测试可以真实走 stdio MCP 握手、列工具与调用，而不依赖外部脚本。
+- **交叉编译（Windows）**：`scripts/build-windows.sh`（及 `.cargo/config.toml` 的 `cargo win64` alias）使用 `cargo-zigbuild` + Zig 以 `x86_64-pc-windows-gnu` 目标构建 `target/x86_64-pc-windows-gnu/release/ris.exe`；Zig 提供 MinGW 头文件/库并编译 `aws-lc-sys` 的 C/汇编部分。脚本校验 `MZ`/PE 头；MSVC target 因缺少 Windows SDK 头文件被拒绝并提示使用 `xwin`/`cargo-xwin`。`.github/workflows/cross-windows.yml` 负责 CI 构建与 artifact 上传。
 
 ---
 
@@ -538,7 +539,7 @@ ris debug-mcp-server   内置测试用 MCP stdio 服务器（隐藏子命令）
 |---|---|
 | protocol | 序列化往返、事件 JSON 形状、ID/枚举约束 |
 | provider | 请求体映射（Anthropic/OpenAI）；用本地 mock HTTP（axum）驱动 SSE 解析：文本、思考、工具参数分片、usage/cache、错误重试分类；MockProvider 脚本 |
-| sandbox | 工作区/只读/禁网策略（macOS Seatbelt 实际执行 `echo`、写工作区与写工作区外对比）；超时/取消杀进程；Windows 分支仅编译检查 |
+| sandbox | 工作区/只读/禁网策略（macOS Seatbelt 实际执行 `echo`、写工作区与写工作区外对比）；超时/取消杀进程；Windows 分支编译检查；完整 CLI 经 Zig 交叉编译产出 Windows PE exe（未做真实 Windows 运行验证） |
 | skills | 发现顺序、frontmatter、参数替换、AGENTS.md 层级 |
 | mcp | stdio 握手工具调用（通过 CLI 的 debug-mcp-server 端到端）、HTTP JSON/SSE 响应解析、工具名消毒 |
 | store | 追加/加载/分支/fork/blob、原子 meta、损坏尾部容错 |

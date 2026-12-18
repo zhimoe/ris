@@ -107,6 +107,36 @@ cargo build --release -p ris-cli
 export PATH="$PWD/target/release:$PATH"
 ```
 
+#### 交叉编译 Windows 可执行文件（Zig）
+
+项目内置了 Zig 交叉编译到 Windows x86-64 PE 的脚本、Cargo alias 和 CI workflow：
+
+```bash
+# 一次性准备（macOS/Linux 上交叉编译 Windows 需要）
+cargo install cargo-zigbuild --locked
+rustup target add x86_64-pc-windows-gnu
+
+# 构建（默认 release）
+./scripts/build-windows.sh
+# 等价于：cargo win64
+
+# 调试构建
+./scripts/build-windows.sh --debug
+```
+
+产物：
+
+```text
+target/x86_64-pc-windows-gnu/release/ris.exe   # PE32+ console x86-64
+```
+
+说明：
+
+- 依赖环境：`zig`（在 Zig 0.17.1 上验证）、`cargo-zigbuild`（0.25.0 验证）、Rust target `x86_64-pc-windows-gnu`。
+- 选择 GNU target 是因为 Zig 自带 MinGW 头文件与库，可直接交叉编译 `reqwest → rustls → aws-lc-sys` 的原生 C 代码；`x86_64-pc-windows-msvc` 需要额外的 Windows SDK 头文件（可用 `xwin`/`cargo-xwin`），当前脚本会明确拒绝并提示。
+- 脚本会检查产物是否为 PE（`MZ` magic）；`.github/workflows/cross-windows.yml` 在 CI 中执行同样构建并上传 `ris.exe` artifact。
+- 交叉编译验证的是 Windows 可执行产物；真实 Windows 运行时行为（尤其简化版 Windows 沙箱）仍建议在 Windows 机器或 CI runner 上做冒烟测试。
+
 ### 不需要 API Key：离线体验
 
 Mock Provider 内置两个模型：
@@ -699,12 +729,19 @@ cargo test --workspace
 - **tui**：reducer 键位/事件、TestBackend 渲染（用户/流式/工具/diff/审批/侧栏/队列/帮助/窄屏）、滚动缓存与不越界断言。
 - **server / client / cli**：鉴权与公开页面、workspace_root 越界拒绝、创建→消息→SSE→审批→完成、409 忙冲突、SSE 回放与实时投递、回滚/fork/模式/模型/队列 HTTP 接口、`ris run` 文本与 JSONL、mock-demo 拒绝诚实性与 yolo 写入、`run --resume/-c` 会话续跑（ID 前缀/最近会话/缺失报错）、`audit verify/list` 与篡改检测、会话前缀操作、MCP CLI 端到端、init/doctor/skills/serve 保护、环境变量覆盖配置。
 
-交叉目标编译检查（仅语法/类型隔离验证）：
+交叉目标编译检查：
 
 ```bash
+# 仅语法/类型隔离检查（sandbox crate）
 cargo check -p ris-sandbox --target x86_64-pc-windows-msvc
 cargo check -p ris-sandbox --target x86_64-unknown-linux-musl
+
+# 完整 CLI 的 Windows x86-64 exe 交叉编译（Zig + cargo-zigbuild）
+./scripts/build-windows.sh
+cargo win64
 ```
+
+CI 工作流 `.github/workflows/cross-windows.yml` 会在 push/PR 时构建并校验 `ris.exe` 产物。
 
 真实终端与浏览器验证已完成：本地 TUI（tmux：审批、工具卡展开、思考展开、slash 补全、状态浮层、退出清理）、远程 TUI（`ris attach`）、真实浏览器 Web UI（token 连接、审批模态框、工具 diff、模式切换与响应式布局）。
 
