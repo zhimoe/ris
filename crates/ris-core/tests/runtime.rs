@@ -100,6 +100,13 @@ async fn collect_until_approval(sub: &mut EventSubscription) -> (Vec<AgentEvent>
     }
 }
 
+/// 6000 chars split across 60 lines. A single 6000-char line would be
+/// truncated to 2000 chars by the `read` tool, leaving the context estimate
+/// too close to the compaction threshold and dependent on global skills.
+fn big_file_contents() -> String {
+    vec!["x".repeat(100); 60].join("\n")
+}
+
 fn submit_req(text: &str) -> SubmitRequest {
     SubmitRequest {
         text: text.into(),
@@ -647,7 +654,7 @@ async fn cancel_during_tool_kills_process_and_pairs_tool_results() {
 #[tokio::test]
 async fn auto_compaction_summarizes_and_replays_summary_plus_suffix() {
     let ws = tempfile::tempdir().unwrap();
-    std::fs::write(ws.path().join("big.txt"), "x".repeat(6000)).unwrap();
+    std::fs::write(ws.path().join("big.txt"), big_file_contents()).unwrap();
     let summary = "## Goal\nInspect big.txt for the user.\n## Progress\nRead big.txt (6000 chars of x).\n## Next step\nAnswer the second request.";
     let scripts = vec![
         ScriptedTurn::new()
@@ -775,7 +782,7 @@ async fn auto_compaction_summarizes_and_replays_summary_plus_suffix() {
 #[tokio::test]
 async fn compaction_failure_is_explicit_and_never_silently_truncates() {
     let ws = tempfile::tempdir().unwrap();
-    std::fs::write(ws.path().join("big.txt"), "x".repeat(6000)).unwrap();
+    std::fs::write(ws.path().join("big.txt"), big_file_contents()).unwrap();
     let fail = || {
         ScriptedTurn::fail_start(ProviderError::InvalidRequest(
             "summarizer unavailable".into(),
