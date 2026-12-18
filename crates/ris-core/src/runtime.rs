@@ -278,12 +278,25 @@ impl AgentRuntime {
         let mcp = Arc::new(McpManager::new());
         let mut startup_warnings = config.config_warnings.clone();
         startup_warnings.extend(mcp.connect_all(&config.mcp_servers).await);
+        let deferred_servers: HashMap<String, bool> = config
+            .mcp_servers
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.is_deferred()))
+            .collect();
         let mut tools = ToolRegistry::with_builtins();
         for t in mcp.tools() {
-            tools.register(Arc::new(McpToolAdapter {
-                registered: t,
+            let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
+                registered: t.clone(),
                 manager: mcp.clone(),
-            }));
+            });
+            if deferred_servers.get(&t.server).copied().unwrap_or(false) {
+                tools.register_deferred(t.server.clone(), adapter);
+            } else {
+                tools.register(adapter);
+            }
+        }
+        if tools.has_deferred() {
+            tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
         }
         let max_sessions = config.server.max_sessions;
         let inner = Arc::new(RuntimeInner {
@@ -901,6 +914,7 @@ async fn spawn_actor(
         reported_context_tokens: 0,
         context_from_provider: false,
         grants: Default::default(),
+        discovered_tools: Default::default(),
     };
     let shared = Arc::new(SharedSession {
         inner,
@@ -1075,6 +1089,9 @@ async fn finish_turn(
             status: report.status,
             usage: report.usage,
             error: report.error.clone(),
+            duration_ms: report.duration_ms,
+            model_ms: report.model_ms,
+            tool_ms: report.tool_ms,
         }),
     );
     report

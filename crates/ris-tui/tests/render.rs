@@ -715,6 +715,9 @@ fn streaming_items_and_running_states_render_without_panics() {
         status: TurnStatus::Completed,
         usage: Usage::default(),
         error: None,
+        duration_ms: 0,
+        model_ms: 0,
+        tool_ms: 0,
     })));
     assert!(!app.running);
     let text = render(&mut app, &mut terminal, &mut cache);

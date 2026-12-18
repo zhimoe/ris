@@ -142,6 +142,38 @@ pub mod seatbelt {
             .replace('"', "\\\"")
     }
 
+    /// Per-user Darwin temporary directory (`getconf DARWIN_USER_TEMP_DIR`).
+    /// `confstr` returns this independently of `TMPDIR`; tools such as `xcrun`
+    /// and Apple's Python shim write their cache files there even when the
+    /// process has a different `TMPDIR`.
+    pub(super) fn darwin_user_temp_dir() -> Option<std::path::PathBuf> {
+        // SAFETY: `confstr` is called with a null buffer first to query the
+        // required size, then with a valid owned buffer of that size.
+        unsafe {
+            let needed = libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0);
+            if needed == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; needed];
+            let wrote = libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            );
+            if wrote == 0 || wrote > buf.len() {
+                return None;
+            }
+            let cstr = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+            let text = cstr.to_string_lossy();
+            let trimmed = text.trim_end_matches('/');
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(trimmed))
+            }
+        }
+    }
+
     /// Generate the Seatbelt profile for a policy.
     pub fn build_profile(policy: &SandboxPolicy) -> String {
         let mut s = String::from("(version 1)\n(allow default)\n");
@@ -177,6 +209,18 @@ pub mod seatbelt {
         allow.push_str(&format!(" (subpath \"{}\")", sbpl_escape(&tmp_c)));
         if tmp != tmp_c {
             allow.push_str(&format!(" (subpath \"{}\")", sbpl_escape(&tmp)));
+        }
+        // Always allow the Darwin per-user temp dir even when TMPDIR is
+        // overridden (evaluators and tests often point TMPDIR at a workspace
+        // cache); xcrun/Apple Python shims still use the system temp dir.
+        if let Some(darwin_tmp) = darwin_user_temp_dir() {
+            let darwin_c = darwin_tmp
+                .canonicalize()
+                .unwrap_or_else(|_| darwin_tmp.clone());
+            allow.push_str(&format!(" (subpath \"{}\")", sbpl_escape(&darwin_c)));
+            if darwin_c != darwin_tmp {
+                allow.push_str(&format!(" (subpath \"{}\")", sbpl_escape(&darwin_tmp)));
+            }
         }
         // Device sinks and file descriptors required by ordinary tools.
         allow.push_str(" (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\")");
@@ -446,5 +490,44 @@ mod tests {
         let allowed =
             seatbelt::build_profile(&SandboxPolicy::workspace_write(ws.path()).with_network(true));
         assert!(!allowed.contains("(deny network*)"));
+
+        // The Darwin per-user temp dir must be writable even if TMPDIR points
+        // somewhere else (xcrun cache files live there).
+        let darwin_tmp = seatbelt::darwin_user_temp_dir().expect("DARWIN_USER_TEMP_DIR");
+        let darwin_c = darwin_tmp
+            .canonicalize()
+            .unwrap_or_else(|_| darwin_tmp.clone());
+        let profile = seatbelt::build_profile(&SandboxPolicy::workspace_write(ws.path()));
+        assert!(
+            profile.contains(&format!("(subpath \"{}\")", darwin_c.display())),
+            "profile missing darwin temp dir {}: {profile}",
+            darwin_c.display()
+        );
+        let probe = darwin_c.join(format!(
+            "ris-seatbelt-tmp-probe-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cmd = format!(
+            "sh -c 'echo ok > \"{}\"' 2>&1 || echo ok > \"{}\"",
+            probe.display(),
+            probe.display()
+        );
+        let out = sb
+            .execute(ExecRequest::new("/bin/sh").args(["-c", &cmd]), None)
+            .await
+            .unwrap();
+        let written = std::fs::read_to_string(&probe).unwrap_or_default();
+        let _ = std::fs::remove_file(&probe);
+        assert_eq!(
+            written.trim(),
+            "ok",
+            "darwin temp dir should be writable: stdout={} stderr={}",
+            out.stdout,
+            out.stderr
+        );
     }
 }

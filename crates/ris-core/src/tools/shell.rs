@@ -25,7 +25,7 @@ impl Tool for ShellTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "shell".into(),
-            description: "Run a shell command in the workspace inside the configured sandbox. Returns exit code, stdout and stderr (bounded; full output is saved to a spill file when truncated). Use for builds, tests, git, and other commands. Commands run non-interactively; do not use for long-running servers (use a timeout and background shell operator if needed).".into(),
+            description: "Run a shell command in the workspace inside the configured sandbox. Returns exit code, stdout and stderr (bounded; full output is saved to a spill file when truncated). Use for builds, tests, git, and other commands. Commands run non-interactively; do not use for long-running servers. For commands that may hang, pass timeout_ms (default 120000, max 600000); timeouts terminate the process tree.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -150,6 +150,10 @@ impl Tool for ShellTool {
             }
         }
         let is_error = exit != Some(0) || output.timed_out;
+        if let Some(hint) = recovery_hint(output.timed_out, exit, timeout_ms, info.enforced, &full)
+        {
+            content.push_str(&format!("\n[hint] {hint}"));
+        }
         let presentation = ToolPresentation::new(ToolKind::Exec, "Shell")
             .with_summary(ris_protocol::truncate_chars(&command, 100))
             .with_exit_code(exit);
@@ -168,6 +172,44 @@ impl ShellTool {
     fn sandbox_label(&self) -> &'static str {
         "configured"
     }
+}
+
+/// Actionable next steps appended to failed shell results so the model can
+/// adjust instead of repeating the same failing command unchanged.
+fn recovery_hint(
+    timed_out: bool,
+    exit: Option<i32>,
+    timeout_ms: u64,
+    sandbox_enforced: bool,
+    output: &str,
+) -> Option<String> {
+    if timed_out {
+        return Some(format!(
+            "Command timed out after {timeout_ms}ms and its process tree was terminated. Narrow the command (for tests, run one test or package), split it into smaller steps, or pass a larger timeout_ms (max 600000)."
+        ));
+    }
+    if exit == Some(127) {
+        return Some(
+            "Command not found (exit 127). Verify the executable is installed and on PATH, or use an available alternative tool."
+                .to_string(),
+        );
+    }
+    if exit == Some(126) {
+        return Some(
+            "Command could not be executed (exit 126). Check permissions or invoke it through an interpreter."
+                .to_string(),
+        );
+    }
+    if exit != Some(0)
+        && sandbox_enforced
+        && (output.contains("Operation not permitted") || output.contains("Read-only file system"))
+    {
+        return Some(
+            "The sandbox denied a filesystem write. Write outputs inside the workspace, TMPDIR, or configure [sandbox].extra_writable."
+                .to_string(),
+        );
+    }
+    None
 }
 
 #[cfg(test)]
@@ -262,5 +304,23 @@ mod tests {
             .unwrap();
         assert!(out.output.is_error);
         assert!(out.output.content.contains("timed out"));
+        assert!(out.output.content.contains("[hint]"));
+        assert!(out.output.content.contains("timeout_ms"));
+    }
+
+    #[tokio::test]
+    async fn failure_hints_cover_missing_command() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = ctx(ws.path());
+        let out = ShellTool
+            .execute(
+                json!({"command": "ris-definitely-not-a-real-command-xyz"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(out.output.is_error);
+        assert!(out.output.content.contains("[hint]"));
+        assert!(out.output.content.contains("127"));
     }
 }

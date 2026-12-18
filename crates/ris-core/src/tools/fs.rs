@@ -212,6 +212,141 @@ fn diff_texts(rel: &str, old: &str, new: &str) -> (String, u32, u32) {
     (unified, added, removed)
 }
 
+fn line_number_at(text: &str, byte_idx: usize) -> usize {
+    let end = byte_idx.min(text.len());
+    text[..end].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn format_numbered_excerpt(text: &str, start_line: usize, end_line: usize) -> String {
+    const MAX_SHOWN: usize = 30;
+    const HEAD: usize = 20;
+    const TAIL: usize = 6;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let start = start_line.max(1).min(lines.len().max(1));
+    let end = end_line.min(lines.len()).max(start);
+    let count = end - start + 1;
+    let mut out = String::new();
+    let push_line = |out: &mut String, idx: usize| {
+        if idx < lines.len() {
+            out.push_str(&format!("{:>5}| {}\n", idx + 1, lines[idx]));
+        }
+    };
+    if count <= MAX_SHOWN {
+        for idx in (start - 1)..end {
+            push_line(&mut out, idx);
+        }
+    } else {
+        for idx in (start - 1)..(start - 1 + HEAD).min(end) {
+            push_line(&mut out, idx);
+        }
+        out.push_str(&format!(
+            "      ... ({} lines omitted) ...\n",
+            count - HEAD - TAIL
+        ));
+        for idx in (end - TAIL)..end {
+            push_line(&mut out, idx);
+        }
+    }
+    out.trim_end().to_string()
+}
+
+struct NormalizedHint {
+    description: &'static str,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn normalize_lines_keeping_newlines(text: &str, mode: u8) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive('\n') {
+        let (line, newline) = match part.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (part, ""),
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let cleaned = match mode {
+            0 => line,
+            1 => line.trim_end_matches([' ', '\t']),
+            _ => line.trim(),
+        };
+        out.push_str(cleaned);
+        out.push_str(newline);
+    }
+    out
+}
+
+/// When exact matching fails, detect whether `old_text` matches after
+/// normalizing line endings or whitespace so the error can point to the exact
+/// region and explain the difference.
+fn find_normalized_hint(current: &str, old: &str) -> Option<NormalizedHint> {
+    if old.is_empty() {
+        return None;
+    }
+    for (mode, description) in [
+        (0u8, "CRLF line endings"),
+        (1u8, "trailing whitespace"),
+        (2u8, "indentation or surrounding whitespace"),
+    ] {
+        let cur_norm = normalize_lines_keeping_newlines(current, mode);
+        let old_norm = normalize_lines_keeping_newlines(old, mode);
+        if old_norm.trim().is_empty() {
+            continue;
+        }
+        if let Some(pos) = cur_norm.find(&old_norm) {
+            let start_line = line_number_at(&cur_norm, pos);
+            let span = old_norm.trim_end_matches('\n').matches('\n').count() + 1;
+            let end_line = (start_line + span - 1).max(start_line);
+            return Some(NormalizedHint {
+                description,
+                start_line,
+                end_line,
+            });
+        }
+    }
+    None
+}
+
+/// Best block of `old_text` lines found in `current` by line similarity.
+fn closest_line_match(current: &str, old: &str) -> Option<(usize, usize, usize)> {
+    let lines: Vec<&str> = current.lines().collect();
+    let old_lines: Vec<&str> = old.lines().collect();
+    if lines.is_empty() || old_lines.is_empty() {
+        return None;
+    }
+    let norm = |s: &str| s.trim().to_string();
+    let old_norm: Vec<String> = old_lines.iter().map(|l| norm(l)).collect();
+    if old_norm.iter().all(|l| l.is_empty()) {
+        return None;
+    }
+    if old_norm.len() == 1 {
+        let needle = old_norm[0].as_str();
+        return lines
+            .iter()
+            .position(|l| norm(l) == needle)
+            .map(|idx| (idx, 1, 1));
+    }
+    let window = old_norm.len().min(lines.len());
+    let mut best: Option<(usize, usize, usize)> = None;
+    for start in 0..=lines.len().saturating_sub(window) {
+        let mut matched = 0usize;
+        let compare = old_norm.len().min(lines.len() - start);
+        for offset in 0..compare {
+            if !old_norm[offset].is_empty() && norm(lines[start + offset]) == old_norm[offset] {
+                matched += 1;
+            }
+        }
+        let non_empty_old = old_norm.iter().filter(|l| !l.is_empty()).count().max(1);
+        let good_enough = matched >= 2 || (old_norm.len() <= 2 && matched >= 1);
+        if !good_enough || matched * 2 < non_empty_old {
+            continue;
+        }
+        if best.is_none_or(|(_, _, best_matched)| matched > best_matched) {
+            best = Some((start, window, matched));
+        }
+    }
+    best
+}
+
 // ---------------------------------------------------------------------------
 // read
 // ---------------------------------------------------------------------------
@@ -566,17 +701,77 @@ impl Tool for EditTool {
             if old == new {
                 continue;
             }
-            let count = current.matches(old.as_str()).count();
+            let mut old = old.clone();
+            let mut new = new.clone();
+            let mut count = current.matches(old.as_str()).count();
+            // Tolerate line-ending style mismatches by converting the search
+            // and replacement text to the file's dominant line ending.
+            if count == 0 && old.contains('\n') {
+                if current.contains("\r\n") && !old.contains("\r\n") {
+                    let crlf_old = old.replace("\r\n", "\n").replace('\n', "\r\n");
+                    if current.contains(&crlf_old) {
+                        old = crlf_old;
+                        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+                        count = current.matches(old.as_str()).count();
+                    }
+                } else if !current.contains("\r\n") && old.contains("\r\n") {
+                    let lf_old = old.replace("\r\n", "\n");
+                    if current.contains(&lf_old) {
+                        old = lf_old;
+                        new = new.replace("\r\n", "\n");
+                        count = current.matches(old.as_str()).count();
+                    }
+                }
+            }
             if count == 0 {
+                if let Some(hint) = find_normalized_hint(&current, &old) {
+                    let excerpt = format_numbered_excerpt(&current, hint.start_line, hint.end_line);
+                    return Err(ToolError::Failed(format!(
+                        "edit #{} failed: old_text was not found in `{rel}`, but it matches lines {}-{} after ignoring {}. Copy the exact text below into old_text:\n{}",
+                        n + 1,
+                        hint.start_line,
+                        hint.end_line,
+                        hint.description,
+                        excerpt
+                    )));
+                }
+                if let Some((start, window, matched)) = closest_line_match(&current, &old) {
+                    let excerpt = format_numbered_excerpt(&current, start + 1, start + window);
+                    return Err(ToolError::Failed(format!(
+                        "edit #{} failed: old_text was not found in `{rel}`. Closest match is lines {}-{} ({} of {} lines match); check whitespace/content and copy the exact text:\n{}",
+                        n + 1,
+                        start + 1,
+                        start + window,
+                        matched,
+                        old.lines().count().max(1),
+                        excerpt
+                    )));
+                }
                 return Err(ToolError::Failed(format!(
-                    "edit #{} failed: old_text was not found in `{rel}`. Read the file and copy the exact text.",
-                    n + 1
+                    "edit #{} failed: old_text was not found in `{rel}` (file has {} lines). Read the file and copy the exact text.",
+                    n + 1,
+                    current.lines().count()
                 )));
             }
             if count > 1 && !*replace_all {
+                let mut lines: Vec<String> = current
+                    .match_indices(old.as_str())
+                    .take(5)
+                    .map(|(idx, _)| line_number_at(&current, idx).to_string())
+                    .collect();
+                let more = count.saturating_sub(lines.len());
+                let suffix = if more > 0 {
+                    format!(", and {more} more")
+                } else {
+                    String::new()
+                };
+                if lines.is_empty() {
+                    lines.push("?".into());
+                }
                 return Err(ToolError::Failed(format!(
-                    "edit #{} failed: old_text matches {count} times in `{rel}`. Include more surrounding context, or set replace_all=true.",
-                    n + 1
+                    "edit #{} failed: old_text matches {count} times in `{rel}` (lines {}{suffix}). Include more surrounding context, or set replace_all=true.",
+                    n + 1,
+                    lines.join(", ")
                 )));
             }
             current = if *replace_all {
@@ -586,9 +781,14 @@ impl Tool for EditTool {
             };
         }
         if current == original {
-            return Err(ToolError::Failed(format!(
-                "no changes were made to `{rel}` (replacement text is identical)"
-            )));
+            let pres = ToolPresentation::new(ToolKind::Edit, format!("Edit {rel}"))
+                .with_summary("unchanged");
+            return Ok(ToolOutcome::ok(
+                format!(
+                    "No changes were made to `{rel}`: the replacement text is identical to the existing text."
+                ),
+                pres,
+            ));
         }
         let (diff, added, removed) = diff_texts(&rel, &original, &current);
         let after = current.into_bytes();
@@ -1284,5 +1484,93 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("outside the workspace"), "{err}");
+    }
+    #[tokio::test]
+    async fn edit_reports_actionable_diagnostics_and_handles_crlf_and_noop() {
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = ctx(ws.path());
+        WriteTool
+            .execute(
+                json!({"path": "diag.txt", "content": "alpha\n  beta: 1\n  gamma: 2\ndelta\n"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+
+        // Missing text with a nearby candidate shows line numbers and context.
+        let err = EditTool
+            .execute(
+                json!({"path": "diag.txt", "old_text": "  beta: 1\n  gamma: 3", "new_text": "x"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Closest match") && err.contains("lines 2-3"),
+            "{err}"
+        );
+        assert!(err.contains("2|   beta: 1"), "{err}");
+        assert!(err.contains("3|   gamma: 2"), "{err}");
+
+        // Trailing-whitespace-only differences explain how to recover.
+        WriteTool
+            .execute(json!({"path": "ws.txt", "content": "one   \ntwo\n"}), &ctx)
+            .await
+            .unwrap();
+        let err = EditTool
+            .execute(
+                json!({"path": "ws.txt", "old_text": "one\ntwo", "new_text": "x"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("trailing whitespace"), "{err}");
+        assert!(err.contains("1| one"), "{err}");
+
+        // Ambiguous matches report the line numbers.
+        WriteTool
+            .execute(json!({"path": "dup2.txt", "content": "x\ny\nx\n"}), &ctx)
+            .await
+            .unwrap();
+        let err = EditTool
+            .execute(
+                json!({"path": "dup2.txt", "old_text": "x", "new_text": "z"}),
+                &ctx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("matches 2 times") && err.contains("lines 1, 3"),
+            "{err}"
+        );
+
+        // Identical replacement is a benign no-op, not an error.
+        let noop = EditTool
+            .execute(
+                json!({"path": "diag.txt", "old_text": "alpha", "new_text": "alpha"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!noop.output.is_error);
+        assert!(noop.output.content.contains("No changes") && noop.mutations.is_empty());
+
+        // CRLF files accept LF old_text/new_text while preserving CRLF.
+        std::fs::write(ws.path().join("crlf.txt"), "first\r\nsecond\r\n").unwrap();
+        let crlf = EditTool
+            .execute(
+                json!({"path": "crlf.txt", "old_text": "first\nsecond", "new_text": "first\nchanged"}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!crlf.output.is_error);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("crlf.txt")).unwrap(),
+            "first\r\nchanged\r\n"
+        );
     }
 }

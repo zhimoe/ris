@@ -407,6 +407,7 @@ max_sessions = 64                   # 内存中活动会话句柄上限
 [mcp.servers.filesystem]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+# deferred = true                     # 延迟加载工具 schema（按需通过 mcp_search_tools 发现）
 
 [[hooks]]
 event = "pre_tool_use"
@@ -451,7 +452,7 @@ timeout_ms = 5000
 - `stream_options.include_usage = true`；解析增量 `content`、`reasoning_content`/`reasoning`、`tool_calls`；结束时严格解析工具参数 JSON（失败则回传工具参数错误供模型纠正）。
 - 归一化 usage：缓存命中从输入中扣减（`prompt_tokens_details.cached_tokens` 或 DeepSeek 字段）。
 - `reasoning_replay = true`（DeepSeek 默认开启）在带工具调用的助手消息上回放 `reasoning_content`。
-- **推理档位透传**：对 DeepSeek 混合推理模型（`deepseek-flash` / `deepseek-v4` 等），`thinking = true` + `effort = "high"` 会发送 `thinking: {"type":"enabled"}` 与 `reasoning_effort: "high"`；`thinking = false` 或 `effort = "off"` 发送 `thinking: {"type":"disabled"}`；`xhigh`/`max` 归一化为 `high`；旧版 `deepseek-chat`/`deepseek-reasoner` 别名不发送这些字段。OpenAI 推理模型（`o1`/`o3`/`o4`/`gpt-5` 系列）在配置 `effort` 时发送 `reasoning_effort`，其他模型不发送。
+- **推理档位透传**：对 DeepSeek 混合推理模型（`deepseek-flash` / `deepseek-v4` 等），`thinking = true` + `effort = "high"` 会发送 `thinking: {"type":"enabled"}` 与 `reasoning_effort: "high"`；`thinking = false` 或 `effort = "off"` 发送 `thinking: {"type":"disabled"}`；`xhigh`/`max` 归一化为 `high`；旧版 `deepseek-chat`/`deepseek-reasoner` 别名不发送这些字段。OpenAI 推理模型（`o1`/`o3`/`o4`/`gpt-5` 系列）在配置 `effort` 时发送 `reasoning_effort`，其他模型不发送。`ris models` 与 `ris doctor` 会展示每个 Provider 最终生效的 `thinking` 与 `effort`。
 - 本地端点（URL 含 `localhost`/`127.0.0.1`）允许无 Key。
 - `models` 不填时默认只有 `default_model`（默认 `gpt-5`）；自定义模型请显式列出。
 - **默认输出上限与计价**：`deepseek-flash` / `deepseek-v4` 未显式配置 `max_output_tokens` 时默认 65,536；内置 `deepseek-flash`（$0.30/$1.20，缓存读 $0.006 每百万 token）、`deepseek-chat`、`deepseek-reasoner` 计价，`cost_usd` 与 `ris models` 会显示真实价格，其他未知 OpenAI 兼容模型价格为 0，可在 `max_output_tokens` 中显式覆盖输出上限。
@@ -594,6 +595,7 @@ Authorization = "Bearer ${DOCS_TOKEN}"
 - stdio：换行分隔 JSON-RPC 2.0；`initialize` → `notifications/initialized` → 分页 `tools/list` / `resources/list` / `prompts/list`；stderr 记入日志。
 - Streamable HTTP：`POST` 携带 `Accept: application/json, text/event-stream`，处理 `mcp-session-id` 与 JSON/SSE 响应，关闭时 `DELETE`。
 - 工具暴露为 `mcp__<server>__<tool>`（超过 64 字符时附加稳定哈希后缀）；默认 `External` 效果需要审批；支持 `readOnlyHint` 判断并发安全。
+- **延迟工具发现**：为某个 server 配置 `deferred = true`（或 `exposure = "deferred"`）后，其工具 schema 默认不注入请求，仅提供一个只读元工具 `mcp_search_tools(query?, server?)`；匹配到的工具 schema 返回给模型并在当前会话内变为可调用（子代理继承父会话已发现集合），显著降低多 MCP 工具场景的上下文占用。
 - 验证：`ris mcp list`、`ris mcp test [server]`。
 
 ### Skills
@@ -675,7 +677,7 @@ if "rm -rf /" in cmd:
 
 | 平台 | 实现 | 隔离 |
 |---|---|---|
-| macOS | `sandbox-exec -p <SBPL>`：写限制在工作区/临时目录/额外允许目录，只读模式禁止写，`network=false` 禁止网络 | 真实强制（`enforced=true`） |
+| macOS | `sandbox-exec -p <SBPL>`：写限制在工作区/临时目录/额外允许目录（含 Darwin 每用户临时目录 `DARWIN_USER_TEMP_DIR`，保证 `xcrun`/Apple Python 缓存可写），只读模式禁止写，`network=false` 禁止网络 | 真实强制（`enforced=true`） |
 | Linux | `bwrap`：只读绑定根、可写绑定工作区、独立 `/tmp`、按策略 `--unshare-net`；找不到 `bwrap` 时回退 Host 并声明 `enforced=false` | 可用时强制 |
 | Windows | 简化版：工作目录、清洗后的最小环境、独立 TEMP、超时与 `taskkill /T /F` 进程树终止 | **非 OS 级隔离**（`enforced=false`, `detail="windows-basic"`） |
 | Host | `danger_full_access` 时直接执行 | 无 |
@@ -700,11 +702,13 @@ Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB�
 - **Steer** 只在两次模型调用之间、工具结果全部落库后注入，并发送 `input_injected`；**Follow-up** 仅在 Turn 以 `Completed` 结束时按 FIFO 自动消费；失败/取消后保留在队列中，不阻塞下一次提交。
 - 取消不变量：流式已产生文本保留并完成 Item；未执行的 `tool_use` 合成取消/错误结果，保证请求中 `tool_use`/`tool_result` 严格配对；审批等待者被统一取消。
 - 持久化语义：Item/压缩条目与元数据先构造候选状态，`append_entry`/`update_meta` 成功后才提交内存并发布事件；写入失败（磁盘满、权限错误等）不回滚内存伪造成功，Turn 以失败终态结束并标记持久化暂停，后续修改被拒绝直到重启/修复存储。审批与提问响应错误 ID/跨会话返回 `NotFound`（404），重复/取消/失效返回 `Conflict`（409）。
+- **Turn 耗时观测**：`TurnCompletedInfo`（`turn_completed` 事件/JSONL）包含 `duration_ms`、`model_ms`（含重试退避的模型等待）与 `tool_ms`（工具批次执行）；审计日志 `turn_completed` 条目 detail 同样记录这三项，便于区分模型与工具耗时。
 - 权限切换：模式变更与工具授权/启动通过 `mode_gate` 串行化并递增策略版本；等待审批期间的模式变更会取消待定审批，审批返回或实际启动前重新按当前模式求值，切至 Plan 后同批后续工具和旧审批均不会启动新的修改。
 
 ### 工具与压缩
 
-- 内置工具：`read`、`ls`、`glob`、`grep`、`write`、`edit`、`shell`、`web_fetch`、`update_plan`、`use_skill`、`task`、`ask_user` 及动态 MCP 工具。
+- 内置工具：`read`、`ls`、`glob`、`grep`、`write`、`edit`、`shell`、`web_fetch`、`update_plan`、`use_skill`、`task`、`ask_user` 及动态 MCP 工具（启用延迟发现的 server 额外提供 `mcp_search_tools`）。
+- `edit` 在精确匹配失败时返回行号、最近匹配上下文与空白/行尾差异提示；文件使用 CRLF 而 `old_text` 使用 LF（或相反）时自动按文件行尾风格转换后应用；替换文本与原文本完全相同按无变更成功返回。`shell` 对超时（提示收窄范围或调整 `timeout_ms`）、命令不存在（127/126）和沙箱写拒绝附带 `[hint]` 恢复建议。
 - 只读工具批次可并发（`join_all`），其余顺序执行；完成事件可即时发出，但持久化与模型工具结果严格按调用顺序。
 - 自动压缩触发条件：估算上下文 > `context_window * compact_threshold`（默认 0.8）。摘要使用独立无工具模型调用（2 次尝试）；失败时持久化 Error Item 并告警，最多重试两轮压缩；若仍 > 98% 则 Turn 以明确错误失败。模型返回上下文超限时先尝试一次紧急压缩。手动 `/compact` 走同一摘要流程。
 - 推理重试只发生在尚未产出任何可见内容且错误可重试时（最多 4 次尝试，指数退避并尊重 `retry_after`）；已有流式输出的回合不重试，避免重复内容。
@@ -776,7 +780,7 @@ CI 工作流（push/PR 时触发）：
 - **图片输入**：协议与 Provider 支持 `InputImage`，但当前 TUI/Web UI 输入框仅支持文本；图片附件可通过 HTTP API 直接提交。
 - **持久化恢复**：不保存进行中 Turn 的审批等待现场；进程崩溃后重新加载会话时，截断尾行、中间坏行、重复 ID、缺失父节点、环或悬空权威 leaf 会分别作为 `Truncated`/`Corrupt` 错误显式拒绝加载与续写（不会静默跳过或覆盖原始文件；需手动备份后修复），旧版元数据缺少游标时会一次性修复到最后一条记录；损坏历史不会被静默续写，未完成的 Turn 不会恢复。
 - **回滚范围**：仅覆盖 `write`/`edit` 记录的文件变更；Shell 命令产生的副作用不可回滚并在通知中说明。回滚以工作区路径内的普通文件为边界，遇到符号链接或非普通文件会拒绝；Unix 下通过 `openat(O_NOFOLLOW)` 逐级打开目录，非 Unix 平台使用等价的逐步 `symlink_metadata` 检查与原子重命名，无法完全消除 TOCTOU 竞态。
-- **MCP**：未实现 OAuth 授权流程与延迟工具搜索；用户全局配置中的 stdio server 视为可信，项目 `.ris/config.toml` 中的本地 stdio MCP server 需要 `--trust-project` 授权且绑定配置摘要。
+- **MCP**：未实现 OAuth 授权流程；支持通过 `deferred = true`（或 `exposure = "deferred"`）按 server 启用延迟工具发现；用户全局配置中的 stdio server 视为可信，项目 `.ris/config.toml` 中的本地 stdio MCP server 需要 `--trust-project` 授权且绑定配置摘要。
 - **Hooks**：已接入 6 类事件（见上文），未提供 `session_start` / `pre_compact` / `post_compact` 事件；项目 Hook 需 `--trust-project` 授权，输出上限 256KiB，超时会终止整个进程组。
 - **存储**：`JsonlStore` 适合单机与中小规模部署；多实例共享存储需要替换为数据库/对象存储实现（`SessionStore` trait 已抽象）。
 - **审计尾删**：哈希链只能发现中间篡改/删改与重算不一致；删除日志末尾若干条仍可通过 `audit verify`，若需发现尾删需维护独立可信检查点。

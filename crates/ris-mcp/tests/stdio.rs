@@ -14,6 +14,7 @@ async fn stdio_handshake_list_call_resources_prompts() {
         headers: BTreeMap::new(),
         enabled: true,
         timeout_ms: Some(10_000),
+        ..Default::default()
     };
     let mgr = McpManager::new();
     let warnings = mgr.connect_all(&[("mock".to_string(), cfg)]).await;

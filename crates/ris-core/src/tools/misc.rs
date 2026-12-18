@@ -338,3 +338,66 @@ impl Tool for AskUserTool {
         Ok(ToolOutcome::ok(format!("User answered: {answer}"), pres))
     }
 }
+
+// ---------------------------------------------------------------------------
+// mcp_search_tools (deferred MCP discovery)
+// ---------------------------------------------------------------------------
+
+pub struct McpSearchToolsTool;
+
+#[derive(Deserialize)]
+struct McpSearchToolsArgs {
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    server: Option<String>,
+}
+
+#[async_trait]
+impl Tool for McpSearchToolsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "mcp_search_tools".into(),
+            description: "Some MCP tools are deferred to save context. Search them by keyword (matched against name, description and server; empty query lists all) and load their schemas into this session's tool list. The matched tools become callable by their `mcp__<server>__<tool>` names on the next step.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keywords to search for (empty lists all deferred tools)."},
+                    "server": {"type": "string", "description": "Optional MCP server name filter."}
+                }
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let query = args
+            .get("query")
+            .and_then(|q| q.as_str())
+            .unwrap_or("")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("Search MCP tools: {query}"),
+            target: Some(query),
+            preview: None,
+        }
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: McpSearchToolsArgs = parse_args(&args)?;
+        let query = args.query.unwrap_or_default();
+        let server = args.server;
+        let output = ctx
+            .host
+            .search_deferred_tools(&query, server.as_deref())
+            .await
+            .map_err(ToolError::Failed)?;
+        let summary = if query.trim().is_empty() {
+            "all deferred".to_string()
+        } else {
+            ris_protocol::truncate_chars(query.trim(), 60)
+        };
+        let pres = ToolPresentation::new(ToolKind::Mcp, "Search MCP tools").with_summary(summary);
+        Ok(ToolOutcome::ok(output, pres))
+    }
+}

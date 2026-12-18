@@ -27,6 +27,14 @@ pub struct McpServerConfig {
     /// Per-request timeout; defaults to 120s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Hide this server's tool schemas until the model discovers them via
+    /// `mcp_search_tools` (deferred tool loading to save context tokens).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+    /// Alias accepted for compatibility with other agent configs
+    /// (`"deferred"` enables deferred loading).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<String>,
 }
 
 impl McpServerConfig {
@@ -52,5 +60,34 @@ impl McpServerConfig {
 
     pub fn timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.timeout_ms.unwrap_or(120_000).clamp(100, 3_600_000))
+    }
+
+    /// True when this server's tools should be discovered lazily.
+    pub fn is_deferred(&self) -> bool {
+        self.deferred
+            || self
+                .exposure
+                .as_deref()
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case("deferred"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_flag_and_exposure_alias_are_supported() {
+        let direct: McpServerConfig = serde_json::from_str(r#"{"command":"echo"}"#).unwrap();
+        assert!(!direct.is_deferred());
+        let flag: McpServerConfig =
+            serde_json::from_str(r#"{"command":"echo","deferred":true}"#).unwrap();
+        assert!(flag.is_deferred());
+        let alias: McpServerConfig =
+            serde_json::from_str(r#"{"command":"echo","exposure":"deferred"}"#).unwrap();
+        assert!(alias.is_deferred());
+        let direct_alias: McpServerConfig =
+            serde_json::from_str(r#"{"command":"echo","exposure":"direct"}"#).unwrap();
+        assert!(!direct_alias.is_deferred());
     }
 }

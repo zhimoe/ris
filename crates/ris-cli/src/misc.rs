@@ -355,14 +355,16 @@ pub(crate) fn models_list(cfg: &RuntimeConfig) {
         };
         let active = if cfg.model.provider == *id { " *" } else { "" };
         println!(
-            "{id}{active}  [{}, key: {}, base: {}]",
+            "{id}{active}  [{}, key: {}, base: {}, thinking: {}, effort: {}]",
             p.kind.as_str(),
             p.api_key_source,
             if p.base_url.is_empty() {
                 "(local)"
             } else {
                 &p.base_url
-            }
+            },
+            if p.thinking { "on" } else { "off" },
+            p.effort.as_deref().unwrap_or("default")
         );
         for m in &p.models {
             let ctx = if m.context_window >= 1_000_000 {
@@ -402,10 +404,11 @@ pub(crate) async fn mcp_list(cfg: &RuntimeConfig) {
             "invalid (no command or url)".into()
         };
         println!(
-            "{:<18} {:<8} {}",
+            "{:<18} {:<8} {}{}",
             name,
             if c.enabled { "enabled" } else { "disabled" },
-            transport
+            transport,
+            if c.is_deferred() { " [deferred]" } else { "" }
         );
     }
 }

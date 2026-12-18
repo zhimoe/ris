@@ -993,7 +993,7 @@ impl RuntimeConfig {
         for id in &self.provider_order {
             if let Some(p) = self.providers.get(id) {
                 out.push(format!(
-                    "  - {id} ({}) key={} base={} models={}",
+                    "  - {id} ({}) key={} base={} models={} thinking={} effort={}",
                     p.kind.as_str(),
                     p.api_key_source,
                     p.base_url,
@@ -1001,7 +1001,9 @@ impl RuntimeConfig {
                         .iter()
                         .map(|m| m.id.as_str())
                         .collect::<Vec<_>>()
-                        .join(",")
+                        .join(","),
+                    if p.thinking { "on" } else { "off" },
+                    p.effort.as_deref().unwrap_or("default")
                 ));
             }
         }
@@ -1354,6 +1356,9 @@ effort = "high"
         let rp = &cfg.providers["deepseek"];
         assert!(rp.thinking);
         assert_eq!(rp.effort.as_deref(), Some("high"));
+        let doctor = cfg.doctor_lines().join("\n");
+        assert!(doctor.contains("thinking=on"), "{doctor}");
+        assert!(doctor.contains("effort=high"), "{doctor}");
         let info = rp.models.iter().find(|m| m.id == "deepseek-flash").unwrap();
         assert_eq!(info.max_output_tokens, 65_536);
         assert!((info.input_cost_per_mtok - 0.30).abs() < 1e-9);

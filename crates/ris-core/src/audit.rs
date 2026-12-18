@@ -299,13 +299,21 @@ impl AuditLog {
             }
             EventPayload::TurnCompleted(info) => {
                 let status = format!("{:?}", info.status).to_lowercase();
+                let timing = format!(
+                    "duration_ms={} model_ms={} tool_ms={}",
+                    info.duration_ms, info.model_ms, info.tool_ms
+                );
+                let detail = match info.error.as_deref() {
+                    Some(err) => format!("{timing}; error={err}"),
+                    None => timing,
+                };
                 self.write(
                     sid,
                     tid,
                     "turn_completed",
                     None,
                     Some(&status),
-                    info.error.as_deref(),
+                    Some(&detail),
                 );
             }
             EventPayload::ItemStarted { item } => {

@@ -13,7 +13,7 @@ use ris_sandbox::Sandbox;
 use ris_skills::SkillRegistry;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,14 @@ pub trait ToolHost: Send + Sync {
     ) -> Result<String, String>;
     async fn ask_user(&self, question: String, options: Vec<String>) -> Result<String, String>;
     async fn spill(&self, name: &str, data: &[u8]) -> Result<String, String>;
+    /// Search deferred MCP tools and load their schemas for this session.
+    async fn search_deferred_tools(
+        &self,
+        _query: &str,
+        _server: Option<&str>,
+    ) -> Result<String, String> {
+        Err("deferred tool search is not available".into())
+    }
 }
 
 #[derive(Clone)]
@@ -151,6 +159,9 @@ pub trait Tool: Send + Sync {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    /// Deferred tools (name -> server) whose schemas are hidden until the model
+    /// discovers them via `mcp_search_tools`.
+    deferred: HashMap<String, String>,
 }
 
 impl ToolRegistry {
@@ -159,7 +170,16 @@ impl ToolRegistry {
     }
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
-        self.tools.insert(tool.spec().name, tool);
+        let name = tool.spec().name;
+        self.deferred.remove(&name);
+        self.tools.insert(name, tool);
+    }
+
+    /// Register a tool whose schema is withheld until discovered.
+    pub fn register_deferred(&mut self, server: impl Into<String>, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        self.deferred.insert(name.clone(), server.into());
+        self.tools.insert(name, tool);
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
@@ -176,11 +196,88 @@ impl ToolRegistry {
         names
     }
 
+    pub fn is_deferred(&self, name: &str) -> bool {
+        self.deferred.contains_key(name)
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
     /// Model-facing specs in a stable (name-sorted) order for prompt caching.
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self.tools.values().map(|t| t.spec()).collect();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
+    }
+
+    /// Visible specs for a step: ordinary tools plus deferred tools that were
+    /// already discovered in this session.
+    pub fn specs_with_discovered(&self, discovered: &HashSet<String>) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = self
+            .tools
+            .iter()
+            .filter(|(name, _)| !self.deferred.contains_key(*name) || discovered.contains(*name))
+            .map(|(_, t)| t.spec())
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    /// All deferred tool specs, sorted by name.
+    pub fn deferred_specs(&self) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = self
+            .deferred
+            .keys()
+            .filter_map(|name| self.tools.get(name).map(|t| t.spec()))
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
+    /// Search deferred tools by whitespace-separated query terms matched
+    /// against name, description and server name. Returns `(matched, total)`.
+    pub fn search_deferred_specs(
+        &self,
+        query: &str,
+        server: Option<&str>,
+    ) -> (Vec<ToolSpec>, usize) {
+        let terms: Vec<String> = query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let mut matched: Vec<ToolSpec> = Vec::new();
+        let mut total = 0usize;
+        for (name, tool) in &self.tools {
+            let Some(srv) = self.deferred.get(name) else {
+                continue;
+            };
+            if let Some(filter) = server
+                && !srv.eq_ignore_ascii_case(filter.trim())
+            {
+                continue;
+            }
+            total += 1;
+            let spec = tool.spec();
+            if terms.is_empty() {
+                matched.push(spec);
+                continue;
+            }
+            let haystack = format!(
+                "{} {} {} {}",
+                spec.name,
+                spec.description,
+                srv,
+                spec.name.replace('_', " ")
+            )
+            .to_lowercase();
+            if terms.iter().all(|t| haystack.contains(t)) {
+                matched.push(spec);
+            }
+        }
+        matched.sort_by(|a, b| a.name.cmp(&b.name));
+        (matched, total)
     }
 
     /// Register built-in coding/agent tools.
@@ -227,4 +324,93 @@ pub fn head_tail_bytes(text: &str, budget: usize) -> (String, usize) {
         ),
         omitted,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ris_protocol::ToolEffect;
+    use serde_json::Value;
+
+    struct FakeTool {
+        name: String,
+        description: String,
+    }
+
+    #[async_trait]
+    impl Tool for FakeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.clone(),
+                description: self.description.clone(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }
+        }
+
+        fn permission(&self, _args: &Value) -> PermissionDescriptor {
+            PermissionDescriptor {
+                effect: ToolEffect::External,
+                summary: self.name.clone(),
+                target: Some(self.name.clone()),
+                preview: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _args: Value,
+            _ctx: &ToolContext,
+        ) -> Result<ToolOutcome, ToolError> {
+            Err(ToolError::Failed("unused".into()))
+        }
+    }
+
+    fn fake(name: &str, description: &str) -> Arc<dyn Tool> {
+        Arc::new(FakeTool {
+            name: name.into(),
+            description: description.into(),
+        })
+    }
+
+    #[test]
+    fn deferred_tools_are_hidden_until_discovered_and_searchable() {
+        let mut reg = ToolRegistry::new();
+        reg.register(fake("read", "read files"));
+        reg.register_deferred(
+            "evalmock",
+            fake("mcp__evalmock__lookup_record", "Look up a payroll record"),
+        );
+        reg.register_deferred(
+            "other",
+            fake("mcp__other__sum_values", "Sum numeric values"),
+        );
+        assert!(reg.has_deferred());
+        assert!(reg.is_deferred("mcp__evalmock__lookup_record"));
+
+        let all = reg.specs();
+        assert_eq!(all.len(), 3);
+        let none = HashSet::new();
+        let visible = reg.specs_with_discovered(&none);
+        assert_eq!(
+            visible.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["read"]
+        );
+        let mut found = HashSet::new();
+        found.insert("mcp__evalmock__lookup_record".to_string());
+        let visible = reg.specs_with_discovered(&found);
+        assert_eq!(
+            visible.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["mcp__evalmock__lookup_record", "read"]
+        );
+
+        let (matched, total) = reg.search_deferred_specs("payroll record", None);
+        assert_eq!(total, 2);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].name, "mcp__evalmock__lookup_record");
+        let (matched, total) = reg.search_deferred_specs("", Some("other"));
+        assert_eq!(total, 1);
+        assert_eq!(matched[0].name, "mcp__other__sum_values");
+        let (matched, _) = reg.search_deferred_specs("no-such-thing", None);
+        assert!(matched.is_empty());
+    }
 }

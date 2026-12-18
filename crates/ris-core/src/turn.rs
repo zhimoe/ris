@@ -34,6 +34,42 @@ pub struct TurnReport {
     pub error: Option<String>,
     pub final_text: Option<String>,
     pub context: Option<ContextUsage>,
+    pub duration_ms: u64,
+    pub model_ms: u64,
+    pub tool_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TurnTiming {
+    started: Instant,
+    model: Duration,
+    tool: Duration,
+}
+
+impl TurnTiming {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            model: Duration::ZERO,
+            tool: Duration::ZERO,
+        }
+    }
+
+    fn add_model(&mut self, elapsed: Duration) {
+        self.model += elapsed;
+    }
+
+    fn add_tool(&mut self, elapsed: Duration) {
+        self.tool += elapsed;
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.started.elapsed().as_millis() as u64,
+            self.model.as_millis() as u64,
+            self.tool.as_millis() as u64,
+        )
+    }
 }
 
 impl TurnReport {
@@ -45,6 +81,9 @@ impl TurnReport {
             error: Some(message.into()),
             final_text: None,
             context: None,
+            duration_ms: 0,
+            model_ms: 0,
+            tool_ms: 0,
         }
     }
 }
@@ -58,6 +97,7 @@ struct PreparedStep {
 
 fn build_report(
     shared: &Arc<SharedSession>,
+    timing: &TurnTiming,
     status: TurnStatus,
     usage: Usage,
     cost_usd: f64,
@@ -67,6 +107,7 @@ fn build_report(
     let st = shared.state.lock().unwrap();
     let mut ctx = st.context.clone();
     ctx.cost_usd = st.meta.cost_usd + cost_usd;
+    let (duration_ms, model_ms, tool_ms) = timing.snapshot();
     TurnReport {
         status,
         usage,
@@ -74,6 +115,9 @@ fn build_report(
         error,
         final_text,
         context: Some(ctx),
+        duration_ms,
+        model_ms,
+        tool_ms,
     }
 }
 
@@ -167,6 +211,7 @@ async fn run_turn_inner(
     images: Vec<InputImage>,
 ) -> TurnReport {
     let turn_id = control.turn_id.clone();
+    let mut timing = TurnTiming::start();
     let mut extra_sections: Vec<String> = Vec::new();
     if let Some(note) = &control.system_note {
         extra_sections.push(note.clone());
@@ -198,6 +243,7 @@ async fn run_turn_inner(
         emit_error_item(&shared, &turn_id, ItemStatus::Denied, &msg).await;
         return build_report(
             &shared,
+            &timing,
             TurnStatus::Failed,
             Usage::default(),
             0.0,
@@ -227,6 +273,7 @@ async fn run_turn_inner(
         if control.cancel.is_cancelled() {
             return build_report(
                 &shared,
+                &timing,
                 TurnStatus::Cancelled,
                 total_usage,
                 cost_usd,
@@ -239,6 +286,7 @@ async fn run_turn_inner(
                 format!("Persistence failed: {err}. Restart or repair storage before continuing.");
             return build_report(
                 &shared,
+                &timing,
                 TurnStatus::Failed,
                 total_usage,
                 cost_usd,
@@ -269,6 +317,7 @@ async fn run_turn_inner(
             emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
             return build_report(
                 &shared,
+                &timing,
                 TurnStatus::MaxSteps,
                 total_usage,
                 cost_usd,
@@ -296,6 +345,7 @@ async fn run_turn_inner(
                     emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                     return build_report(
                         &shared,
+                        &timing,
                         TurnStatus::Failed,
                         total_usage,
                         cost_usd,
@@ -314,6 +364,7 @@ async fn run_turn_inner(
                         emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                         return build_report(
                             &shared,
+                            &timing,
                             TurnStatus::Failed,
                             total_usage,
                             cost_usd,
@@ -373,6 +424,7 @@ async fn run_turn_inner(
                     emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                     return build_report(
                         &shared,
+                        &timing,
                         TurnStatus::Failed,
                         total_usage,
                         cost_usd,
@@ -389,11 +441,12 @@ async fn run_turn_inner(
             }
         };
 
+        let discovered_tools = shared.discovered_tools();
         let request = ModelRequest {
             model: prepared.meta.model.clone(),
             system: prepared.system.clone(),
             messages: prepared.messages.clone(),
-            tools: shared.inner.tools.specs(),
+            tools: shared.inner.tools.specs_with_discovered(&discovered_tools),
             max_output_tokens: max_output_for(&shared, &prepared.info),
         };
         control.emit_progress(&format!(
@@ -401,7 +454,9 @@ async fn run_turn_inner(
             prepared.meta.provider, prepared.meta.model
         ));
 
+        let infer_started = Instant::now();
         let outcome = infer_step(&shared, &control, &request).await;
+        timing.add_model(infer_started.elapsed());
         pending_continuation = None;
 
         // Accounting + context usage.
@@ -442,6 +497,7 @@ async fn run_turn_inner(
             InferStatus::Cancelled => {
                 return build_report(
                     &shared,
+                    &timing,
                     TurnStatus::Cancelled,
                     total_usage,
                     cost_usd,
@@ -474,6 +530,7 @@ async fn run_turn_inner(
                 emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                 return build_report(
                     &shared,
+                    &timing,
                     TurnStatus::Failed,
                     total_usage,
                     cost_usd,
@@ -486,6 +543,7 @@ async fn run_turn_inner(
                 emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                 return build_report(
                     &shared,
+                    &timing,
                     TurnStatus::Failed,
                     total_usage,
                     cost_usd,
@@ -533,6 +591,7 @@ async fn run_turn_inner(
                 emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                 return build_report(
                     &shared,
+                    &timing,
                     TurnStatus::Failed,
                     total_usage,
                     cost_usd,
@@ -557,6 +616,7 @@ async fn run_turn_inner(
             emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
             return build_report(
                 &shared,
+                &timing,
                 TurnStatus::Failed,
                 total_usage,
                 cost_usd,
@@ -570,6 +630,7 @@ async fn run_turn_inner(
             emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
             return build_report(
                 &shared,
+                &timing,
                 TurnStatus::BudgetExceeded,
                 total_usage,
                 cost_usd,
@@ -583,7 +644,9 @@ async fn run_turn_inner(
                 "running {} tool call(s)",
                 outcome.tool_calls.len()
             ));
+            let tool_started = Instant::now();
             let batch = execute_tool_batch(&shared, &control, outcome.tool_calls).await;
+            timing.add_tool(tool_started.elapsed());
             extra_sections.extend(batch.hook_contexts);
             step_no += 1;
             if let Some(err) = shared.persist_failure() {
@@ -592,6 +655,7 @@ async fn run_turn_inner(
                 );
                 return build_report(
                     &shared,
+                    &timing,
                     TurnStatus::Failed,
                     total_usage,
                     cost_usd,
@@ -602,6 +666,7 @@ async fn run_turn_inner(
             if batch.cancelled || control.cancel.is_cancelled() {
                 return build_report(
                     &shared,
+                    &timing,
                     TurnStatus::Cancelled,
                     total_usage,
                     cost_usd,
@@ -657,6 +722,7 @@ async fn run_turn_inner(
         }
         return build_report(
             &shared,
+            &timing,
             TurnStatus::Completed,
             total_usage,
             cost_usd,
@@ -1105,6 +1171,57 @@ impl ToolHost for RuntimeToolHost {
             .map(|p| p.display().to_string())
             .map_err(|e| e.to_string())
     }
+
+    async fn search_deferred_tools(
+        &self,
+        query: &str,
+        server: Option<&str>,
+    ) -> Result<String, String> {
+        let (specs, total) = self.shared.inner.tools.search_deferred_specs(query, server);
+        if specs.is_empty() {
+            if total == 0 {
+                return Ok("No deferred MCP tools are configured (the server filter may exclude all of them).".into());
+            }
+            let available: Vec<String> = self
+                .shared
+                .inner
+                .tools
+                .deferred_specs()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            return Ok(format!(
+                "No deferred MCP tools matched `{}`. Available deferred tools: {}. Use an empty query to load all.",
+                query.trim(),
+                available.join(", ")
+            ));
+        }
+        const MAX_RESULTS: usize = 20;
+        let shown: Vec<&ToolSpec> = specs.iter().take(MAX_RESULTS).collect();
+        let names: Vec<String> = shown.iter().map(|s| s.name.clone()).collect();
+        self.shared.discover_tools(&names);
+        let mut out = format!(
+            "Loaded {} deferred MCP tool(s) into this session's tool list. Call them directly by name on your next step.\n",
+            names.len()
+        );
+        if specs.len() > shown.len() {
+            out.push_str(&format!(
+                "({} more matched; narrow the query to see them.)\n",
+                specs.len() - shown.len()
+            ));
+        }
+        for spec in shown {
+            let schema =
+                serde_json::to_string_pretty(&spec.input_schema).unwrap_or_else(|_| "{}".into());
+            out.push_str(&format!(
+                "\n### {}\n{}\nInput schema:\n{}\n",
+                spec.name,
+                spec.description,
+                ris_protocol::truncate_chars(&schema, 4000)
+            ));
+        }
+        Ok(out)
+    }
 }
 
 fn make_tool_context(
@@ -1327,8 +1444,15 @@ async fn execute_tool_batch(
         );
         shared.item_started(&item);
         let sig = call_signature(&call.name, &call.arguments);
+        let hidden_deferred = shared.inner.tools.is_deferred(&call.name)
+            && !shared.discovered_tools().contains(&call.name);
+        let tool = if hidden_deferred {
+            None
+        } else {
+            shared.inner.tools.get(&call.name)
+        };
         let mut plan = CallPlan {
-            tool: shared.inner.tools.get(&call.name),
+            tool,
             descriptor: None,
             pre_error: None,
             sig,
@@ -1336,13 +1460,18 @@ async fn execute_tool_batch(
             item,
         };
         if plan.tool.is_none() {
-            plan.pre_error = Some((
+            let message = if hidden_deferred {
+                format!(
+                    "Tool `{}` is deferred and not loaded yet. Call `mcp_search_tools` to load its schema first.",
+                    plan.call.name
+                )
+            } else {
                 format!(
                     "Unknown tool `{}`. It was not offered in this step.",
                     plan.call.name
-                ),
-                ItemStatus::Failed,
-            ));
+                )
+            };
+            plan.pre_error = Some((message, ItemStatus::Failed));
             plans.push(plan);
             continue;
         }
@@ -1843,6 +1972,7 @@ pub async fn run_subagent(
         reported_context_tokens: 0,
         context_from_provider: false,
         grants: Default::default(),
+        discovered_tools: parent.state.lock().unwrap().discovered_tools.clone(),
     };
     let child = Arc::new(SharedSession {
         inner: parent.inner.clone(),

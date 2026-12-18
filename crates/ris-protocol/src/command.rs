@@ -234,6 +234,15 @@ pub struct TurnCompletedInfo {
     pub usage: Usage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Wall-clock duration of the turn.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Time spent waiting on model inference (including retries/backoff).
+    #[serde(default)]
+    pub model_ms: u64,
+    /// Time spent executing tool batches.
+    #[serde(default)]
+    pub tool_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

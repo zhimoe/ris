@@ -294,6 +294,8 @@ pub struct LiveState {
     pub context_from_provider: bool,
     /// Exact-call session approvals: sha256(tool + canonical args).
     pub grants: HashSet<String>,
+    /// Deferred tool names discovered in this session.
+    pub discovered_tools: HashSet<String>,
 }
 
 pub struct SharedSession {
@@ -321,6 +323,20 @@ pub struct SharedSession {
 impl SharedSession {
     pub fn session_id(&self) -> SessionId {
         self.state.lock().unwrap().meta.id.clone()
+    }
+
+    pub fn discovered_tools(&self) -> HashSet<String> {
+        self.state.lock().unwrap().discovered_tools.clone()
+    }
+
+    /// Mark deferred tools as discovered so their schemas are offered next step.
+    pub fn discover_tools(&self, names: &[String]) {
+        let mut st = self.state.lock().unwrap();
+        for name in names {
+            if self.inner.tools.is_deferred(name) {
+                st.discovered_tools.insert(name.clone());
+            }
+        }
     }
 
     pub fn active_mode(&self) -> PermissionMode {
