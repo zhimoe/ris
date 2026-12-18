@@ -13,6 +13,7 @@ use ris_protocol::*;
 use ris_sandbox::Sandbox;
 use ris_skills::{InstructionFile, SkillRegistry};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -30,20 +31,27 @@ struct HubInner {
 }
 
 pub struct EventHub {
-    inner: StdMutex<HubInner>,
+    inner: Arc<StdMutex<HubInner>>,
     tx: broadcast::Sender<AgentEvent>,
 }
 
 pub struct EventSubscription {
+    inner: Arc<StdMutex<HubInner>>,
     pub replay: Vec<AgentEvent>,
-    pub receiver: broadcast::Receiver<AgentEvent>,
+    receiver: broadcast::Receiver<AgentEvent>,
     pub gap: bool,
     pub last_seq: u64,
     pub oldest_seq: u64,
     cursor: u64,
+    pending: VecDeque<AgentEvent>,
+    session_id: Option<SessionId>,
 }
 
 impl EventSubscription {
+    pub fn set_session_id(&mut self, id: SessionId) {
+        self.session_id = Some(id);
+    }
+
     pub fn next_replay(&mut self) -> Option<AgentEvent> {
         if self.replay.is_empty() {
             None
@@ -54,19 +62,121 @@ impl EventSubscription {
         }
     }
 
+    fn resync_event(&self, oldest_seq: u64) -> AgentEvent {
+        AgentEvent {
+            seq: 0,
+            session_id: self.session_id.clone().unwrap_or_default(),
+            turn_id: None,
+            timestamp: now_ms(),
+            payload: EventPayload::ResyncRequired { oldest_seq },
+        }
+    }
+
+    /// Try to stage backlog events strictly between `cursor` and `until_seq`.
+    /// Returns false when the retained backlog no longer covers the gap.
+    fn fill_from_backlog_until(&mut self, until_seq: u64) -> bool {
+        let needed_start = self.cursor + 1;
+        if needed_start >= until_seq {
+            return true;
+        }
+        let inner = self.inner.lock().unwrap();
+        let oldest = inner
+            .backlog
+            .front()
+            .map(|e| e.seq)
+            .unwrap_or(inner.next_seq + 1);
+        if oldest > needed_start {
+            return false;
+        }
+        let missing: Vec<AgentEvent> = inner
+            .backlog
+            .iter()
+            .filter(|e| e.seq > self.cursor && e.seq < until_seq)
+            .cloned()
+            .collect();
+        if missing.len() as u64 != until_seq - needed_start {
+            return false;
+        }
+        drop(inner);
+        self.pending.extend(missing);
+        true
+    }
+
+    /// Stage all retained backlog events after `cursor`. Returns false when an
+    /// unrecoverable gap exists.
+    fn fill_from_backlog(&mut self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let needed_start = self.cursor + 1;
+        let oldest = inner
+            .backlog
+            .front()
+            .map(|e| e.seq)
+            .unwrap_or(inner.next_seq + 1);
+        if oldest > needed_start && oldest > 1 {
+            return false;
+        }
+        let missed: Vec<AgentEvent> = inner
+            .backlog
+            .iter()
+            .filter(|e| e.seq > self.cursor)
+            .cloned()
+            .collect();
+        drop(inner);
+        self.pending.extend(missed);
+        true
+    }
+
     /// Receive the next live event, skipping anything already replayed.
+    ///
+    /// Broadcast lag and sequence gaps are recovered by replaying the hub's
+    /// retained backlog. When the gap predates the retained backlog a synthetic
+    /// `ResyncRequired` event is returned so consumers can refetch a snapshot
+    /// and resubscribe instead of silently missing approvals or terminal states.
     pub async fn recv(&mut self) -> Option<AgentEvent> {
         loop {
+            if let Some(ev) = self.pending.pop_front() {
+                if ev.seq <= self.cursor {
+                    continue;
+                }
+                self.cursor = ev.seq;
+                return Some(ev);
+            }
             match self.receiver.recv().await {
                 Ok(ev) => {
-                    if ev.seq > self.cursor {
-                        self.cursor = ev.seq;
-                        return Some(ev);
+                    if ev.seq <= self.cursor {
+                        continue;
                     }
+                    if ev.seq > self.cursor + 1 {
+                        if self.fill_from_backlog_until(ev.seq) {
+                            self.pending.push_back(ev);
+                            continue;
+                        }
+                        self.cursor = self.cursor.max(ev.seq);
+                        self.gap = true;
+                        return Some(self.resync_event(self.oldest_seq));
+                    }
+                    self.cursor = ev.seq;
+                    return Some(ev);
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // ItemCompleted events are authoritative; skipping deltas is recoverable.
-                    continue;
+                    if self.fill_from_backlog() {
+                        continue;
+                    }
+                    let (oldest, next_seq) = {
+                        let inner = self.inner.lock().unwrap();
+                        (
+                            inner
+                                .backlog
+                                .front()
+                                .map(|e| e.seq)
+                                .unwrap_or(inner.next_seq + 1),
+                            inner.next_seq,
+                        )
+                    };
+                    self.cursor = self.cursor.max(next_seq);
+                    self.oldest_seq = oldest;
+                    self.gap = true;
+                    return Some(self.resync_event(oldest));
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
@@ -78,14 +188,16 @@ impl EventHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
         Self {
-            inner: StdMutex::new(HubInner {
+            inner: Arc::new(StdMutex::new(HubInner {
                 next_seq: 0,
                 backlog: VecDeque::new(),
-            }),
+            })),
             tx,
         }
     }
 
+    /// Sequence assignment, backlog insertion and broadcast happen in one
+    /// critical section so broadcast order always matches sequence order.
     pub fn emit(
         &self,
         session_id: &SessionId,
@@ -93,23 +205,20 @@ impl EventHub {
         mut payload: EventPayload,
     ) -> AgentEvent {
         crate::redact::redact_event_payload(&mut payload);
-        let ev = {
-            let mut inner = self.inner.lock().unwrap();
-            inner.next_seq += 1;
-            let seq = inner.next_seq;
-            let ev = AgentEvent {
-                seq,
-                session_id: session_id.clone(),
-                turn_id,
-                timestamp: now_ms(),
-                payload,
-            };
-            inner.backlog.push_back(ev.clone());
-            while inner.backlog.len() > BACKLOG_CAP {
-                inner.backlog.pop_front();
-            }
-            ev
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_seq += 1;
+        let seq = inner.next_seq;
+        let ev = AgentEvent {
+            seq,
+            session_id: session_id.clone(),
+            turn_id,
+            timestamp: now_ms(),
+            payload,
         };
+        inner.backlog.push_back(ev.clone());
+        while inner.backlog.len() > BACKLOG_CAP {
+            inner.backlog.pop_front();
+        }
         let _ = self.tx.send(ev.clone());
         ev
     }
@@ -134,12 +243,15 @@ impl EventHub {
         let last_seq = inner.next_seq;
         drop(inner);
         EventSubscription {
+            inner: self.inner.clone(),
             replay,
             receiver,
             gap,
             last_seq,
             oldest_seq: oldest,
             cursor: after,
+            pending: VecDeque::new(),
+            session_id: None,
         }
     }
 
@@ -197,11 +309,64 @@ pub struct SharedSession {
     pub git_branch: Option<String>,
     /// Subagents cannot prompt the user; Ask becomes Deny.
     pub auto_deny_approvals: bool,
+    /// Serializes permission-mode changes with authorization and tool launch.
+    pub mode_gate: AsyncMutex<()>,
+    pub(crate) policy_version: AtomicU64,
+    pub(crate) issued_approvals: StdMutex<HashSet<RequestId>>,
+    pub(crate) issued_questions: StdMutex<HashSet<RequestId>>,
+    /// Set after a persistence failure; further mutations are paused until restart.
+    pub(crate) persist_failure: StdMutex<Option<String>>,
 }
 
 impl SharedSession {
     pub fn session_id(&self) -> SessionId {
         self.state.lock().unwrap().meta.id.clone()
+    }
+
+    pub fn active_mode(&self) -> PermissionMode {
+        self.state.lock().unwrap().meta.mode
+    }
+
+    /// Current policy evaluated against the live permission mode.
+    pub fn current_policy(&self) -> PolicyEngine {
+        self.policy.with_mode(self.active_mode())
+    }
+
+    pub fn policy_version(&self) -> u64 {
+        self.policy_version.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_policy_version(&self) -> u64 {
+        self.policy_version.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn issue_approval(&self, id: &RequestId) {
+        self.issued_approvals.lock().unwrap().insert(id.clone());
+    }
+
+    pub fn approval_was_issued(&self, id: &RequestId) -> bool {
+        self.issued_approvals.lock().unwrap().contains(id)
+    }
+
+    pub fn issue_question(&self, id: &RequestId) {
+        self.issued_questions.lock().unwrap().insert(id.clone());
+    }
+
+    pub fn question_was_issued(&self, id: &RequestId) -> bool {
+        self.issued_questions.lock().unwrap().contains(id)
+    }
+
+    pub fn persist_failure(&self) -> Option<String> {
+        self.persist_failure.lock().unwrap().clone()
+    }
+
+    pub(crate) fn record_persist_failure(&self, message: impl Into<String>) {
+        let message = message.into();
+        tracing::error!(session = %self.session_id(), "{message}");
+        let mut slot = self.persist_failure.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(message);
+        }
     }
 
     pub fn workspace(&self) -> std::path::PathBuf {
@@ -297,7 +462,7 @@ impl SharedSession {
     }
 
     /// Replace the live item without persisting (used for errors/compaction pre-persist).
-    pub fn replace_item_local(&self, item: &Item) {
+    pub(crate) fn replace_item_local(&self, item: &Item) {
         let mut st = self.state.lock().unwrap();
         if let Some(pos) = st.items.iter().position(|i| i.id == item.id) {
             st.items[pos] = item.clone();
@@ -307,6 +472,11 @@ impl SharedSession {
     }
 
     /// Persist a finished item (entry ID == item ID) and publish `ItemCompleted`.
+    ///
+    /// The state transition is staged as a candidate and committed only after
+    /// `append_entry` succeeds. On failure the item is marked failed in the
+    /// live view, no transcript entry is committed, and persistence is paused so
+    /// no later write can pretend to succeed.
     pub async fn finish_item(&self, mut item: Item) -> Item {
         if !item.status.is_terminal() {
             item.status = ItemStatus::Completed;
@@ -316,35 +486,70 @@ impl SharedSession {
         }
         crate::redact::redact_item(&mut item);
         let _guard = self.persist.lock().await;
-        let (sid, entry, meta) = {
-            let mut st = self.state.lock().unwrap();
-            let entry_id = EntryId::from(item.id.0.clone());
-            let parent = st.meta.leaf.clone();
-            let entry = SessionEntry::item(entry_id.clone(), parent, item.clone());
-            st.entries.push(entry.clone());
-            st.meta.leaf = Some(entry_id);
-            st.meta.updated_at = now_ms();
-            if let Some(pos) = st.items.iter().position(|i| i.id == item.id) {
-                st.items[pos] = item.clone();
-            } else {
-                st.items.push(item.clone());
-            }
-            (st.meta.id.clone(), entry, st.meta.clone())
-        };
-        if let Err(e) = self.inner.store.append_entry(&sid, entry, &meta).await {
-            tracing::error!(session = %sid, "failed to persist item: {e}");
+        if let Some(err) = self.persist_failure() {
+            item.status = ItemStatus::Failed;
+            self.replace_item_local(&item);
             self.emit(
                 item.turn_id.clone(),
                 EventPayload::Notice {
                     level: NoticeLevel::Error,
-                    message: format!("Failed to save transcript to disk: {e}"),
+                    message: format!(
+                        "Not saved: persistence is paused after an earlier failure ({err}). Restart or repair storage before continuing."
+                    ),
                 },
             );
+            return item;
         }
-        self.emit(
-            item.turn_id.clone(),
-            EventPayload::ItemCompleted { item: item.clone() },
-        );
+        let (sid, entry, meta) = {
+            let st = self.state.lock().unwrap();
+            let entry_id = EntryId::from(item.id.0.clone());
+            let parent = st.meta.leaf.clone();
+            let entry = SessionEntry::item(entry_id.clone(), parent, item.clone());
+            let mut meta = st.meta.clone();
+            meta.leaf = Some(entry_id);
+            meta.leaf_authoritative = true;
+            meta.updated_at = now_ms();
+            (meta.id.clone(), entry, meta)
+        };
+        match self
+            .inner
+            .store
+            .append_entry(&sid, entry.clone(), &meta)
+            .await
+        {
+            Ok(()) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.entries.push(entry);
+                    st.meta = meta;
+                    if let Some(pos) = st.items.iter().position(|i| i.id == item.id) {
+                        st.items[pos] = item.clone();
+                    } else {
+                        st.items.push(item.clone());
+                    }
+                }
+                self.emit(
+                    item.turn_id.clone(),
+                    EventPayload::ItemCompleted { item: item.clone() },
+                );
+            }
+            Err(e) => {
+                item.status = ItemStatus::Failed;
+                self.replace_item_local(&item);
+                self.emit(
+                    item.turn_id.clone(),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Error,
+                        message: format!("Failed to save transcript to disk: {e}"),
+                    },
+                );
+                self.record_persist_failure(format!("failed to save transcript to disk: {e}"));
+                self.emit(
+                    item.turn_id.clone(),
+                    EventPayload::ItemCompleted { item: item.clone() },
+                );
+            }
+        }
         item
     }
 
@@ -366,8 +571,22 @@ impl SharedSession {
         item.status = ItemStatus::Completed;
         item.completed_at = Some(now_ms());
         let _guard = self.persist.lock().await;
+        if let Some(err) = self.persist_failure() {
+            item.status = ItemStatus::Failed;
+            self.replace_item_local(&item);
+            self.emit(
+                item.turn_id.clone(),
+                EventPayload::Notice {
+                    level: NoticeLevel::Error,
+                    message: format!(
+                        "Not saved: persistence is paused after an earlier failure ({err})."
+                    ),
+                },
+            );
+            return item;
+        }
         let (sid, entry, meta) = {
-            let mut st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap();
             let entry_id = EntryId::from(item.id.0.clone());
             let parent = st.meta.leaf.clone();
             let entry = SessionEntry::from_compaction(
@@ -379,49 +598,82 @@ impl SharedSession {
                 tokens_before,
                 tokens_after,
             );
-            st.entries.push(entry.clone());
-            st.meta.leaf = Some(entry_id);
-            st.meta.updated_at = now_ms();
-            if let Some(pos) = st.items.iter().position(|i| i.id == item.id) {
-                st.items[pos] = item.clone();
-            } else {
-                st.items.push(item.clone());
-            }
-            (st.meta.id.clone(), entry, st.meta.clone())
+            let mut meta = st.meta.clone();
+            meta.leaf = Some(entry_id);
+            meta.leaf_authoritative = true;
+            meta.updated_at = now_ms();
+            (meta.id.clone(), entry, meta)
         };
-        if let Err(e) = self.inner.store.append_entry(&sid, entry, &meta).await {
-            tracing::error!(session = %sid, "failed to persist compaction: {e}");
-            self.emit(
-                item.turn_id.clone(),
-                EventPayload::Notice {
-                    level: NoticeLevel::Error,
-                    message: format!("Failed to save compaction checkpoint: {e}"),
-                },
-            );
+        match self
+            .inner
+            .store
+            .append_entry(&sid, entry.clone(), &meta)
+            .await
+        {
+            Ok(()) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.entries.push(entry);
+                    st.meta = meta;
+                    if let Some(pos) = st.items.iter().position(|i| i.id == item.id) {
+                        st.items[pos] = item.clone();
+                    } else {
+                        st.items.push(item.clone());
+                    }
+                }
+                self.emit(
+                    item.turn_id.clone(),
+                    EventPayload::ItemCompleted { item: item.clone() },
+                );
+            }
+            Err(e) => {
+                item.status = ItemStatus::Failed;
+                self.replace_item_local(&item);
+                self.emit(
+                    item.turn_id.clone(),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Error,
+                        message: format!("Failed to save compaction checkpoint: {e}"),
+                    },
+                );
+                self.record_persist_failure(format!("failed to save compaction checkpoint: {e}"));
+                self.emit(
+                    item.turn_id.clone(),
+                    EventPayload::ItemCompleted { item: item.clone() },
+                );
+            }
         }
-        self.emit(
-            item.turn_id.clone(),
-            EventPayload::ItemCompleted { item: item.clone() },
-        );
         item
     }
 
     // ---- metadata --------------------------------------------------------
 
     /// Mutate and persist session metadata under the persistence lock.
+    /// The in-memory metadata is only updated after the store write succeeds.
     pub async fn update_meta<F: FnOnce(&mut SessionMeta)>(
         &self,
         f: F,
     ) -> Result<SessionMeta, RuntimeError> {
         let _guard = self.persist.lock().await;
-        let meta = {
-            let mut st = self.state.lock().unwrap();
-            f(&mut st.meta);
-            st.meta.updated_at = now_ms();
-            st.meta.clone()
+        if let Some(err) = self.persist_failure() {
+            return Err(RuntimeError::Internal(format!(
+                "session persistence failed earlier: {err}"
+            )));
+        }
+        let candidate = {
+            let st = self.state.lock().unwrap();
+            let mut meta = st.meta.clone();
+            f(&mut meta);
+            meta.updated_at = now_ms();
+            meta
         };
-        self.inner.store.update_meta(&meta).await?;
-        Ok(meta)
+        if let Err(e) = self.inner.store.update_meta(&candidate).await {
+            self.record_persist_failure(format!("failed to persist session metadata: {e}"));
+            return Err(e.into());
+        }
+        let mut st = self.state.lock().unwrap();
+        st.meta = candidate.clone();
+        Ok(candidate)
     }
 
     pub fn has_grant(&self, sig: &str) -> bool {
@@ -596,7 +848,7 @@ impl ApprovalBroker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // approval request carries all UI fields
     pub async fn request(
         &self,
         call_id: CallId,
@@ -623,6 +875,7 @@ impl ApprovalBroker {
             .lock()
             .unwrap()
             .insert(req.request_id.clone(), tx);
+        self.shared.issue_approval(&req.request_id);
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_approvals.push(req.clone());
@@ -639,29 +892,38 @@ impl ApprovalBroker {
         }
     }
 
-    /// Resolve a pending approval. Returns true if the request existed.
-    pub fn resolve(&self, request_id: &RequestId, choice: ApprovalChoice) -> bool {
+    /// Resolve a pending approval exactly once. Unknown ids are
+    /// `RuntimeError::NotFound`; ids that were already resolved, cancelled or
+    /// expired are `RuntimeError::Conflict`.
+    pub fn resolve(
+        &self,
+        request_id: &RequestId,
+        choice: ApprovalChoice,
+    ) -> Result<(), RuntimeError> {
         let sender = self.pending.lock().unwrap().remove(request_id);
+        let Some(tx) = sender else {
+            return Err(if self.shared.approval_was_issued(request_id) {
+                RuntimeError::Conflict(format!(
+                    "approval request {request_id} is no longer pending (already resolved, cancelled or expired)"
+                ))
+            } else {
+                RuntimeError::NotFound(format!("approval request {request_id}"))
+            });
+        };
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_approvals.retain(|r| &r.request_id != request_id);
         }
-        if sender.is_some() {
-            self.shared.emit(
-                Some(self.turn_id.clone()),
-                EventPayload::ApprovalResolved {
-                    request_id: request_id.clone(),
-                    choice: Some(choice),
-                    cancelled: false,
-                },
-            );
-            if let Some(tx) = sender {
-                let _ = tx.send(choice);
-            }
-            true
-        } else {
-            false
-        }
+        self.shared.emit(
+            Some(self.turn_id.clone()),
+            EventPayload::ApprovalResolved {
+                request_id: request_id.clone(),
+                choice: Some(choice),
+                cancelled: false,
+            },
+        );
+        let _ = tx.send(choice);
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -723,6 +985,7 @@ impl QuestionBroker {
             .lock()
             .unwrap()
             .insert(req.request_id.clone(), tx);
+        self.shared.issue_question(&req.request_id);
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_questions.push(req.clone());
@@ -734,26 +997,31 @@ impl QuestionBroker {
         rx.await.ok()
     }
 
-    pub fn resolve(&self, request_id: &RequestId, answer: String) -> bool {
+    pub fn resolve(&self, request_id: &RequestId, answer: String) -> Result<(), RuntimeError> {
         let sender = self.pending.lock().unwrap().remove(request_id);
+        let Some(tx) = sender else {
+            return Err(if self.shared.question_was_issued(request_id) {
+                RuntimeError::Conflict(format!(
+                    "question request {request_id} is no longer pending (already answered, cancelled or expired)"
+                ))
+            } else {
+                RuntimeError::NotFound(format!("question request {request_id}"))
+            });
+        };
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_questions.retain(|r| &r.request_id != request_id);
         }
-        if let Some(tx) = sender {
-            self.shared.emit(
-                Some(self.turn_id.clone()),
-                EventPayload::QuestionResolved {
-                    request_id: request_id.clone(),
-                    answer: Some(answer.clone()),
-                    cancelled: false,
-                },
-            );
-            let _ = tx.send(answer);
-            true
-        } else {
-            false
-        }
+        self.shared.emit(
+            Some(self.turn_id.clone()),
+            EventPayload::QuestionResolved {
+                request_id: request_id.clone(),
+                answer: Some(answer.clone()),
+                cancelled: false,
+            },
+        );
+        let _ = tx.send(answer);
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -844,7 +1112,7 @@ mod tests {
     #[test]
     fn event_hub_backlog_gap_replay_and_dedupe_cursor() {
         let hub = EventHub::new();
-        let sid = SessionId::from("sess_hub");
+        let sid = SessionId::parse("sess_hub").unwrap();
         for i in 0..4100u32 {
             hub.emit(
                 &sid,
@@ -873,5 +1141,122 @@ mod tests {
         assert!(!all.gap);
         assert_eq!(all.replay.len(), 4096);
         assert!(hub.subscribe(Some(4100)).replay.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multi_producer_emits_are_strictly_ordered_and_replay_matches() {
+        let hub = Arc::new(EventHub::new());
+        let sid = SessionId::parse("sess_order").unwrap();
+        let mut sub = hub.subscribe(Some(0));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let hub = hub.clone();
+                let sid = sid.clone();
+                std::thread::spawn(move || {
+                    for i in 0..100 {
+                        hub.emit(
+                            &sid,
+                            None,
+                            EventPayload::Notice {
+                                level: NoticeLevel::Info,
+                                message: format!("{t}:{i}"),
+                            },
+                        );
+                    }
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        let mut live = Vec::new();
+        for _ in 0..800 {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+                .await
+                .expect("recv timed out")
+                .expect("closed");
+            live.push(ev);
+        }
+        let seqs: Vec<u64> = live.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, (1..=800).collect::<Vec<_>>());
+        let replay: Vec<u64> = hub
+            .subscribe(Some(0))
+            .replay
+            .iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(seqs, replay);
+    }
+
+    #[tokio::test]
+    async fn lagged_consumer_recovers_from_backlog_or_receives_resync() {
+        let hub = Arc::new(EventHub::new());
+        let sid = SessionId::parse("sess_lag").unwrap();
+        let mut sub = hub.subscribe(None);
+        for i in 0..50 {
+            hub.emit(
+                &sid,
+                None,
+                EventPayload::Notice {
+                    level: NoticeLevel::Info,
+                    message: i.to_string(),
+                },
+            );
+        }
+        assert_eq!(sub.recv().await.unwrap().seq, 1);
+        for _ in 0..49 {
+            sub.recv().await.unwrap();
+        }
+        // Overflow the broadcast buffer while the consumer sleeps; the retained
+        // backlog (4096) still covers the gap.
+        for i in 0..2500 {
+            hub.emit(
+                &sid,
+                None,
+                EventPayload::Notice {
+                    level: NoticeLevel::Info,
+                    message: i.to_string(),
+                },
+            );
+        }
+        let mut expected = 51u64;
+        loop {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.recv())
+                .await
+                .expect("recv timed out")
+                .expect("closed");
+            assert_eq!(ev.seq, expected, "recovered events must be contiguous");
+            if expected == 2550 {
+                break;
+            }
+            expected += 1;
+        }
+
+        // An unrecoverable gap beyond the backlog produces an explicit
+        // synthetic ResyncRequired event instead of silently skipping.
+        let hub2 = Arc::new(EventHub::new());
+        let mut behind = hub2.subscribe(None);
+        behind.set_session_id(sid.clone());
+        for i in 0..4300 {
+            hub2.emit(
+                &sid,
+                None,
+                EventPayload::Notice {
+                    level: NoticeLevel::Info,
+                    message: i.to_string(),
+                },
+            );
+        }
+        // The lagged receiver reports the gap explicitly instead of skipping.
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), behind.recv())
+            .await
+            .expect("recv timed out")
+            .expect("closed");
+        assert_eq!(first.seq, 0);
+        assert!(matches!(
+            first.payload,
+            EventPayload::ResyncRequired { oldest_seq } if oldest_seq == 205
+        ));
+        assert!(behind.gap);
     }
 }

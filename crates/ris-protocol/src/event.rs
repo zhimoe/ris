@@ -148,7 +148,7 @@ mod tests {
     fn event_json_flattens_payload_type() {
         let ev = AgentEvent {
             seq: 7,
-            session_id: SessionId::from("sess_abc"),
+            session_id: SessionId::parse("sess_abc").unwrap(),
             turn_id: None,
             timestamp: 123,
             payload: EventPayload::Notice {

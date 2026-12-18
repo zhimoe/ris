@@ -1,4 +1,4 @@
-use crate::error::{ProviderError, extract_error_message, parse_retry_after};
+use crate::error::{ProviderError, parse_retry_after};
 use crate::sse::SseDecoder;
 use crate::{ModelProvider, ModelStream, default_http_client};
 use async_trait::async_trait;
@@ -657,11 +657,6 @@ fn parse_usage(u: &Value) -> Usage {
         cache_write_tokens: 0,
         reasoning_tokens: reasoning,
     }
-}
-
-/// Parse an error body from a non-2xx response (re-exported helper for tests).
-pub fn error_from_body(status: u16, body: &str) -> ProviderError {
-    ProviderError::from_http_status(status, &extract_error_message(body), None)
 }
 
 #[cfg(test)]

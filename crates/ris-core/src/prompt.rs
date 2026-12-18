@@ -33,13 +33,17 @@ const IDENTITY: &str = r#"You are Ris, an AI agent that works inside a real soft
 - Do not run destructive commands unless the user explicitly requested that operation. Prefer reversible steps and keep changes scoped to the workspace.
 - Permission prompts are decided by the user; a denied call means stop and adjust, not bypass."#;
 
-const MODE_PLAN: &str = "Current mode: PLAN (read-only). You may read files and search, but every mutating tool (write, edit, shell, network, subagents that mutate) is hard-blocked by policy. Investigate thoroughly, then present a concrete implementation plan with file paths and verification steps. If the user asks you to implement while in Plan mode, explain that they need to switch modes.";
+// Mode descriptions mirror the PolicyEngine matrix in policy.rs. The runtime
+// enforces each rule independently of this prompt; prompts only explain the
+// consequences to the model and are covered by prompt/policy consistency tests.
 
-const MODE_DEFAULT: &str = "Current mode: DEFAULT. Read-only tools run automatically. File edits, shell commands, network fetches and external tools require user approval before running. If a call is denied, adapt.";
+const MODE_PLAN: &str = "Current mode: PLAN (read-only, enforced by policy). You may read files and search, but every mutating tool (write, edit, shell, network, subagents that mutate) is hard-blocked by policy even if the user asks. Investigate thoroughly, then present a concrete implementation plan with file paths and verification steps. If the user asks you to implement while in Plan mode, explain that they need to switch modes.";
 
-const MODE_ACCEPT_EDITS: &str = "Current mode: ACCEPT-EDITS. Workspace file edits run automatically; shell commands, network fetches and external tools still require user approval. Protected paths and explicit deny rules remain blocked.";
+const MODE_DEFAULT: &str = "Current mode: DEFAULT (enforced by policy). Read-only tools run automatically. File edits, shell commands, network fetches and external tools require user approval before running; switching modes invalidates stale approvals. If a call is denied, adapt.";
 
-const MODE_YOLO: &str = "Current mode: YOLO. Approvals are bypassed for workspace edits, shell commands, network and external tools, except hard blocks (plan boundary, protected paths, dangerous commands, explicit deny rules). Be extra careful: verify destructive commands before running them.";
+const MODE_ACCEPT_EDITS: &str = "Current mode: ACCEPT-EDITS (enforced by policy). Workspace file edits run automatically; shell commands, network fetches and external tools still require user approval. Protected paths, Plan boundary and explicit deny rules remain blocked.";
+
+const MODE_YOLO: &str = "Current mode: YOLO (enforced by policy). Approvals are bypassed for workspace edits, shell commands, network and external tools, except hard blocks (plan boundary, protected paths, dangerous commands, explicit deny rules). Be extra careful: verify destructive commands before running them.";
 
 /// Assemble system prompt sections in stable order. Static content comes first
 /// so providers can cache the prefix; volatile environment data comes later.
@@ -166,5 +170,74 @@ mod tests {
         std::fs::write(ws.path().join(".git/HEAD"), "0123456789abcdef\n").unwrap();
         assert_eq!(git_branch(ws.path()).as_deref(), Some("0123456"));
         assert_eq!(git_branch(&ws.path().join("nope")), None);
+    }
+
+    use crate::policy::{Decision, PolicyEngine};
+    use ris_protocol::{PermissionDescriptor, ToolEffect};
+
+    fn desc(effect: ToolEffect, target: &str) -> PermissionDescriptor {
+        PermissionDescriptor {
+            effect,
+            summary: target.to_string(),
+            target: Some(target.to_string()),
+            preview: None,
+        }
+    }
+
+    /// Every mode prompt must describe the actual policy decisions; if the
+    /// policy matrix changes, this test forces the prompt text to be revisited.
+    #[test]
+    fn mode_prompts_match_policy_matrix() {
+        let ws = std::path::Path::new(".");
+        let write = desc(ToolEffect::WorkspaceWrite, "src/main.rs");
+        let exec = desc(ToolEffect::Exec, "cargo test");
+        let read = desc(ToolEffect::ReadOnly, "src/main.rs");
+        let plan = PolicyEngine::new(PermissionMode::Plan, &[], &[], ws);
+        assert!(matches!(
+            plan.evaluate("write", &write, false).decision,
+            Decision::Deny
+        ));
+        assert!(matches!(
+            plan.evaluate("shell", &exec, false).decision,
+            Decision::Deny
+        ));
+        assert!(matches!(
+            plan.evaluate("read", &read, false).decision,
+            Decision::Allow
+        ));
+        assert!(MODE_PLAN.contains("hard-blocked by policy"));
+
+        let default = PolicyEngine::new(PermissionMode::Default, &[], &[], ws);
+        assert!(matches!(
+            default.evaluate("write", &write, false).decision,
+            Decision::Ask
+        ));
+        assert!(matches!(
+            default.evaluate("read", &read, false).decision,
+            Decision::Allow
+        ));
+        assert!(MODE_DEFAULT.contains("require user approval"));
+
+        let edits = PolicyEngine::new(PermissionMode::AcceptEdits, &[], &[], ws);
+        assert!(matches!(
+            edits.evaluate("write", &write, false).decision,
+            Decision::Allow
+        ));
+        assert!(matches!(
+            edits.evaluate("shell", &exec, false).decision,
+            Decision::Ask
+        ));
+        assert!(MODE_ACCEPT_EDITS.contains("edits run automatically"));
+
+        let yolo = PolicyEngine::new(PermissionMode::Yolo, &[], &[], ws);
+        assert!(matches!(
+            yolo.evaluate("write", &write, false).decision,
+            Decision::Allow
+        ));
+        assert!(matches!(
+            yolo.evaluate("shell", &exec, false).decision,
+            Decision::Allow
+        ));
+        assert!(MODE_YOLO.contains("Approvals are bypassed"));
     }
 }

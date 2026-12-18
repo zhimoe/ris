@@ -8,13 +8,13 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 /// In-process host that binds the TUI directly to `AgentRuntime`.
-pub struct LocalHost {
+pub(crate) struct LocalHost {
     pub runtime: Arc<AgentRuntime>,
     subs: Mutex<HashMap<SessionId, CancellationToken>>,
 }
 
 impl LocalHost {
-    pub fn new(runtime: Arc<AgentRuntime>) -> Self {
+    pub(crate) fn new(runtime: Arc<AgentRuntime>) -> Self {
         Self {
             runtime,
             subs: Mutex::new(HashMap::new()),

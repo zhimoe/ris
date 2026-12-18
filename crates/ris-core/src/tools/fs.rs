@@ -1042,7 +1042,7 @@ mod tests {
         ToolContext {
             workspace: ws.to_path_buf(),
             cwd: ws.to_path_buf(),
-            session_id: SessionId::from("sess_test"),
+            session_id: SessionId::parse("sess_test").unwrap(),
             call_id: CallId::from("call_test"),
             turn_id: TurnId::from("turn_test"),
             cancel: CancellationToken::new(),

@@ -1,5 +1,5 @@
 use crate::SandboxError;
-use crate::policy::{SandboxMode, SandboxPolicy};
+use crate::policy::SandboxPolicy;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -80,6 +80,9 @@ pub struct ExecOutput {
     pub timed_out: bool,
     pub cancelled: bool,
     pub truncated: bool,
+    /// Non-empty when reading stdout/stderr failed (distinct from truncation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<String>,
     pub duration_ms: u64,
 }
 
@@ -91,7 +94,13 @@ impl ExecOutput {
 
 /// Read a stream to EOF, storing at most `cap` bytes, discarding the rest while
 /// draining so the child never blocks on a full pipe.
-pub async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+///
+/// Returns `(bytes, truncated, read_error)`; `read_error` distinguishes a
+/// failed read from intentional truncation.
+pub async fn read_capped_checked<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> (Vec<u8>, bool, Option<String>) {
     let mut buf = vec![0u8; 8192];
     let mut out: Vec<u8> = Vec::new();
     let mut truncated = false;
@@ -109,15 +118,21 @@ pub async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Ve
                     truncated = true;
                 }
             }
-            Err(_) => break,
+            Err(e) => return (out, truncated, Some(e.to_string())),
         }
     }
+    (out, truncated, None)
+}
+
+/// Backwards-compatible wrapper returning `(bytes, truncated)`.
+pub async fn read_capped<R: AsyncRead + Unpin>(reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let (out, truncated, _) = read_capped_checked(reader, cap).await;
     (out, truncated)
 }
 
 /// Run a process, optionally wrapped by a sandbox launcher prefix
 /// (`(program, leading_args)` prepended before the actual command).
-pub async fn run_process(
+pub(crate) async fn run_process(
     request: &ExecRequest,
     policy: &SandboxPolicy,
     launcher: Option<(&str, Vec<String>)>,
@@ -180,21 +195,21 @@ pub async fn run_process(
     }
 
     let cap = request.max_output_bytes.unwrap_or(DEFAULT_OUTPUT_CAP);
-    let out_task = tokio::spawn({
+    let mut out_task = tokio::spawn({
         let stdout = child.stdout.take();
         async move {
             match stdout {
-                Some(s) => read_capped(s, cap).await,
-                None => (Vec::new(), false),
+                Some(s) => read_capped_checked(s, cap).await,
+                None => (Vec::new(), false, None),
             }
         }
     });
-    let err_task = tokio::spawn({
+    let mut err_task = tokio::spawn({
         let stderr = child.stderr.take();
         async move {
             match stderr {
-                Some(s) => read_capped(s, cap).await,
-                None => (Vec::new(), false),
+                Some(s) => read_capped_checked(s, cap).await,
+                None => (Vec::new(), false, None),
             }
         }
     });
@@ -223,25 +238,52 @@ pub async fn run_process(
             _ = &mut deadline => {
                 timed_out = true;
                 kill_tree(pid).await;
-                (&mut wait).await.ok()
+                // Explicitly reap with a bound; dropping the wait future and
+                // child applies kill_on_drop if the process refuses to exit.
+                match tokio::time::timeout(Duration::from_secs(2), &mut wait).await {
+                    Ok(r) => r.ok(),
+                    Err(_) => None,
+                }
             }
             _ = &mut cancel_fut => {
                 cancelled = true;
                 kill_tree(pid).await;
-                (&mut wait).await.ok()
+                match tokio::time::timeout(Duration::from_secs(2), &mut wait).await {
+                    Ok(r) => r.ok(),
+                    Err(_) => None,
+                }
             }
         }
     };
 
-    let join_with_timeout = async {
-        let a = out_task.await.unwrap_or((Vec::new(), false));
-        let b = err_task.await.unwrap_or((Vec::new(), false));
+    let read_both = async {
+        let a = (&mut out_task).await;
+        let b = (&mut err_task).await;
         (a, b)
     };
-    let ((stdout_buf, t1), (stderr_buf, t2)) =
-        tokio::time::timeout(Duration::from_secs(3), join_with_timeout)
-            .await
-            .unwrap_or(((Vec::new(), true), (Vec::new(), true)));
+    let ((stdout_buf, t1, e1), (stderr_buf, t2, e2)) =
+        match tokio::time::timeout(Duration::from_secs(3), read_both).await {
+            Ok((a, b)) => (
+                a.unwrap_or((Vec::new(), true, Some("stdout reader task failed".into()))),
+                b.unwrap_or((Vec::new(), true, Some("stderr reader task failed".into()))),
+            ),
+            Err(_) => {
+                // Descendants may still hold the pipes open: abort and reap
+                // the reader tasks instead of detaching them.
+                out_task.abort();
+                err_task.abort();
+                let _ = out_task.await;
+                let _ = err_task.await;
+                (
+                    (Vec::new(), true, Some("output reader timed out".into())),
+                    (Vec::new(), true, Some("output reader timed out".into())),
+                )
+            }
+        };
+    let read_error = match (e1, e2) {
+        (None, None) => None,
+        (a, b) => Some([a, b].into_iter().flatten().collect::<Vec<_>>().join("; ")),
+    };
 
     let exit_code = status.and_then(|s| s.code());
     Ok(ExecOutput {
@@ -251,6 +293,7 @@ pub async fn run_process(
         timed_out,
         cancelled,
         truncated: t1 || t2,
+        read_error,
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -297,11 +340,6 @@ pub fn platform_shell_command(command: &str) -> ExecRequest {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_mode_used(m: SandboxMode) -> bool {
-    m == SandboxMode::ReadOnly
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,13 +378,50 @@ mod tests {
 
         let tok = CancellationToken::new();
         let t2 = tok.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+        let ready = dir.path().join("ready.txt");
+        let pid_file = dir.path().join("child.pid");
+        let ready_for_task = ready.clone();
+        let cancel_task = tokio::spawn(async move {
+            let started = Instant::now();
+            while !ready_for_task.exists() {
+                if started.elapsed() > Duration::from_secs(2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             t2.cancel();
         });
-        let req = ExecRequest::new("/bin/sh").args(["-c", "sleep 5"]);
+        let req = ExecRequest::new("/bin/sh").args([
+            "-c",
+            "echo $$ > child.pid; echo ready > ready.txt; sleep 20",
+        ]);
         let out = run_process(&req, &policy, None, Some(tok)).await.unwrap();
+        cancel_task.await.unwrap();
+        assert!(ready.exists(), "child must be running before cancel");
         assert!(out.cancelled);
+        assert!(
+            out.duration_ms < 4000,
+            "cancel should be prompt: {}ms",
+            out.duration_ms
+        );
+        #[cfg(unix)]
+        {
+            if let Ok(pid_s) = std::fs::read_to_string(&pid_file) {
+                let pid: i32 = pid_s.trim().parse().unwrap();
+                let gone = Instant::now();
+                loop {
+                    let alive = unsafe { libc::kill(pid, 0) } == 0;
+                    if !alive {
+                        break;
+                    }
+                    assert!(
+                        gone.elapsed() < Duration::from_secs(2),
+                        "cancelled child {pid} still alive"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -358,5 +433,40 @@ mod tests {
             .stdin("hello-stdin");
         let out = run_process(&req, &policy, None, None).await.unwrap();
         assert_eq!(out.stdout, "hello-stdin");
+    }
+
+    #[tokio::test]
+    async fn read_capped_checked_distinguishes_read_errors_from_truncation() {
+        struct FailingReader;
+        impl AsyncRead for FailingReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::other("boom")))
+            }
+        }
+        let (data, truncated, err) = read_capped_checked(FailingReader, 16).await;
+        assert!(data.is_empty());
+        assert!(!truncated);
+        assert!(err.as_deref().unwrap_or("").contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn timeout_reaps_descendants_holding_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::danger_full_access(dir.path());
+        let req = ExecRequest::new("/bin/sh")
+            .args(["-c", "(sleep 20) & sleep 20"])
+            .timeout_ms(80);
+        let started = Instant::now();
+        let out = run_process(&req, &policy, None, None).await.unwrap();
+        assert!(out.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "elapsed {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -7,6 +7,18 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[workspace.lints.rust]
+unused_must_use = "deny"
+unreachable_pub = "warn"
+unexpected_cfgs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+let_underscore_future = "deny"
+dbg_macro = "deny"
+todo = "deny"
+
 [workspace.dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }

@@ -52,7 +52,7 @@ pub fn split_args(input: &str) -> Vec<String> {
 }
 
 /// Expand `$ARGUMENTS`, `$@`, `$1..$99`, `$ARGUMENTS[n]` and `$name` placeholders.
-pub fn expand_placeholders(template: &str, args: &str) -> String {
+pub(crate) fn expand_placeholders(template: &str, args: &str) -> String {
     let tokens = split_args(args);
     let mut named: HashMap<String, String> = HashMap::new();
     for t in &tokens {

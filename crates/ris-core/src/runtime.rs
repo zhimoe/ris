@@ -15,12 +15,12 @@ use ris_protocol::*;
 use ris_provider::{ModelProvider, ProviderRegistry};
 use ris_sandbox::{SandboxPolicy, create_sandbox};
 use ris_skills::{SkillRegistry, discover_instructions};
-use ris_store::{DynStore, JsonlStore, active_path, sha256_hex};
-use std::collections::{HashMap, VecDeque};
+use ris_store::{DynStore, JsonlStore, active_path, reconcile_leaf, sha256_hex};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -28,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 pub enum RuntimeError {
     #[error("configuration error: {0}")]
     Config(#[from] ConfigError),
-    #[error("store error: {0}")]
-    Store(#[from] ris_store::StoreError),
+    #[error("storage error: {0}")]
+    Storage(String),
     #[error("session not found: {0}")]
     NotFound(String),
     #[error("session is busy: {0}")]
@@ -40,6 +40,21 @@ pub enum RuntimeError {
     Conflict(String),
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl From<ris_store::StoreError> for RuntimeError {
+    fn from(e: ris_store::StoreError) -> Self {
+        use ris_store::StoreError;
+        match e {
+            StoreError::NotFound(m) => RuntimeError::NotFound(m),
+            StoreError::InvalidSessionId(m) => RuntimeError::InvalidInput(m),
+            StoreError::Io(m)
+            | StoreError::Serde(m)
+            | StoreError::Corrupt(m)
+            | StoreError::Truncated(m)
+            | StoreError::Other(m) => RuntimeError::Storage(m),
+        }
+    }
 }
 
 pub struct RuntimeInner {
@@ -70,12 +85,12 @@ enum ActorCommand {
     Approve {
         request_id: RequestId,
         choice: ApprovalChoice,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     AnswerQuestion {
         request_id: RequestId,
         answer: String,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     SetMode {
         mode: PermissionMode,
@@ -160,7 +175,7 @@ impl SessionHandle {
             choice,
             reply,
         })
-        .await
+        .await?
     }
 
     pub async fn answer_question(
@@ -173,7 +188,7 @@ impl SessionHandle {
             answer,
             reply,
         })
-        .await
+        .await?
     }
 
     pub async fn set_mode(&self, mode: PermissionMode) -> Result<(), RuntimeError> {
@@ -215,9 +230,16 @@ impl SessionHandle {
     }
 }
 
+struct ActiveSession {
+    handle: Arc<SessionHandle>,
+    _permit: OwnedSemaphorePermit,
+}
+
 pub struct AgentRuntime {
     pub(crate) inner: Arc<RuntimeInner>,
-    sessions: StdMutex<HashMap<SessionId, Arc<SessionHandle>>>,
+    sessions: StdMutex<HashMap<SessionId, ActiveSession>>,
+    capacity: Arc<Semaphore>,
+    lifecycle_locks: StdMutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl AgentRuntime {
@@ -231,6 +253,19 @@ impl AgentRuntime {
         config: RuntimeConfig,
         extra_providers: Vec<Arc<dyn ModelProvider>>,
     ) -> Result<Arc<Self>, RuntimeError> {
+        let store: DynStore = Arc::new(JsonlStore::new(config.paths.data_dir.clone()));
+        Self::new_with_store(config, extra_providers, store).await
+    }
+
+    /// Build a runtime with a caller-supplied session store (used by fault
+    /// injection tests to replace a single failure point with a real disk or
+    /// fault-wrapping store).
+    #[doc(hidden)]
+    pub async fn new_with_store(
+        config: RuntimeConfig,
+        extra_providers: Vec<Arc<dyn ModelProvider>>,
+        store: DynStore,
+    ) -> Result<Arc<Self>, RuntimeError> {
         std::fs::create_dir_all(&config.paths.data_dir)
             .map_err(|e| RuntimeError::Internal(format!("cannot create data dir: {e}")))?;
         let mut providers = config.build_providers()?;
@@ -238,11 +273,11 @@ impl AgentRuntime {
             providers.register(p);
         }
         config.resolve_model(&providers, &config.model.provider, &config.model.name)?;
-        let store: DynStore = Arc::new(JsonlStore::new(config.paths.data_dir.clone()));
         let audit = crate::audit::AuditLog::open(&config.paths.data_dir);
 
         let mcp = Arc::new(McpManager::new());
-        let startup_warnings = mcp.connect_all(&config.mcp_servers).await;
+        let mut startup_warnings = config.config_warnings.clone();
+        startup_warnings.extend(mcp.connect_all(&config.mcp_servers).await);
         let mut tools = ToolRegistry::with_builtins();
         for t in mcp.tools() {
             tools.register(Arc::new(McpToolAdapter {
@@ -250,6 +285,7 @@ impl AgentRuntime {
                 manager: mcp.clone(),
             }));
         }
+        let max_sessions = config.server.max_sessions;
         let inner = Arc::new(RuntimeInner {
             providers,
             tools,
@@ -262,7 +298,33 @@ impl AgentRuntime {
         Ok(Arc::new(Self {
             inner,
             sessions: StdMutex::new(HashMap::new()),
+            capacity: Arc::new(Semaphore::new(max_sessions)),
+            lifecycle_locks: StdMutex::new(HashMap::new()),
         }))
+    }
+
+    fn lifecycle_lock(&self, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.lifecycle_locks.lock().unwrap();
+        map.entry(id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn active_handle(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|entry| entry.handle.clone())
+    }
+
+    fn try_reserve(&self) -> Result<OwnedSemaphorePermit, RuntimeError> {
+        self.capacity.clone().try_acquire_owned().map_err(|_| {
+            RuntimeError::Busy(format!(
+                "session limit reached ({}); delete or close sessions first",
+                self.inner.config.server.max_sessions
+            ))
+        })
     }
 
     pub fn config(&self) -> &RuntimeConfig {
@@ -285,38 +347,9 @@ impl AgentRuntime {
         &self,
         req: CreateSessionRequest,
     ) -> Result<SessionSnapshot, RuntimeError> {
-        let root = self
-            .inner
-            .config
-            .workspace
-            .canonicalize()
-            .unwrap_or_else(|_| self.inner.config.workspace.clone());
-        let cwd = match &req.cwd {
-            Some(c) => {
-                let p = Path::new(c);
-                let candidate = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    root.join(p)
-                };
-                let canon = candidate.canonicalize().map_err(|e| {
-                    RuntimeError::InvalidInput(format!("cwd `{c}` is not accessible: {e}"))
-                })?;
-                if !canon.is_dir() {
-                    return Err(RuntimeError::InvalidInput(format!(
-                        "cwd `{c}` is not a directory"
-                    )));
-                }
-                if !canon.starts_with(&root) {
-                    return Err(RuntimeError::InvalidInput(format!(
-                        "cwd `{c}` is outside the configured workspace root `{}`",
-                        root.display()
-                    )));
-                }
-                canon
-            }
-            None => root,
-        };
+        let validated_cwd =
+            ValidatedWorkspacePath::resolve(&self.inner.config.workspace, req.cwd.as_deref())?;
+        let cwd = validated_cwd.as_path().to_path_buf();
         let provider = req
             .provider
             .clone()
@@ -355,53 +388,96 @@ impl AgentRuntime {
             model,
             mode,
             leaf: None,
+            leaf_authoritative: true,
             todos: Vec::new(),
             usage: Usage::default(),
             cost_usd: 0.0,
         };
-        {
-            let count = self.sessions.lock().unwrap().len();
-            if count >= self.inner.config.server.max_sessions {
-                return Err(RuntimeError::Busy(format!(
-                    "session limit reached ({}); delete or close sessions first",
-                    self.inner.config.server.max_sessions
-                )));
-            }
-        }
+        let id = meta.id.clone();
+        let permit = self.try_reserve()?;
         self.inner.store.create(meta.clone()).await?;
         let hub = Arc::new(EventHub::new());
-        let handle = spawn_actor(self.inner.clone(), meta, Vec::new(), hub).await?;
-        let snapshot = handle.snapshot().await?;
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(handle.id.clone(), handle);
+        let handle =
+            match spawn_actor(self.inner.clone(), validated_cwd, meta, Vec::new(), hub).await {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = self.inner.store.delete(&id).await;
+                    return Err(e);
+                }
+            };
+        let snapshot = match handle.snapshot().await {
+            Ok(s) => s,
+            Err(e) => {
+                handle.shutdown().await;
+                let _ = self.inner.store.delete(&id).await;
+                return Err(e);
+            }
+        };
+        self.sessions.lock().unwrap().insert(
+            id,
+            ActiveSession {
+                handle,
+                _permit: permit,
+            },
+        );
         Ok(snapshot)
     }
 
     pub async fn load_session(&self, id: &SessionId) -> Result<Arc<SessionHandle>, RuntimeError> {
-        if let Some(h) = self.sessions.lock().unwrap().get(id) {
-            return Ok(h.clone());
+        if let Some(h) = self.active_handle(id) {
+            return Ok(h);
         }
+        let lock = self.lifecycle_lock(id);
+        let _guard = lock.lock().await;
+        if let Some(h) = self.active_handle(id) {
+            return Ok(h);
+        }
+        let permit = self.try_reserve()?;
         let loaded = self.inner.store.load(id).await?;
+        let validated_cwd =
+            ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&loaded.meta.cwd))?;
         let hub = Arc::new(EventHub::new());
-        let handle = spawn_actor(self.inner.clone(), loaded.meta, loaded.entries, hub).await?;
-        let mut map = self.sessions.lock().unwrap();
-        if let Some(existing) = map.get(id) {
-            return Ok(existing.clone());
+        let handle = spawn_actor(
+            self.inner.clone(),
+            validated_cwd,
+            loaded.meta,
+            loaded.entries,
+            hub,
+        )
+        .await?;
+        if let Some(existing) = self.active_handle(id) {
+            drop(handle);
+            return Ok(existing);
         }
-        map.insert(id.clone(), handle.clone());
+        self.sessions.lock().unwrap().insert(
+            id.clone(),
+            ActiveSession {
+                handle: handle.clone(),
+                _permit: permit,
+            },
+        );
         Ok(handle)
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, RuntimeError> {
+        // Ensure workspace root itself is valid before filtering.
+        let _root = ValidatedWorkspacePath::canonical_root(&self.inner.config.workspace)?;
         // Prefer live metadata for loaded sessions; fall back to disk.
-        let mut summaries = self.inner.store.list().await?;
+        let mut summaries: Vec<SessionSummary> = self
+            .inner
+            .store
+            .list()
+            .await?
+            .into_iter()
+            .filter(|s| {
+                ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&s.cwd)).is_ok()
+            })
+            .collect();
         let handles: HashMap<SessionId, Arc<SessionHandle>> = {
             let map = self.sessions.lock().unwrap();
             summaries
                 .iter()
-                .filter_map(|s| map.get(&s.id).map(|h| (s.id.clone(), h.clone())))
+                .filter_map(|s| map.get(&s.id).map(|e| (s.id.clone(), e.handle.clone())))
                 .collect()
         };
         for s in summaries.iter_mut() {
@@ -423,7 +499,7 @@ impl AgentRuntime {
         summaries.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
-                .then_with(|| a.id.0.cmp(&b.id.0))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
         Ok(summaries)
     }
@@ -434,11 +510,54 @@ impl AgentRuntime {
     }
 
     pub async fn delete_session(&self, id: &SessionId) -> Result<(), RuntimeError> {
-        let handle = self.sessions.lock().unwrap().remove(id);
-        if let Some(h) = handle {
+        let lock = self.lifecycle_lock(id);
+        let _guard = lock.lock().await;
+        // Enforce workspace boundary before removing any session from disk.
+        let loaded = self.inner.store.load(id).await?;
+        let validated_cwd =
+            ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&loaded.meta.cwd))?;
+        let active = self.sessions.lock().unwrap().remove(id);
+        let (handle, permit) = match active {
+            Some(a) => (Some(a.handle), Some(a._permit)),
+            None => (None, None),
+        };
+        if let Some(h) = &handle {
             h.shutdown().await;
         }
-        self.inner.store.delete(id).await?;
+        if let Err(e) = self.inner.store.delete(id).await {
+            // Explicitly restore lifecycle state when deletion fails: bring
+            // the actor back with the same capacity permit.
+            if handle.is_some() {
+                let restored = spawn_actor(
+                    self.inner.clone(),
+                    validated_cwd,
+                    loaded.meta,
+                    loaded.entries,
+                    Arc::new(EventHub::new()),
+                )
+                .await;
+                match restored {
+                    Ok(h) => {
+                        if let Some(p) = permit {
+                            self.sessions.lock().unwrap().insert(
+                                id.clone(),
+                                ActiveSession {
+                                    handle: h,
+                                    _permit: p,
+                                },
+                            );
+                        }
+                    }
+                    Err(re) => {
+                        return Err(RuntimeError::Internal(format!(
+                            "delete failed: {e}; restoring the active session failed: {re}"
+                        )));
+                    }
+                }
+            }
+            return Err(e.into());
+        }
+        drop(permit);
         Ok(())
     }
 
@@ -458,24 +577,96 @@ impl AgentRuntime {
         meta.created_at = now;
         meta.updated_at = now;
         meta.leaf = data.entries.last().map(|e| e.id.clone());
+        meta.leaf_authoritative = true;
 
-        // Persist copied active path into a new session.
-        let mut writing = meta.clone();
-        writing.leaf = None;
-        self.inner.store.create(writing.clone()).await?;
-        for e in &data.entries {
-            writing.leaf = Some(e.id.clone());
-            writing.updated_at = now_ms();
-            self.inner
-                .store
-                .append_entry(&new_id, e.clone(), &writing)
-                .await?;
+        let validated_cwd =
+            ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&meta.cwd))?;
+        let permit = self.try_reserve()?;
+        let from_id = id.clone();
+        let entries = data.entries;
+        let result: Result<Arc<SessionHandle>, RuntimeError> = async {
+            // Persist copied active path into a new session. Blobs referenced
+            // by the copied entries are copied (deduplicated, hash-verified)
+            // before the fork becomes visible so the child can restore files
+            // even after the parent is deleted.
+            let mut writing = meta.clone();
+            writing.leaf = None;
+            writing.leaf_authoritative = true;
+            self.inner.store.create(writing.clone()).await?;
+            let mut hashes: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for e in &entries {
+                if let SessionEntryKind::Item { item } = &e.kind
+                    && let ItemKind::ToolCall { file_changes, .. } = &item.kind
+                {
+                    for fc in file_changes {
+                        for h in [&fc.before_hash, &fc.after_hash].into_iter().flatten() {
+                            if seen.insert(h.clone()) {
+                                hashes.push(h.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            for h in hashes {
+                let bytes = match self.inner.store.get_blob(&from_id, &h).await? {
+                    Some(b) => b,
+                    None => {
+                        return Err(RuntimeError::Internal(format!(
+                            "cannot fork: snapshot blob {h} is missing from the parent session"
+                        )));
+                    }
+                };
+                if sha256_hex(&bytes) != h {
+                    return Err(RuntimeError::Internal(format!(
+                        "cannot fork: snapshot blob {h} failed integrity verification"
+                    )));
+                }
+                self.inner.store.put_blob(&new_id, &h, &bytes).await?;
+            }
+            for e in &entries {
+                writing.leaf = Some(e.id.clone());
+                writing.updated_at = now_ms();
+                self.inner
+                    .store
+                    .append_entry(&new_id, e.clone(), &writing)
+                    .await?;
+            }
+            self.inner.store.update_meta(&meta).await?;
+            let hub = Arc::new(EventHub::new());
+            let new_handle = spawn_actor(
+                self.inner.clone(),
+                validated_cwd,
+                meta.clone(),
+                entries.clone(),
+                hub,
+            )
+            .await?;
+            Ok(new_handle)
         }
-        self.inner.store.update_meta(&meta).await?;
-        let hub = Arc::new(EventHub::new());
-        let new_handle = spawn_actor(self.inner.clone(), meta, data.entries, hub).await?;
-        let snapshot = new_handle.snapshot().await?;
-        self.sessions.lock().unwrap().insert(new_id, new_handle);
+        .await;
+        let new_handle = match result {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = self.inner.store.delete(&new_id).await;
+                return Err(e);
+            }
+        };
+        let snapshot = match new_handle.snapshot().await {
+            Ok(s) => s,
+            Err(e) => {
+                new_handle.shutdown().await;
+                let _ = self.inner.store.delete(&new_id).await;
+                return Err(e);
+            }
+        };
+        self.sessions.lock().unwrap().insert(
+            new_id,
+            ActiveSession {
+                handle: new_handle,
+                _permit: permit,
+            },
+        );
         Ok(snapshot)
     }
 
@@ -556,43 +747,98 @@ impl AgentRuntime {
         after_seq: Option<u64>,
     ) -> Result<EventSubscription, RuntimeError> {
         let h = self.load_session(id).await?;
-        Ok(h.hub.subscribe(after_seq))
+        let mut sub = h.hub.subscribe(after_seq);
+        sub.set_session_id(id.clone());
+        Ok(sub)
     }
 
     pub async fn shutdown(&self) {
-        let handles: Vec<Arc<SessionHandle>> = self
+        let active: Vec<ActiveSession> = self
             .sessions
             .lock()
             .unwrap()
             .drain()
-            .map(|(_, h)| h)
+            .map(|(_, a)| a)
             .collect();
-        for h in handles {
-            h.shutdown().await;
+        for a in active {
+            a.handle.shutdown().await;
         }
         self.inner.mcp.close_all().await;
+    }
+}
+
+/// A canonicalized directory path verified to reside inside the runtime's
+/// configured workspace root.
+#[derive(Clone, Debug)]
+struct ValidatedWorkspacePath(PathBuf);
+
+impl ValidatedWorkspacePath {
+    fn canonical_root(workspace_root: &Path) -> Result<PathBuf, RuntimeError> {
+        let canon = workspace_root.canonicalize().map_err(|e| {
+            RuntimeError::InvalidInput(format!(
+                "configured workspace root `{}` is not accessible: {e}",
+                workspace_root.display()
+            ))
+        })?;
+        if !canon.is_dir() {
+            return Err(RuntimeError::InvalidInput(format!(
+                "configured workspace root `{}` is not a directory",
+                workspace_root.display()
+            )));
+        }
+        Ok(canon)
+    }
+
+    fn resolve(workspace_root: &Path, candidate: Option<&str>) -> Result<Self, RuntimeError> {
+        let root = Self::canonical_root(workspace_root)?;
+        let Some(c) = candidate else {
+            return Ok(Self(root));
+        };
+        let p = Path::new(c);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+        let canon = joined
+            .canonicalize()
+            .map_err(|e| RuntimeError::InvalidInput(format!("cwd `{c}` is not accessible: {e}")))?;
+        if !canon.is_dir() {
+            return Err(RuntimeError::InvalidInput(format!(
+                "cwd `{c}` is not a directory"
+            )));
+        }
+        if !canon.starts_with(&root) {
+            return Err(RuntimeError::InvalidInput(format!(
+                "cwd `{c}` is outside the configured workspace root `{}`",
+                root.display()
+            )));
+        }
+        Ok(Self(canon))
+    }
+
+    fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    fn into_path_buf(self) -> PathBuf {
+        self.0
     }
 }
 
 /// Spawn the session actor for `meta` + `entries`.
 async fn spawn_actor(
     inner: Arc<RuntimeInner>,
+    validated_workspace: ValidatedWorkspacePath,
     mut meta: SessionMeta,
     mut entries: Vec<SessionEntry>,
     hub: Arc<EventHub>,
 ) -> Result<Arc<SessionHandle>, RuntimeError> {
-    let workspace = PathBuf::from(&meta.cwd);
-    // Repair a missing/dangling leaf cursor.
-    let mut repaired = false;
-    if meta.leaf.is_none() && !entries.is_empty() {
-        meta.leaf = entries.last().map(|e| e.id.clone());
-        repaired = true;
-    } else if let Some(leaf) = &meta.leaf
-        && !entries.iter().any(|e| &e.id == leaf)
-    {
-        meta.leaf = entries.last().map(|e| e.id.clone());
-        repaired = true;
-    }
+    let workspace = validated_workspace.into_path_buf();
+    // Unified leaf-cursor reconciliation: legacy metadata missing a cursor is
+    // repaired to the last entry, while a dangling cursor is rejected as
+    // corrupt history. A legal empty branch (authoritative `None`) is kept.
+    let repaired = reconcile_leaf(&mut meta, &entries)?;
     if repaired {
         let _ = inner.store.update_meta(&meta).await;
     }
@@ -668,6 +914,11 @@ async fn spawn_actor(
         hooks,
         git_branch: branch,
         auto_deny_approvals: false,
+        mode_gate: tokio::sync::Mutex::new(()),
+        policy_version: std::sync::atomic::AtomicU64::new(0),
+        issued_approvals: StdMutex::new(HashSet::new()),
+        issued_questions: StdMutex::new(HashSet::new()),
+        persist_failure: StdMutex::new(None),
     });
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(actor_loop(shared, rx));
@@ -777,7 +1028,7 @@ async fn finish_turn(
     at.approvals.cancel_all();
     at.questions.cancel_all();
     shared.demote_leftover_steering(&at.steering);
-    let report = match res {
+    let mut report = match res {
         Ok(r) => r,
         Err(e) => TurnReport::failed(format!("turn task terminated unexpectedly: {e}")),
     };
@@ -811,6 +1062,12 @@ async fn finish_turn(
                 message: format!("failed to persist usage: {e}"),
             },
         );
+    }
+    if let Some(err) = shared.persist_failure()
+        && report.status == TurnStatus::Completed
+    {
+        report.status = TurnStatus::Failed;
+        report.error = Some(format!("persistence failure: {err}"));
     }
     shared.emit(
         Some(at.turn_id.clone()),
@@ -900,23 +1157,45 @@ async fn handle_command(
             choice,
             reply,
         } => {
-            if let Some(at) = active.as_ref() {
-                at.approvals.resolve(&request_id, choice);
-            }
-            let _ = reply.send(());
+            let res = match active.as_ref() {
+                Some(at) => at.approvals.resolve(&request_id, choice),
+                None => Err(if shared.approval_was_issued(&request_id) {
+                    RuntimeError::Conflict(format!(
+                        "approval request {request_id} is no longer pending (the turn ended or was cancelled)"
+                    ))
+                } else {
+                    RuntimeError::NotFound(format!("approval request {request_id}"))
+                }),
+            };
+            let _ = reply.send(res);
         }
         ActorCommand::AnswerQuestion {
             request_id,
             answer,
             reply,
         } => {
-            if let Some(at) = active.as_ref() {
-                at.questions.resolve(&request_id, answer);
-            }
-            let _ = reply.send(());
+            let res = match active.as_ref() {
+                Some(at) => at.questions.resolve(&request_id, answer),
+                None => Err(if shared.question_was_issued(&request_id) {
+                    RuntimeError::Conflict(format!(
+                        "question request {request_id} is no longer pending (the turn ended or was cancelled)"
+                    ))
+                } else {
+                    RuntimeError::NotFound(format!("question request {request_id}"))
+                }),
+            };
+            let _ = reply.send(res);
         }
         ActorCommand::SetMode { mode, reply } => {
+            let _gate = shared.mode_gate.lock().await;
             let res = shared.update_meta(|m| m.mode = mode).await.map(|_| {
+                shared.bump_policy_version();
+                // Pending approvals were authorized under the previous mode;
+                // invalidate them so a downgrade (e.g. to Plan) cannot proceed
+                // on a stale grant.
+                if let Some(at) = active.as_ref() {
+                    at.approvals.cancel_all();
+                }
                 shared.emit(current_turn(active), EventPayload::ModeChanged { mode });
             });
             let _ = reply.send(res);
@@ -1031,45 +1310,12 @@ fn current_turn(active: &Option<ActiveTurn>) -> Option<TurnId> {
 // Rewind
 // ---------------------------------------------------------------------------
 
-fn safe_relative_path(workspace: &Path, rel: &str) -> Option<PathBuf> {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        return None;
-    }
-    let mut out = workspace.to_path_buf();
-    for c in p.components() {
-        match c {
-            std::path::Component::Normal(part) => out.push(part),
-            std::path::Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-fn atomic_restore(path: &Path, data: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension(format!("ris-rewind-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, data).map_err(|e| format!("write temp {}: {e}", tmp.display()))?;
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("rename {}: {e}", path.display())
-    })
-}
-
 async fn rewind_session(
     shared: &Arc<SharedSession>,
     target: &EntryId,
 ) -> Result<SessionSnapshot, RuntimeError> {
     let _guard = shared.persist.lock().await;
-    let (entries, mut meta) = {
+    let (entries, meta) = {
         let st = shared.state.lock().unwrap();
         (st.entries.clone(), st.meta.clone())
     };
@@ -1083,111 +1329,23 @@ async fn rewind_session(
         ));
     }
     let new_leaf = path[idx].parent_id.clone();
-
-    // Fold file changes from the entries being discarded, newest first.
-    // desired: hash the file should have after rewind (None = delete).
-    // expected: current hash the file must have for a safe restore.
-    let mut desired: HashMap<String, Option<String>> = HashMap::new();
-    let mut expected: HashMap<String, Option<String>> = HashMap::new();
-    for entry in path[idx..].iter().rev() {
-        if let SessionEntryKind::Item { item } = &entry.kind
-            && let ItemKind::ToolCall { file_changes, .. } = &item.kind
-        {
-            for change in file_changes.iter().rev() {
-                if !desired.contains_key(&change.path) {
-                    desired.insert(change.path.clone(), change.before_hash.clone());
-                    expected.insert(change.path.clone(), change.after_hash.clone());
-                }
-            }
-        }
-    }
-
     let session_id = meta.id.clone();
-    let workspace = PathBuf::from(&meta.cwd)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(&meta.cwd));
-    // Preflight: validate paths, expected hashes, and blob availability.
-    let mut conflicts: Vec<String> = Vec::new();
-    type RestorePlanEntry = (PathBuf, Option<Vec<u8>>, Option<Vec<u8>>);
-    let mut plan: Vec<RestorePlanEntry> = Vec::new(); // (path, new bytes, current bytes)
-    for (rel, target_hash) in &desired {
-        let Some(abs) = safe_relative_path(&workspace, rel) else {
-            conflicts.push(format!("{rel} (invalid path)"));
-            continue;
-        };
-        let current = if abs.exists() {
-            Some(
-                std::fs::read(&abs)
-                    .map_err(|e| RuntimeError::Internal(format!("read {rel}: {e}")))?,
-            )
-        } else {
-            None
-        };
-        let current_hash = current.as_deref().map(sha256_hex);
-        let exp = expected.get(rel).cloned().flatten();
-        if current_hash != exp {
-            conflicts.push(format!(
-                "{rel} (modified since it was written by the agent)"
-            ));
-            continue;
-        }
-        let new_bytes = match target_hash {
-            Some(h) => match shared.inner.store.get_blob(&session_id, h).await? {
-                Some(b) => Some(b),
-                None => {
-                    conflicts.push(format!("{rel} (snapshot blob {h} is missing)"));
-                    continue;
-                }
-            },
-            None => None,
-        };
-        plan.push((abs, new_bytes, current));
-    }
-    if !conflicts.is_empty() {
-        return Err(RuntimeError::Conflict(conflicts.join(", ")));
-    }
-    // Apply with rollback on failure.
-    let mut applied: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-    for (abs, new_bytes, current) in &plan {
-        let res = match new_bytes {
-            Some(bytes) => atomic_restore(abs, bytes),
-            None => {
-                if abs.exists() {
-                    std::fs::remove_file(abs).map_err(|e| format!("remove {}: {e}", abs.display()))
-                } else {
-                    Ok(())
-                }
-            }
-        };
-        match res {
-            Ok(()) => applied.push((abs.clone(), current.clone())),
-            Err(e) => {
-                // Best-effort rollback of already-applied files.
-                for (p, orig) in applied.iter().rev() {
-                    match orig {
-                        Some(bytes) => {
-                            let _ = atomic_restore(p, bytes);
-                        }
-                        None => {
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
-                }
-                return Err(RuntimeError::Internal(format!(
-                    "rewind failed while restoring {}: {e}; no changes were kept",
-                    abs.display()
-                )));
-            }
-        }
-    }
-
-    // Move the leaf and rebuild derived state.
-    meta.leaf = new_leaf;
-    meta.updated_at = now_ms();
-    shared.inner.store.update_meta(&meta).await?;
+    let fs = crate::safe_fs::SafeWorkspace::new(Path::new(&meta.cwd))
+        .map_err(RuntimeError::InvalidInput)?;
+    let discarded: Vec<&SessionEntry> = path[idx..].to_vec();
+    let outcome = crate::rewind::apply_rewind(
+        shared.inner.store.as_ref(),
+        &fs,
+        &session_id,
+        &meta,
+        &discarded,
+        new_leaf,
+    )
+    .await?;
+    let new_meta = outcome.new_meta;
     {
         let mut st = shared.state.lock().unwrap();
-        st.meta = meta.clone();
+        st.meta = new_meta.clone();
         let (new_items, est, window) = {
             let path2 = active_path(&st.entries, st.meta.leaf.as_ref());
             let items: Vec<Item> = path2.iter().filter_map(|e| e.as_item()).collect();
@@ -1209,12 +1367,7 @@ async fn rewind_session(
     shared.emit(None, EventPayload::ResyncRequired { oldest_seq: 0 });
     shared.emit(None, EventPayload::Notice {
         level: NoticeLevel::Info,
-        message: format!("Rewound conversation and restored {} file(s). Unchanged shell side effects are not reverted.", plan.len()),
+        message: format!("Rewound conversation and restored {} file(s). Unchanged shell side effects are not reverted.", outcome.restored_files),
     });
     Ok(shared.snapshot())
-}
-
-#[allow(dead_code)]
-fn _default_retry_base() -> Duration {
-    Duration::from_millis(100)
 }

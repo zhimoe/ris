@@ -764,7 +764,7 @@ fn render_agent(_app: &App, item: &Item, text: &str, width: usize) -> Vec<Line<'
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // render helper mirrors UI row fields
 fn render_tool(
     app: &App,
     item: &Item,

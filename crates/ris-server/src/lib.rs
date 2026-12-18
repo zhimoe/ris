@@ -13,7 +13,6 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::Stream;
-use ris_core::config::{CliOverrides, RuntimeConfig};
 use ris_core::{AgentRuntime, RuntimeError};
 use ris_protocol::*;
 use serde::Deserialize;
@@ -52,8 +51,7 @@ impl From<RuntimeError> for ApiError {
             RuntimeError::Conflict(m) => ApiError::Conflict(m),
             RuntimeError::InvalidInput(m) => ApiError::BadRequest(m),
             RuntimeError::Config(m) => ApiError::BadRequest(m.to_string()),
-            RuntimeError::Store(ris_store::StoreError::NotFound(m)) => ApiError::NotFound(m),
-            RuntimeError::Store(e) => ApiError::Internal(e.to_string()),
+            RuntimeError::Storage(m) => ApiError::Internal(m),
             RuntimeError::Internal(m) => ApiError::Internal(m),
         }
     }
@@ -250,11 +248,16 @@ async fn create_session(
     Ok(Json(snap))
 }
 
+fn parse_session_id(raw: &str) -> Result<SessionId, ApiError> {
+    SessionId::parse(raw).map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
 async fn get_session(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
-    let snap = state.runtime.snapshot(&SessionId::from(id)).await?;
+    let sid = parse_session_id(&id)?;
+    let snap = state.runtime.snapshot(&sid).await?;
     Ok(Json(snap))
 }
 
@@ -262,7 +265,8 @@ async fn delete_session_handler(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.runtime.delete_session(&SessionId::from(id)).await?;
+    let sid = parse_session_id(&id)?;
+    state.runtime.delete_session(&sid).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -271,13 +275,11 @@ async fn post_message(
     Path(id): Path<String>,
     Json(req): Json<SubmitRequest>,
 ) -> Result<Response, ApiError> {
-    let outcome = state.runtime.submit(&SessionId::from(id), req).await?;
-    match outcome.result {
+    let sid = parse_session_id(&id)?;
+    let outcome = state.runtime.submit(&sid, req).await?;
+    match outcome.result() {
         SubmitResult::Rejected => Err(ApiError::Conflict(
-            outcome
-                .reason
-                .clone()
-                .unwrap_or_else(|| "session is busy".into()),
+            outcome.reason().unwrap_or("session is busy").to_string(),
         )),
         SubmitResult::Queued | SubmitResult::Steered => {
             Ok((StatusCode::ACCEPTED, Json(outcome)).into_response())
@@ -290,7 +292,8 @@ async fn cancel_turn(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.runtime.cancel(&SessionId::from(id)).await?;
+    let sid = parse_session_id(&id)?;
+    state.runtime.cancel(&sid).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -304,13 +307,10 @@ async fn approve(
     Path((id, request_id)): Path<(String, String)>,
     Json(body): Json<ChoiceBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
     state
         .runtime
-        .approve(
-            &SessionId::from(id),
-            RequestId::from(request_id),
-            body.choice,
-        )
+        .approve(&sid, RequestId::from(request_id), body.choice)
         .await?;
     Ok(Json(json!({"ok": true})))
 }
@@ -325,13 +325,10 @@ async fn answer_question(
     Path((id, request_id)): Path<(String, String)>,
     Json(body): Json<AnswerBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
     state
         .runtime
-        .answer_question(
-            &SessionId::from(id),
-            RequestId::from(request_id),
-            body.answer,
-        )
+        .answer_question(&sid, RequestId::from(request_id), body.answer)
         .await?;
     Ok(Json(json!({"ok": true})))
 }
@@ -346,10 +343,8 @@ async fn set_mode(
     Path(id): Path<String>,
     Json(body): Json<ModeBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
-        .runtime
-        .set_mode(&SessionId::from(id), body.mode)
-        .await?;
+    let sid = parse_session_id(&id)?;
+    state.runtime.set_mode(&sid, body.mode).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -364,9 +359,10 @@ async fn set_model(
     Path(id): Path<String>,
     Json(body): Json<ModelBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
     state
         .runtime
-        .set_model(&SessionId::from(id), &body.provider, &body.model)
+        .set_model(&sid, &body.provider, &body.model)
         .await?;
     Ok(Json(json!({"ok": true})))
 }
@@ -375,7 +371,8 @@ async fn compact(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state.runtime.compact(&SessionId::from(id)).await?;
+    let sid = parse_session_id(&id)?;
+    state.runtime.compact(&sid).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -389,10 +386,8 @@ async fn rewind(
     Path(id): Path<String>,
     Json(body): Json<RewindBody>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
-    let snap = state
-        .runtime
-        .rewind(&SessionId::from(id), body.entry_id)
-        .await?;
+    let sid = parse_session_id(&id)?;
+    let snap = state.runtime.rewind(&sid, body.entry_id).await?;
     Ok(Json(snap))
 }
 
@@ -400,7 +395,8 @@ async fn fork(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
-    let snap = state.runtime.fork_session(&SessionId::from(id)).await?;
+    let sid = parse_session_id(&id)?;
+    let snap = state.runtime.fork_session(&sid).await?;
     Ok(Json(snap))
 }
 
@@ -408,10 +404,8 @@ async fn remove_queued(
     State(state): State<Arc<ServerState>>,
     Path((id, queue_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
-        .runtime
-        .remove_queued(&SessionId::from(id), &queue_id)
-        .await?;
+    let sid = parse_session_id(&id)?;
+    state.runtime.remove_queued(&sid, &queue_id).await?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -431,7 +425,7 @@ async fn session_events(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
     let after = query.after_seq.or(last_event_id).unwrap_or(0);
-    let sid = SessionId::from(id);
+    let sid = parse_session_id(&id)?;
     let mut sub = state.runtime.subscribe(&sid, Some(after)).await?;
     let gap = sub.gap;
     let oldest = sub.oldest_seq;
@@ -454,22 +448,24 @@ async fn session_events(
         }
         loop {
             tokio::select! {
-                r = sub.receiver.recv() => match r {
-                    Ok(ev) => {
-                        if ev.seq <= last_sent {
-                            continue;
-                        }
-                        last_sent = ev.seq;
-                        if send_agent_event(&tx, &ev).await.is_err() {
+                ev = sub.recv() => match ev {
+                    Some(ev) => match &ev.payload {
+                        EventPayload::ResyncRequired { oldest_seq } => {
+                            let data = json!({"oldest_seq": oldest_seq, "after_seq": last_sent}).to_string();
+                            let _ = tx.send(Ok(SseEvent::default().event("resync").data(data))).await;
                             return;
                         }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let data = json!({"oldest_seq": sub.oldest_seq, "after_seq": last_sent}).to_string();
-                        let _ = tx.send(Ok(SseEvent::default().event("resync").data(data))).await;
-                        return;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        _ => {
+                            if ev.seq <= last_sent {
+                                continue;
+                            }
+                            last_sent = ev.seq;
+                            if send_agent_event(&tx, &ev).await.is_err() {
+                                return;
+                            }
+                        }
+                    },
+                    None => return,
                 },
                 _ = tx.closed() => return,
             }
@@ -497,27 +493,4 @@ async fn send_agent_event(
         .id(ev.seq.to_string())
         .data(data);
     tx.send(Ok(sse)).await.map_err(|_| ())
-}
-
-/// Resolve the workspace root and build a `RuntimeConfig` suitable for `ris serve`.
-pub fn server_runtime_config(
-    workspace_root: &std::path::Path,
-    overrides: &CliOverrides,
-) -> Result<RuntimeConfig, String> {
-    let root = workspace_root.canonicalize().map_err(|e| {
-        format!(
-            "workspace root `{}` is not accessible: {e}",
-            workspace_root.display()
-        )
-    })?;
-    if !root.is_dir() {
-        return Err(format!(
-            "workspace root `{}` is not a directory",
-            root.display()
-        ));
-    }
-    let mut cfg = RuntimeConfig::load(&root, overrides).map_err(|e| e.to_string())?;
-    // Server settings: bind from config/env/flags is resolved by the caller.
-    let _ = &mut cfg;
-    Ok(cfg)
 }

@@ -1787,14 +1787,15 @@ impl App {
     pub fn handle_result(&mut self, result: ActionResult) {
         match result {
             ActionResult::Submit(res) => match res {
-                Ok(outcome) => match outcome.result {
+                Ok(outcome) => match outcome.result() {
                     SubmitResult::Started | SubmitResult::Steered | SubmitResult::Queued => {
                         self.pending_submit_text = None;
                     }
                     SubmitResult::Rejected => {
                         let reason = outcome
-                            .reason
-                            .unwrap_or_else(|| "submission rejected".into());
+                            .reason()
+                            .unwrap_or("submission rejected")
+                            .to_string();
                         self.restore_pending_submit();
                         self.toast(NoticeLevel::Warn, reason);
                     }
@@ -1962,6 +1963,7 @@ impl SessionView {
                 model: String::new(),
                 mode: PermissionMode::Default,
                 leaf: None,
+                leaf_authoritative: true,
                 todos: Vec::new(),
                 usage: Usage::default(),
                 cost_usd: 0.0,

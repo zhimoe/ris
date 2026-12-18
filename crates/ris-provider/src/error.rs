@@ -70,10 +70,6 @@ impl ProviderError {
             s => ProviderError::InvalidRequest(format!("HTTP {s}: {message}")),
         }
     }
-
-    pub fn is_retryable_any(&self) -> bool {
-        self.is_retryable()
-    }
 }
 
 /// Pull a human-readable message out of the common error envelopes used by

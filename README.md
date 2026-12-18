@@ -32,20 +32,20 @@
 ## 核心特性
 
 - **单一领域模型**：`Session → Turn → Item`；所有 UI（TUI / Web / CLI / 远程客户端）都消费同一份 `AgentEvent` 事件流和 `SessionSnapshot` 快照。
-- **追加式会话树**：`session.jsonl` + 原子 `meta.json` + `leaf` 游标；支持分支、`fork`、按消息回滚对话与文件。
+- **追加式会话树**：`session.jsonl` + 原子 `meta.json` + `leaf` 游标（区分合法空分支、旧版缺失游标与悬空游标）；支持分支、`fork`、按消息回滚对话与文件，损坏/截断历史被显式拒绝而非静默续写。
 - **显式 Turn 状态机**：流式推理、工具批次、取消不变量、重试与退避、最大步数/Token 预算、压缩失败显式报错而非静默截断。
 - **可控并发输入**：运行中输入可按 `StartOrSteer`（步边界注入）或 `StartOrQueue`（后续队列）处理；`StartOrReject` 保证 HTTP 忙时返回 409。
 - **精确会话授权**：`AllowSession` 只放行本次调用的规范化签名，不会“一次允许整个 Shell”。
 - **硬性安全边界**：Plan 只读边界、受保护路径、危险命令、显式 deny 规则在 Yolo 模式下仍然生效。
 - **平台沙箱**：macOS Seatbelt（真实文件/网络隔离）、Linux bubblewrap（不可用时诚实降级并声明 `enforced=false`）、Windows 简化版（工作目录 + 清洗环境 + 超时 + 进程树终止，声明非 OS 隔离）。
 - **上下文压缩**：接近阈值时生成结构化摘要检查点（目标/进度/决策/文件/错误/待办/下一步），保留最近用户消息边界；手动 `/compact` 同样可用。
-- **文件回滚**：`write`/`edit` 记录修改前后内容哈希（内容寻址 blob）；回滚时先预检当前文件是否被外部修改，冲突则整体拒绝。
+- **文件回滚**：`write`/`edit` 记录修改前后内容哈希（内容寻址 blob）；回滚折叠同一路径的多次修改并以最新 `after_hash` 校验当前文件，预检/应用均以工作区为锚点逐级 `openat`（`O_NOFOLLOW`），拒绝中间目录或文件链接逃逸；文件写入与元数据游标作为一个提交边界，失败时补偿并明确报告受损状态。
 - **多 Provider 归一化流**：Anthropic Messages（adaptive thinking、prompt caching、server-side refusal fallback）、OpenAI Chat Completions（OpenAI / DeepSeek / OpenRouter / Ollama / LM Studio，支持 DeepSeek `thinking` / `reasoning_effort` 透传与模型计价）以及可离线运行的 Mock Provider。
 - **MCP**：自实现 stdio（逐行 JSON-RPC）与 Streamable HTTP（JSON/SSE）客户端；工具名 `mcp__<server>__<tool>` 消毒与 64 字符限制；分页、超时、资源与提示列表。
 - **远程与 Web**：Bearer Token（`/v1/*` 鉴权 + 常量时间比较）、loopback/非 loopback 绑定保护、2MB 请求体限制、SSE 回放/去重/心跳/失步 `resync`、嵌入式单文件 Web UI。
 - **终端安全**：外部文本在渲染前清除 ANSI/控制序列；Web UI 使用安全 DOM 构建，不将未信任文本注入 `innerHTML`。
 - **密钥脱敏**：工具输出在进入事件流、会话 JSONL、模型上下文与审计日志前统一脱敏（`sk-*`、`Bearer`、常见 API key/password 赋值、GitHub/AWS/Google/Token 前缀、PEM 私钥等），不会落盘或广播明文。
-- **可验证审计链**：`<data_dir>/audit/audit.log` 记录 turn/tool/approval/mode 等事件，采用 SHA-256 哈希链防篡改；`ris audit verify` 校验链完整性，`ris audit list --json` 查询（详情同样脱敏）。
+- **可验证审计链**：`<data_dir>/audit/audit.log` 记录 turn/tool/approval/mode 等事件，采用 SHA-256 哈希链防篡改；多进程/多线程追加通过文件锁串行化并按需读取链尾；`ris audit verify` 校验链完整性，`ris audit list --json` 查询（详情同样脱敏）。详见下文完整性范围说明。
 
 ---
 
@@ -264,7 +264,7 @@ ris doctor              # 诊断配置、凭据来源、沙箱、MCP、Skills
 
 ## CLI 命令
 
-全局参数适用于所有子命令：`--provider`、`--model`、`--mode`、`--yolo`、`--cwd`、`--config`、`--api-key`、`--base-url`、`--data-dir`、`--sandbox`、`-c/--continue`、`--resume [ID]`、`--verbose`。
+全局参数适用于所有子命令：`--provider`、`--model`、`--mode`、`--yolo`、`--trust-project`、`--cwd`、`--config`、`--api-key`、`--base-url`、`--data-dir`、`--sandbox`、`-c/--continue`、`--resume [ID]`、`--verbose`。
 
 ```bash
 # TUI（无子命令）
@@ -329,6 +329,8 @@ ris debug-mcp-server           # 内置 mock MCP stdio 服务器（用于测试/
 ## 配置参考
 
 配置合并顺序（后者覆盖前者）：**内置默认值 → 用户配置 `$XDG_CONFIG_HOME/ris/config.toml`（默认 `~/.config/ris/config.toml`）→ 项目配置 `<workspace>/.ris/config.toml` → 环境变量 → CLI 参数**。`--config FILE` 会替换用户配置文件路径。
+
+**项目配置可信边界**：项目 `.ris/config.toml` 中的可执行配置（`[[hooks]]` 与带 `command` 的本地 stdio `[mcp.servers.<name>]`）默认**禁用**（交互、无头、Plan/Yolo 模式一致），并在启动警告/`doctor` 中提示；用户全局配置不受影响。使用 `--trust-project` 显式授权当前工作区后，信任记录按**规范化工作区路径 + `.ris/config.toml` 的 SHA-256 摘要**写入 `<data_dir>/trusted_projects.json`；项目配置任意改动都会使授权失效，需要重新授权。
 
 ```toml
 [model]
@@ -480,8 +482,9 @@ ris serve \
 - 绑定非 loopback 地址且未配置 Token 时，`serve` 直接拒绝启动。
 - 配置 Token 后，所有 `/v1/*` 请求需 `Authorization: Bearer <token>`（常量时间比较）；`GET /` 与 `GET /healthz` 公开，Web UI 在页面底部输入 Token 后调用 API。
 - `--cors-origin <ORIGIN>` 可允许指定来源的浏览器跨域调用；默认同源。
-- 请求体上限 2MB；`server.max_sessions` 限制内存中活动会话句柄数，超出返回 409。
-- 会话 `cwd`（创建时传 `cwd`）必须 canonicalize 后位于 `workspace_root` 内，`..` 或绝对路径越界返回 400。
+- 请求体上限 2MB；`server.max_sessions` 以许可量统一预留创建、加载与分叉的活动会话容量（并发下不超限），超出返回 409；删除/关闭或失败会释放许可。
+- 会话 `cwd`（创建时传 `cwd`）必须 canonicalize 后位于 `workspace_root` 内，`..` 或绝对路径越界返回 400；加载、列举、分叉、删除复用同一工作区根校验，共享数据目录时不同工作区无法跨区列举/查看/提交/删除，历史目录被替换为越界链接时拒绝加载。
+- 会话 ID 仅允许 ASCII 字母数字、`_`、`-`，且以字母数字开头（最长 128 字节）；非法 ID 经 HTTP 返回 400，经 Serde/存储接口同样被拒绝。
 
 ### 嵌入式 Web UI
 
@@ -505,11 +508,11 @@ ris serve \
 | `POST /v1/sessions` | 创建会话：`{title?, cwd?, provider?, model?, mode?}`，返回 `SessionSnapshot` |
 | `GET /v1/sessions/{id}` | 快照：meta、items、queue、running、context、last_seq、pending 审批/提问 |
 | `DELETE /v1/sessions/{id}` | 删除会话 |
-| `POST /v1/sessions/{id}/messages` | `{text, images?, mode?, client_id?}`；`mode` 默认 `start_or_steer`；`Started` 返回 200，`Steered`/`Queued` 返回 202，`Rejected` 返回 409 |
+| `POST /v1/sessions/{id}/messages` | `{text, images?, mode?, client_id?}`；`mode` 默认 `start_or_steer`；响应为严格合取对象 `{result:"started",turn_id}` / `{result:"steered",queue_id}` / `{result:"queued",queue_id}` / `{result:"rejected",reason}`（缺失/冲突字段被 Serde 拒绝）；`Started` 返回 200，`Steered`/`Queued` 返回 202，`Rejected` 返回 409 |
 | `GET /v1/sessions/{id}/events?after_seq=N` | SSE 流：`event: agent` + `id: <seq>` + `data: AgentEvent`；支持 `Last-Event-ID`；心跳 15s；失步时发 `event: resync` |
 | `POST /v1/sessions/{id}/cancel` | 取消当前 Turn |
-| `POST /v1/sessions/{id}/approvals/{request_id}` | `{ "choice": "allow_once" \| "allow_session" \| "deny" }` |
-| `POST /v1/sessions/{id}/questions/{request_id}` | `{ "answer": "..." }` |
+| `POST /v1/sessions/{id}/approvals/{request_id}` | `{ "choice": "allow_once" \| "allow_session" \| "deny" }`；未知 ID/跨会话返回 404，重复提交/已取消/已失效返回 409，每个请求最多消费一次 |
+| `POST /v1/sessions/{id}/questions/{request_id}` | `{ "answer": "..." }`；错误语义同上 |
 | `POST /v1/sessions/{id}/mode` | `{ "mode": "plan" \| "default" \| "accept_edits" \| "yolo" }` |
 | `POST /v1/sessions/{id}/model` | `{ "provider": "...", "model": "..." }` |
 | `POST /v1/sessions/{id}/compact` | 触发手动压缩 |
@@ -517,7 +520,7 @@ ris serve \
 | `POST /v1/sessions/{id}/fork` | 分叉当前会话并返回新会话快照 |
 | `DELETE /v1/sessions/{id}/queue/{queue_id}` | 移除排队项 |
 
-SSE 语义：服务端先注册订阅再回放 `seq > after_seq` 的 backlog，随后推送实时事件并去重；若 `after_seq` 早于最旧缓冲或广播 lag，发送 `event: resync`，客户端重新拉取快照并从快照 `last_seq` 重新订阅，避免漏事件或重复展示。
+SSE 语义：事件序号分配、写入回放缓冲与广播在同一临界区完成，因此实时序号与回放一致；服务端先注册订阅再回放 `seq > after_seq` 的 backlog，随后推送实时事件并去重；消费者遇到广播 `Lagged` 会先从保持的回放缓冲补齐，若缺口早于最旧缓冲则发送 `event: resync`（本地订阅合成 `ResyncRequired` 事件），客户端重新拉取快照并从快照 `last_seq` 重新订阅，避免漏事件或重复展示；无头 `ris run` 收到 resync 也会刷新快照并重新订阅。
 
 示例：
 
@@ -677,7 +680,7 @@ if "rm -rf /" in cmd:
 | Windows | 简化版：工作目录、清洗后的最小环境、独立 TEMP、超时与 `taskkill /T /F` 进程树终止 | **非 OS 级隔离**（`enforced=false`, `detail="windows-basic"`） |
 | Host | `danger_full_access` 时直接执行 | 无 |
 
-Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB，返回给模型前截断为头 16KB + 尾 16KB，完整内容写入会话 `spill/`；Unix 上使用 `setsid` + 进程组终止保证超时/取消不会遗留子进程。
+Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB，返回给模型前截断为头 16KB + 尾 16KB，完整内容写入会话 `spill/`；Unix 上使用 `setsid` + 进程组终止保证超时/取消不会遗留子进程；超时/取消后显式等待回收子进程，并中止/回收读取任务，读取错误与输出截断分别报告（`read_error` / `truncated`）。Hooks 输出上限 256KiB，超时同样清理整个进程组。
 
 ---
 
@@ -685,7 +688,7 @@ Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB�
 
 ### 事件与提交
 
-- `AgentEvent { seq, session_id, turn_id, timestamp, payload }`；`seq` 每会话单调递增；同时写入回放缓冲（4096）并广播（2048）。
+- `AgentEvent { seq, session_id, turn_id, timestamp, payload }`；`seq` 每会话单调递增；序号分配、回放缓冲（4096）写入与广播（2048）在同一临界区完成，保证并发生产者下实时投递顺序与回放一致；消费者遇到广播 lag 先从回放缓冲恢复，超出缓冲则显式收到 `ResyncRequired` 信号。
 - `SubmitMode`：
 
 | 调用方 | `SubmitMode` | 空闲 | 运行中 | 取消中 |
@@ -696,6 +699,8 @@ Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB�
 
 - **Steer** 只在两次模型调用之间、工具结果全部落库后注入，并发送 `input_injected`；**Follow-up** 仅在 Turn 以 `Completed` 结束时按 FIFO 自动消费；失败/取消后保留在队列中，不阻塞下一次提交。
 - 取消不变量：流式已产生文本保留并完成 Item；未执行的 `tool_use` 合成取消/错误结果，保证请求中 `tool_use`/`tool_result` 严格配对；审批等待者被统一取消。
+- 持久化语义：Item/压缩条目与元数据先构造候选状态，`append_entry`/`update_meta` 成功后才提交内存并发布事件；写入失败（磁盘满、权限错误等）不回滚内存伪造成功，Turn 以失败终态结束并标记持久化暂停，后续修改被拒绝直到重启/修复存储。审批与提问响应错误 ID/跨会话返回 `NotFound`（404），重复/取消/失效返回 `Conflict`（409）。
+- 权限切换：模式变更与工具授权/启动通过 `mode_gate` 串行化并递增策略版本；等待审批期间的模式变更会取消待定审批，审批返回或实际启动前重新按当前模式求值，切至 Plan 后同批后续工具和旧审批均不会启动新的修改。
 
 ### 工具与压缩
 
@@ -708,12 +713,14 @@ Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB�
 ### 密钥脱敏与审计链
 
 - **工具输出脱敏**：工具（Shell / 文件读取 / MCP 等）的结果在进入模型上下文、`ItemCompleted` 事件、会话 JSONL、TUI/Web/SSE 输出之前统一经 `ris-core::redact::redact_secrets` 处理。覆盖 `sk-*`、`Bearer <token>`、`api_key/password/secret/token` 等赋值、`ghp_*`/`github_pat_*`/`xox*-*`/`AKIA*`/`AIza*` 与 PEM 私钥块，替换为 `[REDACTED]`；文件 `mutations` 的原始字节不脱敏，真实磁盘文件不会被改写；用户消息内容保持原样。
-- **审计日志**：每次 runtime 事件（Turn 开始/完成、工具调用开始/结束与状态、审批请求/决议、提问、模式/模型切换、计划更新、错误、压缩）追加写入 `<data_dir>/audit/audit.log`（JSONL），每条包含 `seq`、时间戳、session/turn、action、tool、status、脱敏 detail、`prev_hash` 与 `hash`（`sha256(JSON(entry with hash=""))`，首条 `prev_hash` 为 64 个 0）。`ris audit verify` 校验序号、链接与哈希，篡改任意字段或删除条目都会报错；`ris audit list --json` 可检索。
+- **审计日志**：每次 runtime 事件（Turn 开始/完成、工具调用开始/结束与状态、审批请求/决议、提问、模式/模型切换、计划更新、错误、压缩）追加写入 `<data_dir>/audit/audit.log`（JSONL），每条包含 `seq`、时间戳、session/turn、action、tool、status、脱敏 detail、`prev_hash` 与 `hash`（`sha256(JSON(entry with hash=""))`，首条 `prev_hash` 为 64 个 0）。追加由进程内互斥锁 + 跨进程文件锁（`audit.lock`）串行化，并在锁内按需读取链尾确定下一条 `seq`/`prev_hash`；读写/序列化/锁失败显式记录错误并返回，不推进链。`ris audit verify` 校验序号、链接与哈希，篡改任意字段或删除中间条目都会报错；`ris audit list --json` 可检索。**完整性范围**：仅校验现存链，尾部截断（删除最后 N 条）仍是一条更短但自洽的链，无法发现；如需检测尾删需外部可信检查点，当前实现不维护。
 
 ### 会话、回滚、Fork 与子代理
 
-- `fork` 创建新会话并复制当前活动路径条目，`parent` 指向源会话。
-- `rewind(entry_id)` 把对话 leaf 移回目标用户消息之前，并对该路径上的文件变更按时间倒序折叠目标状态（写回或删除），逐文件预检当前哈希是否等于最后一次记录的 `after_hash`；任何冲突都会整体拒绝并列出冲突文件。无法追踪的 Shell 副作用不回滚，并在通知中说明。
+- 会话生命周期：加载/删除按 `SessionId` 互斥串行化（每个 ID 最多一个有效 Actor，删除失败会显式恢复状态）；活动会话数不超过 `server.max_sessions`。
+- 会话 ID 统一校验（非空、≤128 字节 ASCII 字母数字/`_`/`-`、以字母数字开头），防止路径穿越与隐藏文件；存储层额外校验路径组件、禁止符号链接逃逸，删除前确认目标是合法会话目录。CLI 前缀匹配只用于查询。
+- `fork` 创建新会话并复制当前活动路径条目及其引用的全部 blob（去重并校验 SHA-256），复制或写入失败会清理未发布的新会话；父会话删除后子会话仍可回滚文件。
+- `rewind(entry_id)` 把 leaf 移回目标条目之前（合法空分支会持久化并跨重启保留）；对丢弃路径上的文件变更按时间倒序折叠：最新 `after_hash` 作为冲突校验值，目标持续更新至最早 `before_hash`（正确处理 A→B→C→D、创建、删除与重建）。预检与应用阶段均以可信工作区根为锚点逐级打开目录并禁止跟随符号链接；任何越界链接、预检后替换、当前哈希不匹配或 blob 缺失都会整体拒绝。文件写入与元数据提交纳入同一补偿边界：保留替换前备份，失败时回滚文件并恢复旧元数据；补偿失败会返回明确的“工作区可能受损”错误，列出失败路径与恢复计划。无法追踪的 Shell 副作用不回滚，并在通知中说明。
 - 子代理通过 `task` 工具启动，运行在持久化的子会话中（`parent` 指向父会话）：默认模式/Plan 只读，AcceptEdits 可编辑文件，Yolo 拥有完整工具；不弹审批，Ask 类调用在子会话中被拒绝；`[agent].max_depth` 限制嵌套深度；进度通过 `ItemProgress` 回传父工具项；完成后触发 `subagent_stop` hook。
 
 ---
@@ -722,16 +729,20 @@ Shell 工具默认超时 120s（工具参数可调），输出采集上限 4MB�
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+python3 scripts/check-workspace.py
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
-当前测试覆盖 11 个 crate，共 131 个测试（单元 + 集成）：
+`scripts/check-workspace.py` 校验所有成员继承 `[workspace.lints]`，并用 `cargo metadata` 检查内部生产依赖方向（`protocol/sandbox/skills/mcp` 无内部依赖，`provider/store/client/tui` 仅依赖 `protocol`，`core` 仅依赖其能力 crate，`server` 仅依赖 `core`+`protocol`，`cli` 为组合根；开发依赖单独处理，循环依赖被拒绝）。
+
+当前测试覆盖 11 个 crate 的单元 + 集成测试：
 
 - **protocol / provider**：序列化形状、请求体与 SSE 解析（本地 mock HTTP 服务）、Anthropic/OpenAI 流式文本+工具+思考+usage/cache、DeepSeek `thinking`/`reasoning_effort` 与 OpenAI `reasoning_effort` 请求体、错误分类与重试字段、MockProvider 脚本。
 - **sandbox**：策略生成；macOS 上真实 `sandbox-exec` 测试工作区写成功、工作区外写失败、只读模式写失败、禁网；超时/取消杀进程组。
-- **skills / store / mcp**：发现优先级、参数展开、指令层级、JSONL 往返、损坏尾行容错、blob/spill、stdio 握手与工具调用、HTTP JSON/SSE 响应。
-- **core**：纯文本回合、工具循环、审批（allow once / session / deny）、steer/followup 队列与移除、流中取消、工具中取消杀进程、压缩成功与失败显式报错、回滚与冲突检测、子代理持久化子会话、hooks block/stop、Plan 只读边界、模式/模型切换、事件回放与 fork、事件中心 backlog/gap 去重、`MaxTokens` 自动续写与续写上限、DeepSeek 计价与输出上限、技能资源只读访问、shell 受保护路径读写区分、工具输出密钥脱敏（模型/事件/快照/JSONL/审计全链路）与哈希链审计校验/防篡改。
+- **skills / store / mcp**：发现优先级、参数展开、指令层级、JSONL 往返、截断尾行/中间坏行/权限错误/重复 ID/缺失父节点/环的区分与拒绝续写、空 leaf 与旧版游标恢复、符号链接/非会话目录删除防护、blob/spill、stdio 握手与工具调用、HTTP JSON/SSE 响应。
+- **core**：纯文本回合、工具循环、审批（allow once / session / deny，未知/重复/跨会话错误）、steer/followup 队列与移除、流中取消（就绪信号 + 进程回收）、工具中取消杀进程、压缩成功与失败显式报错、回滚（重复修改多版本、回滚至空分支重启、符号链接中间目录拒绝、补偿失败受损状态）、分叉复制 blob 后删父回滚、子代理持久化子会话、hooks block/stop 与输出上限/超时进程组回收、Plan 只读边界与运行中降权、模式/模型切换、事件回放、fork、并发生产者事件顺序与 lag 恢复/重同步、限流并发创建/加载/删除生命周期、持久化故障注入、共享数据目录跨工作区隔离、`MaxTokens` 自动续写与续写上限、DeepSeek 计价与输出上限、技能资源只读访问、shell 受保护路径读写区分、工具输出密钥脱敏（模型/事件/快照/JSONL/审计全链路）与哈希链并发追加/篡改/尾截断文档行为。
 - **tui**：reducer 键位/事件、TestBackend 渲染（用户/流式/工具/diff/审批/侧栏/队列/帮助/窄屏）、滚动缓存与不越界断言。
 - **server / client / cli**：鉴权与公开页面、workspace_root 越界拒绝、创建→消息→SSE→审批→完成、409 忙冲突、SSE 回放与实时投递、回滚/fork/模式/模型/队列 HTTP 接口、`ris run` 文本与 JSONL、mock-demo 拒绝诚实性与 yolo 写入、`run --resume/-c` 会话续跑（ID 前缀/最近会话/缺失报错）、`audit verify/list` 与篡改检测、会话前缀操作、MCP CLI 端到端、init/doctor/skills/serve 保护、环境变量覆盖配置。
 
@@ -749,7 +760,7 @@ cargo win64
 
 CI 工作流（push/PR 时触发）：
 
-- `.github/workflows/ci.yml`：Ubuntu x86-64 与 macOS arm64 上执行 fmt、clippy 与全部 workspace 测试；
+- `.github/workflows/ci.yml`：Ubuntu x86-64 与 macOS arm64 上执行 fmt、workspace 策略检查（lint 继承与依赖边界）、`cargo check`、clippy 与全部 workspace 测试；
 - `.github/workflows/build-macos.yml`：构建并上传 macOS arm64 `ris` 可执行文件；
 - `.github/workflows/cross-windows.yml`：Zig 交叉编译并上传 Windows x64 `ris.exe`。
 
@@ -763,11 +774,12 @@ CI 工作流（push/PR 时触发）：
 - **Windows 沙箱**：只做简化可信声明版本，不提供 OS 级文件系统/网络隔离。
 - **Linux 沙箱**：依赖 `bwrap`；缺失时回退 Host 并明确声明 `enforced=false`。
 - **图片输入**：协议与 Provider 支持 `InputImage`，但当前 TUI/Web UI 输入框仅支持文本；图片附件可通过 HTTP API 直接提交。
-- **持久化恢复**：不保存进行中 Turn 的审批等待现场；进程崩溃后重新加载会话会跳过损坏尾行并修复 leaf，但不会恢复未完成的 Turn。
-- **回滚范围**：仅覆盖 `write`/`edit` 记录的文件变更；Shell 命令产生的副作用不可回滚并在通知中说明。
-- **MCP**：未实现 OAuth 授权流程与延迟工具搜索；stdio server 配置视为运维侧可信配置。
-- **Hooks**：已接入 6 类事件（见上文），未提供 `session_start` / `pre_compact` / `post_compact` 事件。
+- **持久化恢复**：不保存进行中 Turn 的审批等待现场；进程崩溃后重新加载会话时，截断尾行、中间坏行、重复 ID、缺失父节点、环或悬空权威 leaf 会分别作为 `Truncated`/`Corrupt` 错误显式拒绝加载与续写（不会静默跳过或覆盖原始文件；需手动备份后修复），旧版元数据缺少游标时会一次性修复到最后一条记录；损坏历史不会被静默续写，未完成的 Turn 不会恢复。
+- **回滚范围**：仅覆盖 `write`/`edit` 记录的文件变更；Shell 命令产生的副作用不可回滚并在通知中说明。回滚以工作区路径内的普通文件为边界，遇到符号链接或非普通文件会拒绝；Unix 下通过 `openat(O_NOFOLLOW)` 逐级打开目录，非 Unix 平台使用等价的逐步 `symlink_metadata` 检查与原子重命名，无法完全消除 TOCTOU 竞态。
+- **MCP**：未实现 OAuth 授权流程与延迟工具搜索；用户全局配置中的 stdio server 视为可信，项目 `.ris/config.toml` 中的本地 stdio MCP server 需要 `--trust-project` 授权且绑定配置摘要。
+- **Hooks**：已接入 6 类事件（见上文），未提供 `session_start` / `pre_compact` / `post_compact` 事件；项目 Hook 需 `--trust-project` 授权，输出上限 256KiB，超时会终止整个进程组。
 - **存储**：`JsonlStore` 适合单机与中小规模部署；多实例共享存储需要替换为数据库/对象存储实现（`SessionStore` trait 已抽象）。
+- **审计尾删**：哈希链只能发现中间篡改/删改与重算不一致；删除日志末尾若干条仍可通过 `audit verify`，若需发现尾删需维护独立可信检查点。
 - **可演进方向**：Turn 级检查点恢复、SQLite/S3 存储、能力锁级工具并发、Worktree 子代理、Web 端图片上传与多用户鉴权、MCP OAuth、ACP 前端接入。
 
 ---

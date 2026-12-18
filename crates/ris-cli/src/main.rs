@@ -63,6 +63,10 @@ struct Cli {
     /// Verbose diagnostics on stderr.
     #[arg(long, global = true)]
     verbose: bool,
+    /// Trust executable project configuration (hooks and local stdio MCP
+    /// servers) in `.ris/config.toml` for this workspace.
+    #[arg(long, global = true)]
+    trust_project: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -347,6 +351,7 @@ fn load_cfg_at(cli: &Cli, cwd: &Path) -> Result<RuntimeConfig, String> {
         max_steps: None,
         yolo: cli.yolo,
         extra_writable: Vec::new(),
+        trust_project: cli.trust_project,
     };
     RuntimeConfig::load(&canon, &overrides).map_err(|e| e.to_string())
 }
@@ -491,7 +496,7 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
         let resume = match resume_spec {
             None => None,
             Some(id) if id.is_empty() => Some(run_cmd::ResumeTarget::Latest),
-            Some(id) => Some(run_cmd::ResumeTarget::Session(SessionId::from(id))),
+            Some(id) => Some(run_cmd::ResumeTarget::Session(id)),
         };
         return run_cmd::run_remote(client, create, prompt, format, args.quiet, resume).await;
     }
@@ -508,7 +513,7 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
         Some(id) => {
             let store = JsonlStore::new(cfg.paths.data_dir.clone());
             match misc::resolve_session(&store, &id).await {
-                Ok(sid) => Some(run_cmd::ResumeTarget::Session(sid)),
+                Ok(sid) => Some(run_cmd::ResumeTarget::Session(sid.to_string())),
                 Err(e) => return fail(e),
             }
         }

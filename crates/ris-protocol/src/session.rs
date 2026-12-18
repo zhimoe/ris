@@ -24,6 +24,12 @@ pub struct SessionMeta {
     /// Active leaf in the entry tree; `None` means the session is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf: Option<EntryId>,
+    /// True when `leaf` is authoritative, including `None` for a session that
+    /// was explicitly rewound to an empty branch. Legacy metadata omitted this
+    /// marker, so readers repair a missing cursor only for non-authoritative
+    /// metadata; a dangling or authoritative cursor is never silently rewritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaf_authoritative: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<TodoItem>,
     #[serde(default)]
@@ -63,7 +69,7 @@ pub struct SessionEntry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant)] // wire JSON keeps Item inline in SessionEntryKind
 pub enum SessionEntryKind {
     /// A completed (terminal) transcript item.
     Item { item: Item },

@@ -83,48 +83,64 @@ pub enum SubmitResult {
     Rejected,
 }
 
+/// Result of submitting input to a session.
+///
+/// Serialized as a flat object with a `result` tag plus the fields that are
+/// meaningful for that variant (`turn_id` for Started, `queue_id` for
+/// Steered/Queued, `reason` for Rejected), preserving the wire format while
+/// making illegal field combinations unrepresentable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SubmitOutcome {
-    pub result: SubmitResult,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<TurnId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SubmitOutcome {
+    Started { turn_id: TurnId },
+    Steered { queue_id: String },
+    Queued { queue_id: String },
+    Rejected { reason: String },
 }
 
 impl SubmitOutcome {
     pub fn started(turn_id: TurnId) -> Self {
-        Self {
-            result: SubmitResult::Started,
-            turn_id: Some(turn_id),
-            queue_id: None,
-            reason: None,
-        }
+        Self::Started { turn_id }
     }
     pub fn steered(queue_id: String) -> Self {
-        Self {
-            result: SubmitResult::Steered,
-            turn_id: None,
-            queue_id: Some(queue_id),
-            reason: None,
-        }
+        Self::Steered { queue_id }
     }
     pub fn queued(queue_id: String) -> Self {
-        Self {
-            result: SubmitResult::Queued,
-            turn_id: None,
-            queue_id: Some(queue_id),
-            reason: None,
-        }
+        Self::Queued { queue_id }
     }
     pub fn rejected(reason: impl Into<String>) -> Self {
-        Self {
-            result: SubmitResult::Rejected,
-            turn_id: None,
-            queue_id: None,
-            reason: Some(reason.into()),
+        Self::Rejected {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn result(&self) -> SubmitResult {
+        match self {
+            Self::Started { .. } => SubmitResult::Started,
+            Self::Steered { .. } => SubmitResult::Steered,
+            Self::Queued { .. } => SubmitResult::Queued,
+            Self::Rejected { .. } => SubmitResult::Rejected,
+        }
+    }
+
+    pub fn turn_id(&self) -> Option<&TurnId> {
+        match self {
+            Self::Started { turn_id } => Some(turn_id),
+            _ => None,
+        }
+    }
+
+    pub fn queue_id(&self) -> Option<&str> {
+        match self {
+            Self::Steered { queue_id } | Self::Queued { queue_id } => Some(queue_id),
+            _ => None,
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Rejected { reason } => Some(reason),
+            _ => None,
         }
     }
 }
@@ -237,3 +253,53 @@ impl TurnStatus {
 }
 
 pub type SessionIdAlias = SessionId;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn submit_outcome_wire_format_is_strict_and_legacy_compatible() {
+        let started = SubmitOutcome::started(TurnId::from("turn_abc"));
+        let v = serde_json::to_value(&started).unwrap();
+        assert_eq!(v, json!({"result": "started", "turn_id": "turn_abc"}));
+        assert_eq!(serde_json::from_value::<SubmitOutcome>(v).unwrap(), started);
+
+        let queued = SubmitOutcome::queued("q_1".into());
+        assert_eq!(
+            serde_json::to_value(&queued).unwrap(),
+            json!({"result": "queued", "queue_id": "q_1"})
+        );
+        let steered = SubmitOutcome::steered("q_2".into());
+        assert_eq!(
+            serde_json::to_value(&steered).unwrap(),
+            json!({"result": "steered", "queue_id": "q_2"})
+        );
+        let rejected = SubmitOutcome::rejected("busy");
+        assert_eq!(
+            serde_json::to_value(&rejected).unwrap(),
+            json!({"result": "rejected", "reason": "busy"})
+        );
+
+        // Missing required tag payloads are rejected.
+        assert!(serde_json::from_value::<SubmitOutcome>(json!({"result": "started"})).is_err());
+        assert!(serde_json::from_value::<SubmitOutcome>(json!({"result": "queued"})).is_err());
+        assert!(serde_json::from_value::<SubmitOutcome>(json!({"result": "rejected"})).is_err());
+        // Conflicting/extra fields are rejected.
+        assert!(
+            serde_json::from_value::<SubmitOutcome>(
+                json!({"result": "started", "turn_id": "turn_abc", "queue_id": "q_1"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SubmitOutcome>(
+                json!({"result": "rejected", "reason": "no", "turn_id": "turn_abc"})
+            )
+            .is_err()
+        );
+        // Unknown results are rejected.
+        assert!(serde_json::from_value::<SubmitOutcome>(json!({"result": "weird"})).is_err());
+    }
+}

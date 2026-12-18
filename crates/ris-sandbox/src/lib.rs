@@ -11,7 +11,7 @@
 mod exec;
 mod policy;
 
-pub use exec::{ExecOutput, ExecRequest, platform_shell_command, read_capped};
+pub use exec::{ExecOutput, ExecRequest, platform_shell_command, read_capped, read_capped_checked};
 pub use policy::{SandboxMode, SandboxPolicy};
 
 use async_trait::async_trait;

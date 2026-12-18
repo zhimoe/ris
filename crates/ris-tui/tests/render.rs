@@ -9,7 +9,7 @@ use serde_json::json;
 
 fn meta(todos: Vec<TodoItem>) -> SessionMeta {
     SessionMeta {
-        id: SessionId::from("sess_demo12345678"),
+        id: SessionId::parse("sess_demo12345678").unwrap(),
         title: "Fix the parser".into(),
         cwd: "/Users/dev/project".into(),
         created_at: 1_700_000_000_000,
@@ -19,6 +19,7 @@ fn meta(todos: Vec<TodoItem>) -> SessionMeta {
         model: "claude-opus-5-5".into(),
         mode: PermissionMode::Default,
         leaf: None,
+        leaf_authoritative: true,
         todos,
         usage: Usage {
             input_tokens: 12000,

@@ -7,18 +7,18 @@ use ris_protocol::*;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum OutputFormat {
+pub(crate) enum OutputFormat {
     Text,
     Json,
 }
 
 /// Which existing session headless `ris run` should continue.
 #[derive(Clone, Debug)]
-pub enum ResumeTarget {
+pub(crate) enum ResumeTarget {
     /// Most recently updated session in the workspace/data dir.
     Latest,
-    /// A specific resolved session id.
-    Session(SessionId),
+    /// A specific session id or unambiguous prefix.
+    Session(String),
 }
 
 async fn resolve_local_snapshot(
@@ -26,7 +26,37 @@ async fn resolve_local_snapshot(
     target: ResumeTarget,
 ) -> Result<SessionSnapshot, String> {
     match target {
-        ResumeTarget::Session(id) => runtime.snapshot(&id).await.map_err(|e| e.to_string()),
+        ResumeTarget::Session(id_or_prefix) => {
+            if let Ok(exact) = SessionId::parse(&id_or_prefix)
+                && let Ok(snap) = runtime.snapshot(&exact).await
+            {
+                return Ok(snap);
+            }
+            let sessions = runtime.list_sessions().await.map_err(|e| e.to_string())?;
+            let matches: Vec<SessionId> = sessions
+                .into_iter()
+                .map(|s| s.id)
+                .filter(|sid| {
+                    sid.as_str().starts_with(&id_or_prefix)
+                        || sid.short().starts_with(&id_or_prefix)
+                })
+                .collect();
+            match matches.len() {
+                1 => runtime
+                    .snapshot(&matches[0])
+                    .await
+                    .map_err(|e| e.to_string()),
+                0 => Err(format!("no session matches `{id_or_prefix}`")),
+                _ => Err(format!(
+                    "`{id_or_prefix}` is ambiguous: matches {}",
+                    matches
+                        .iter()
+                        .map(|m| m.short())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            }
+        }
         ResumeTarget::Latest => {
             let sessions = runtime.list_sessions().await.map_err(|e| e.to_string())?;
             match sessions.first() {
@@ -40,7 +70,7 @@ async fn resolve_local_snapshot(
     }
 }
 
-pub async fn run_local(
+pub(crate) async fn run_local(
     cfg: RuntimeConfig,
     prompt: String,
     format: OutputFormat,
@@ -105,11 +135,8 @@ pub async fn run_local(
             return 1;
         }
     };
-    if outcome.result == SubmitResult::Rejected {
-        eprintln!(
-            "ris: {}",
-            outcome.reason.unwrap_or_else(|| "request rejected".into())
-        );
+    if outcome.result() == SubmitResult::Rejected {
+        eprintln!("ris: {}", outcome.reason().unwrap_or("request rejected"));
         runtime.shutdown().await;
         return 1;
     }
@@ -127,6 +154,13 @@ enum Ctl<'a> {
 }
 
 impl Ctl<'_> {
+    async fn snapshot(&self, sid: &SessionId) -> Result<SessionSnapshot, String> {
+        match self {
+            Ctl::Local(rt) => rt.snapshot(sid).await.map_err(|e| e.to_string()),
+            Ctl::Remote(c) => c.snapshot(sid).await.map_err(|e| e.to_string()),
+        }
+    }
+
     async fn approve(&self, sid: &SessionId, request_id: &RequestId) {
         match self {
             Ctl::Local(rt) => {
@@ -173,37 +207,41 @@ async fn resolve_remote_snapshot(
                     .map_err(|e| e.to_string()),
             }
         }
-        Some(ResumeTarget::Session(id)) => match client.snapshot(&id).await {
-            Ok(s) => Ok(s),
-            Err(err) => {
-                let sessions = client.list_sessions().await.map_err(|e| e.to_string())?;
-                let matches: Vec<SessionId> = sessions
-                    .into_iter()
-                    .map(|s| s.id)
-                    .filter(|sid| sid.0.starts_with(&id.0) || sid.short().starts_with(&id.0))
-                    .collect();
-                match matches.len() {
-                    1 => client
-                        .snapshot(&matches[0])
-                        .await
-                        .map_err(|e| e.to_string()),
-                    0 => Err(format!("no session matches `{}`: {err}", id.0)),
-                    _ => Err(format!(
-                        "`{}` is ambiguous: matches {}",
-                        id.0,
-                        matches
-                            .iter()
-                            .map(|m| m.short())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )),
-                }
+        Some(ResumeTarget::Session(id_or_prefix)) => {
+            if let Ok(exact) = SessionId::parse(&id_or_prefix)
+                && let Ok(s) = client.snapshot(&exact).await
+            {
+                return Ok(s);
             }
-        },
+            let sessions = client.list_sessions().await.map_err(|e| e.to_string())?;
+            let matches: Vec<SessionId> = sessions
+                .into_iter()
+                .map(|s| s.id)
+                .filter(|sid| {
+                    sid.as_str().starts_with(&id_or_prefix)
+                        || sid.short().starts_with(&id_or_prefix)
+                })
+                .collect();
+            match matches.len() {
+                1 => client
+                    .snapshot(&matches[0])
+                    .await
+                    .map_err(|e| e.to_string()),
+                0 => Err(format!("no session matches `{id_or_prefix}`")),
+                _ => Err(format!(
+                    "`{id_or_prefix}` is ambiguous: matches {}",
+                    matches
+                        .iter()
+                        .map(|m| m.short())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            }
+        }
     }
 }
 
-pub async fn run_remote(
+pub(crate) async fn run_remote(
     client: RisClient,
     create: CreateSessionRequest,
     prompt: String,
@@ -243,11 +281,8 @@ pub async fn run_remote(
             return 1;
         }
     };
-    if outcome.result == SubmitResult::Rejected {
-        eprintln!(
-            "ris: {}",
-            outcome.reason.unwrap_or_else(|| "request rejected".into())
-        );
+    if outcome.result() == SubmitResult::Rejected {
+        eprintln!("ris: {}", outcome.reason().unwrap_or("request rejected"));
         return 1;
     }
     drive_remote(&client, &sid, &mut stream, format, quiet).await
@@ -256,6 +291,35 @@ pub async fn run_remote(
 enum Source<'a> {
     Local(&'a mut EventSubscription),
     Remote(&'a mut EventStream),
+}
+
+impl Source<'_> {
+    async fn resubscribe(
+        &mut self,
+        ctl: &Ctl<'_>,
+        sid: &SessionId,
+        after: u64,
+    ) -> Result<(), String> {
+        match (self, ctl) {
+            (Source::Local(sub), Ctl::Local(rt)) => {
+                let new_sub = rt
+                    .subscribe(sid, Some(after))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                **sub = new_sub;
+                Ok(())
+            }
+            (Source::Remote(stream), Ctl::Remote(client)) => {
+                let new_stream = client
+                    .open_events(sid, after)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                **stream = new_stream;
+                Ok(())
+            }
+            _ => Err("event source does not match control target".into()),
+        }
+    }
 }
 
 async fn next_event(src: &mut Source<'_>) -> Option<AgentEvent> {
@@ -355,6 +419,21 @@ async fn drive_events(
                     "No interactive user is available. Continue using your best judgment and state any assumptions.",
                 )
                 .await;
+            }
+            EventPayload::ResyncRequired { .. } => {
+                // The stream signaled an unrecoverable gap: refresh the
+                // snapshot and resubscribe from its cursor.
+                let snap = match ctl.snapshot(sid).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ris: could not refresh snapshot after resync: {e}");
+                        return 1;
+                    }
+                };
+                if let Err(e) = src.resubscribe(&ctl, sid, snap.last_seq).await {
+                    eprintln!("ris: could not resubscribe after resync: {e}");
+                    return 1;
+                }
             }
             EventPayload::TurnCompleted(info) => {
                 if format == OutputFormat::Text {
@@ -511,6 +590,11 @@ fn render_text_event(
             }
             _ => {}
         },
+        EventPayload::ResyncRequired { .. } => {
+            eprintln!(
+                "[ris:warn] event stream gap detected; refreshing snapshot and resubscribing"
+            );
+        }
         EventPayload::Notice { level, message } => {
             let label = match level {
                 NoticeLevel::Info => "info",

@@ -220,7 +220,7 @@ async fn message_sse_approval_flow_and_busy_conflict() {
         )
         .await
         .unwrap();
-    assert_eq!(outcome.result, SubmitResult::Started);
+    assert_eq!(outcome.result(), SubmitResult::Started);
 
     // Wait for approval request, verify busy rejection while waiting, then allow once.
     let mut events = Vec::new();
@@ -318,7 +318,7 @@ async fn sse_replay_after_seq_and_live_delivery() {
         )
         .await
         .unwrap();
-    assert_eq!(out.result, SubmitResult::Started);
+    assert_eq!(out.result(), SubmitResult::Started);
     // Wait for completion via snapshot polling.
     let mut snap2 = client.snapshot(&sid).await.unwrap();
     for _ in 0..100 {
@@ -518,8 +518,8 @@ async fn queue_over_http_can_be_listed_in_snapshot_and_removed() {
         )
         .await
         .unwrap();
-    assert_eq!(queued.result, SubmitResult::Queued);
-    let queue_id = queued.queue_id.clone().unwrap();
+    assert_eq!(queued.result(), SubmitResult::Queued);
+    let queue_id = queued.queue_id().unwrap().to_string();
     let snap_q = client.snapshot(&sid).await.unwrap();
     assert_eq!(snap_q.queue.followups.len(), 1);
     assert_eq!(snap_q.queue.followups[0].text, "later");
@@ -533,5 +533,32 @@ async fn queue_over_http_can_be_listed_in_snapshot_and_removed() {
         1,
         "removed follow-up must not run a second turn"
     );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_session_ids_return_400_and_leave_external_files_untouched() {
+    let ws = tempfile::tempdir().unwrap();
+    let sentinel = ws.path().join("sentinel.txt");
+    std::fs::write(&sentinel, "safe").unwrap();
+    let (rt, addr, _mock) = start(ws.path(), vec![], None).await;
+    let http = reqwest::Client::new();
+
+    for bad_id in ["..%2F..%2Foutside", ".hidden", "-leading", "bad.dot"] {
+        let url = format!("http://{addr}/v1/sessions/{bad_id}");
+        let del = http.delete(&url).send().await.unwrap();
+        assert_eq!(
+            del.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "DELETE {bad_id} should return 400"
+        );
+        let get = http.get(&url).send().await.unwrap();
+        assert_eq!(
+            get.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "GET {bad_id} should return 400"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "safe");
     rt.shutdown().await;
 }

@@ -30,13 +30,15 @@ impl MemoryStore {
 impl SessionStore for MemoryStore {
     async fn create(&self, meta: SessionMeta) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.sessions.contains_key(&meta.id.0) {
+        if inner.sessions.contains_key(meta.id.as_str()) {
             return Err(StoreError::Other(format!(
                 "session {} already exists",
                 meta.id
             )));
         }
-        inner.sessions.insert(meta.id.0.clone(), (meta, Vec::new()));
+        inner
+            .sessions
+            .insert(meta.id.as_str().to_string(), (meta, Vec::new()));
         Ok(())
     }
 
@@ -44,12 +46,13 @@ impl SessionStore for MemoryStore {
         let inner = self.inner.lock().unwrap();
         let (meta, entries) = inner
             .sessions
-            .get(&id.0)
-            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
-        Ok(LoadedSession {
-            meta: meta.clone(),
-            entries: entries.clone(),
-        })
+            .get(id.as_str())
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let entries = entries.clone();
+        let mut meta = meta.clone();
+        crate::validate_entries(&entries)?;
+        crate::reconcile_leaf(&mut meta, &entries)?;
+        Ok(LoadedSession { meta, entries })
     }
 
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
@@ -62,7 +65,7 @@ impl SessionStore for MemoryStore {
         out.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
-                .then_with(|| a.id.0.cmp(&b.id.0))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
         Ok(out)
     }
@@ -76,8 +79,8 @@ impl SessionStore for MemoryStore {
         let mut inner = self.inner.lock().unwrap();
         let slot = inner
             .sessions
-            .get_mut(&id.0)
-            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+            .get_mut(id.as_str())
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
         slot.0 = meta.clone();
         slot.1.push(entry);
         Ok(())
@@ -87,8 +90,8 @@ impl SessionStore for MemoryStore {
         let mut inner = self.inner.lock().unwrap();
         let slot = inner
             .sessions
-            .get_mut(&meta.id.0)
-            .ok_or_else(|| StoreError::NotFound(meta.id.0.clone()))?;
+            .get_mut(meta.id.as_str())
+            .ok_or_else(|| StoreError::NotFound(meta.id.to_string()))?;
         slot.0 = meta.clone();
         Ok(())
     }
@@ -97,26 +100,29 @@ impl SessionStore for MemoryStore {
         let mut inner = self.inner.lock().unwrap();
         inner
             .sessions
-            .remove(&id.0)
-            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
-        inner.blobs.retain(|(sid, _), _| sid != &id.0);
+            .remove(id.as_str())
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        inner.blobs.retain(|(sid, _), _| sid != id.as_str());
         Ok(())
     }
 
     async fn put_blob(&self, id: &SessionId, hash: &str, data: &[u8]) -> Result<(), StoreError> {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.sessions.contains_key(&id.0) {
-            return Err(StoreError::NotFound(id.0.clone()));
+        if !inner.sessions.contains_key(id.as_str()) {
+            return Err(StoreError::NotFound(id.to_string()));
         }
         inner
             .blobs
-            .insert((id.0.clone(), hash.to_string()), data.to_vec());
+            .insert((id.as_str().to_string(), hash.to_string()), data.to_vec());
         Ok(())
     }
 
     async fn get_blob(&self, id: &SessionId, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let inner = self.inner.lock().unwrap();
-        Ok(inner.blobs.get(&(id.0.clone(), hash.to_string())).cloned())
+        Ok(inner
+            .blobs
+            .get(&(id.as_str().to_string(), hash.to_string()))
+            .cloned())
     }
 
     async fn write_spill(
@@ -126,8 +132,8 @@ impl SessionStore for MemoryStore {
         data: &[u8],
     ) -> Result<PathBuf, StoreError> {
         let inner = self.inner.lock().unwrap();
-        if !inner.sessions.contains_key(&id.0) {
-            return Err(StoreError::NotFound(id.0.clone()));
+        if !inner.sessions.contains_key(id.as_str()) {
+            return Err(StoreError::NotFound(id.to_string()));
         }
         drop(inner);
         let dir = self.spill_root.join("spill").join(id.as_str());

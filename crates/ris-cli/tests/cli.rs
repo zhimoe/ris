@@ -62,10 +62,7 @@ fn run_mock_text_and_json_streams() {
         ],
     );
     assert_eq!(code, 0, "stderr: {err}");
-    let events: Vec<Value> = out
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("each line is JSON"))
-        .collect();
+    let events = parse_jsonl(&out);
     assert!(events.len() > 5);
     let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
     assert!(seqs.windows(2).all(|w| w[1] > w[0]));
@@ -276,9 +273,29 @@ fn mcp_test_uses_configured_stdio_server() {
         format!("[mcp.servers.mock]\ncommand = \"{exe}\"\nargs = [\"debug-mcp-server\"]\n"),
     )
     .unwrap();
+    // Untrusted project stdio MCP server must NOT auto-spawn.
+    let (code, out, _err) = run(
+        ws.path(),
+        &["mcp", "list", "--provider", "mock", "--data-dir", &data_s],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        !out.contains("mock") || out.contains("No MCP servers configured"),
+        "untrusted project stdio MCP should be disabled: {out}"
+    );
+
+    // Explicitly trusting the project enables its stdio MCP server.
     let (code, out, err) = run(
         ws.path(),
-        &["mcp", "test", "--provider", "mock", "--data-dir", &data_s],
+        &[
+            "mcp",
+            "test",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--trust-project",
+        ],
     );
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("ris-mcp-mock"), "{out}");
@@ -286,12 +303,31 @@ fn mcp_test_uses_configured_stdio_server() {
     assert!(out.contains("mcp__mock__add"), "{out}");
     assert!(out.contains("2 tools"), "{out}");
 
+    // Subsequent run remembers trust without needing --trust-project again.
     let (code, out, _) = run(
         ws.path(),
         &["mcp", "list", "--provider", "mock", "--data-dir", &data_s],
     );
     assert_eq!(code, 0);
     assert!(out.contains("mock") && out.contains("stdio"), "{out}");
+
+    // Modifying .ris/config.toml invalidates trust.
+    std::fs::write(
+        ws.path().join(".ris/config.toml"),
+        format!(
+            "# changed\n[mcp.servers.mock]\ncommand = \"{exe}\"\nargs = [\"debug-mcp-server\"]\n"
+        ),
+    )
+    .unwrap();
+    let (code, out, _) = run(
+        ws.path(),
+        &["mcp", "list", "--provider", "mock", "--data-dir", &data_s],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("No MCP servers configured"),
+        "modified project config must invalidate trust: {out}"
+    );
 }
 
 #[test]
@@ -431,11 +467,23 @@ fn env_overrides_config_provider_model_and_mode() {
     );
 }
 
+fn parse_jsonl(out: &str) -> Vec<Value> {
+    let mut values = Vec::new();
+    for (idx, line) in out.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(v) => values.push(v),
+            Err(e) => panic!("invalid JSONL at line {}: {e}: {line}", idx + 1),
+        }
+    }
+    values
+}
+
 fn json_session_id(out: &str) -> String {
-    for line in out.lines() {
-        if let Ok(v) = serde_json::from_str::<Value>(line)
-            && let Some(sid) = v.get("session_id").and_then(|s| s.as_str())
-        {
+    for v in parse_jsonl(out) {
+        if let Some(sid) = v.get("session_id").and_then(|s| s.as_str()) {
             return sid.to_string();
         }
     }

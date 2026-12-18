@@ -1,5 +1,5 @@
 use ratatui::style::{Color, Modifier, Style};
-use ris_protocol::{ItemStatus, PermissionMode};
+use ris_protocol::PermissionMode;
 
 /// Aurora — a self-contained dark palette inspired by the TUI research:
 /// deep navy canvas, violet accent, mint success, amber attention, rose errors.
@@ -56,17 +56,6 @@ impl Theme {
 
     pub fn bold() -> Style {
         Style::new().fg(Self::TEXT).add_modifier(Modifier::BOLD)
-    }
-
-    pub fn status_style(status: ItemStatus) -> Style {
-        match status {
-            ItemStatus::Pending => Style::new().fg(Self::MUTED),
-            ItemStatus::Running => Style::new().fg(Self::ACCENT),
-            ItemStatus::Completed => Style::new().fg(Self::GREEN),
-            ItemStatus::Failed => Style::new().fg(Self::RED),
-            ItemStatus::Denied => Style::new().fg(Self::AMBER),
-            ItemStatus::Cancelled => Style::new().fg(Self::FAINT),
-        }
     }
 
     pub fn mode_label(mode: PermissionMode) -> &'static str {

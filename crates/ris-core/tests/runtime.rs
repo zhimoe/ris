@@ -84,6 +84,16 @@ async fn collect_turn(sub: &mut EventSubscription) -> (Vec<AgentEvent>, TurnComp
     }
 }
 
+async fn collect_completed(sub: &mut EventSubscription) -> Vec<AgentEvent> {
+    let (events, done) = collect_turn(sub).await;
+    assert_eq!(
+        done.status,
+        TurnStatus::Completed,
+        "unexpected turn terminal status: {done:?}"
+    );
+    events
+}
+
 async fn collect_until_approval(sub: &mut EventSubscription) -> (Vec<AgentEvent>, ApprovalRequest) {
     let mut events = Vec::new();
     loop {
@@ -150,7 +160,7 @@ async fn text_turn_lifecycle_persistence_and_context_shape() {
     let mut sub = rt.subscribe(&sid, None).await.unwrap();
 
     let out = rt.submit(&sid, submit_req("Hi")).await.unwrap();
-    assert_eq!(out.result, SubmitResult::Started);
+    assert_eq!(out.result(), SubmitResult::Started);
     let (events, done) = collect_turn(&mut sub).await;
     assert_eq!(done.status, TurnStatus::Completed);
     assert_eq!(done.usage, usage);
@@ -457,7 +467,7 @@ async fn steering_followup_queue_and_remove() {
         )
         .await
         .unwrap();
-    assert_eq!(steered.result, SubmitResult::Steered);
+    assert_eq!(steered.result(), SubmitResult::Steered);
     let queued = rt
         .submit(
             &sid,
@@ -469,7 +479,7 @@ async fn steering_followup_queue_and_remove() {
         )
         .await
         .unwrap();
-    assert_eq!(queued.result, SubmitResult::Queued);
+    assert_eq!(queued.result(), SubmitResult::Queued);
     let queued2 = rt
         .submit(
             &sid,
@@ -481,11 +491,11 @@ async fn steering_followup_queue_and_remove() {
         )
         .await
         .unwrap();
-    rt.remove_queued(&sid, queued2.queue_id.as_ref().unwrap())
+    rt.remove_queued(&sid, queued2.queue_id().unwrap())
         .await
         .unwrap();
     let rejected = rt.submit(&sid, submit_req("busy?")).await.unwrap();
-    assert_eq!(rejected.result, SubmitResult::Rejected);
+    assert_eq!(rejected.result(), SubmitResult::Rejected);
 
     // Two turns: the steered turn, then the queued follow-up.
     let (events1, done1) = collect_turn(&mut sub).await;
@@ -593,7 +603,10 @@ async fn cancel_during_tool_kills_process_and_pairs_tool_results() {
     let ws = tempfile::tempdir().unwrap();
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "sleep 5"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo $$ > shell.pid; echo ready > ready.txt; sleep 5"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("after cancel"),
     ];
@@ -610,7 +623,22 @@ async fn cancel_during_tool_kills_process_and_pairs_tool_results() {
             break;
         }
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait for the child's ready marker instead of a fixed delay, proving the
+    // process started before we cancel it.
+    let ready = ws.path().join("ready.txt");
+    let wait_ready = Instant::now();
+    while !ready.exists() {
+        assert!(
+            wait_ready.elapsed() < Duration::from_secs(5),
+            "shell child never signaled readiness"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pid: i32 = std::fs::read_to_string(ws.path().join("shell.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     let started = Instant::now();
     rt.cancel(&sid).await.unwrap();
     let (_events, done) = collect_turn(&mut sub).await;
@@ -619,6 +647,22 @@ async fn cancel_during_tool_kills_process_and_pairs_tool_results() {
         started.elapsed() < Duration::from_secs(4),
         "cancel should terminate the process quickly"
     );
+    // The cancelled process must be gone after the turn completes.
+    #[cfg(unix)]
+    {
+        let gone_since = Instant::now();
+        loop {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                gone_since.elapsed() < Duration::from_secs(2),
+                "cancelled shell process {pid} is still running"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     let snap = rt.snapshot(&sid).await.unwrap();
     let call = tool_calls(&snap)[0];
@@ -864,7 +908,7 @@ async fn rewind_restores_files_and_conversation_and_detects_conflicts() {
     let sid = snap.meta.id.clone();
     let mut sub = rt.subscribe(&sid, None).await.unwrap();
     rt.submit(&sid, submit_req("first")).await.unwrap();
-    let _ = collect_turn(&mut sub).await;
+    let _ = collect_completed(&mut sub).await;
     rt.submit(&sid, submit_req("second")).await.unwrap();
     let (_e2, d2) = collect_turn(&mut sub).await;
     assert_eq!(d2.status, TurnStatus::Completed);
@@ -941,9 +985,9 @@ async fn rewind_restores_files_and_conversation_and_detects_conflicts() {
     let sid2 = s.meta.id.clone();
     let mut sub = rt2.subscribe(&sid2, None).await.unwrap();
     rt2.submit(&sid2, submit_req("one")).await.unwrap();
-    let _ = collect_turn(&mut sub).await;
+    let _ = collect_completed(&mut sub).await;
     rt2.submit(&sid2, submit_req("two")).await.unwrap();
-    let _ = collect_turn(&mut sub).await;
+    let _ = collect_completed(&mut sub).await;
     std::fs::write(ws2.path().join("conf.txt"), "manual edit\n").unwrap();
     let snap2 = rt2.snapshot(&sid2).await.unwrap();
     let second_user = snap2
@@ -1194,7 +1238,8 @@ async fn event_subscription_replays_after_seq_and_forks_branch() {
     let sid = snap.meta.id.clone();
     let mut sub = rt.subscribe(&sid, None).await.unwrap();
     rt.submit(&sid, submit_req("first")).await.unwrap();
-    let (events, _) = collect_turn(&mut sub).await;
+    let (events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{done:?}");
     let last_seq = events.last().unwrap().seq;
     assert_eq!(rt.subscribe(&sid, None).await.unwrap().last_seq, last_seq);
 
@@ -1223,7 +1268,7 @@ async fn event_subscription_replays_after_seq_and_forks_branch() {
     assert!(live.seq > last_seq);
 
     // Fork copies the active branch into a new session with parent set.
-    let _ = collect_turn(&mut sub).await;
+    let _ = collect_completed(&mut sub).await;
     let forked = rt.fork_session(&sid).await.unwrap();
     assert_ne!(forked.meta.id, sid);
     assert_eq!(forked.meta.parent, Some(sid.clone()));
@@ -1400,7 +1445,7 @@ async fn tool_output_secrets_are_redacted_everywhere_and_audited() {
     let raw_session = std::fs::read_to_string(
         ws.path()
             .join(".ris-data/sessions")
-            .join(&sid.0)
+            .join(sid.as_str())
             .join("session.jsonl"),
     )
     .unwrap();
@@ -1417,4 +1462,845 @@ async fn tool_output_secrets_are_redacted_everywhere_and_audited() {
     assert!(audit_text.contains("tool_call"), "{audit_text}");
     let verified = ris_core::audit::verify_file(&audit_path).unwrap();
     assert!(verified.entries >= 2);
+}
+
+#[tokio::test]
+async fn shared_data_dir_enforces_workspace_isolation_and_symlink_checks() {
+    let shared_data = tempfile::tempdir().unwrap();
+    let ws_a = tempfile::tempdir().unwrap();
+    let ws_b = tempfile::tempdir().unwrap();
+
+    let make_rt = |ws: &std::path::Path, scripts: Vec<ScriptedTurn>| {
+        let ws = ws.to_path_buf();
+        let data = shared_data.path().to_path_buf();
+        async move {
+            let (rt, _) = setup_with_models(
+                &ws,
+                scripts,
+                vec![ModelInfo::simple("mock", 128_000)],
+                |cfg| {
+                    cfg.paths.data_dir = data;
+                    cfg.permissions.mode = PermissionMode::Yolo;
+                },
+            )
+            .await;
+            rt
+        }
+    };
+
+    let rt_a = make_rt(ws_a.path(), vec![ScriptedTurn::text("hello from A")]).await;
+    let rt_b = make_rt(ws_b.path(), vec![ScriptedTurn::text("hello from B")]).await;
+
+    let sub_a = ws_a.path().join("sub");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    let snap_a = rt_a
+        .create_session(CreateSessionRequest {
+            cwd: Some(sub_a.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid_a = snap_a.meta.id.clone();
+
+    // Workspace B cannot list, view, submit, fork, or delete workspace A's session.
+    let list_b = rt_b.list_sessions().await.unwrap();
+    assert!(
+        list_b.is_empty(),
+        "workspace B must not list workspace A sessions: {list_b:?}"
+    );
+    assert!(rt_b.snapshot(&sid_a).await.is_err());
+    assert!(
+        rt_b.submit(
+            &sid_a,
+            SubmitRequest {
+                text: "cross".into(),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert!(rt_b.fork_session(&sid_a).await.is_err());
+    assert!(rt_b.delete_session(&sid_a).await.is_err());
+
+    // Workspace A still sees and owns its session.
+    assert_eq!(rt_a.list_sessions().await.unwrap().len(), 1);
+    rt_a.shutdown().await;
+    rt_b.shutdown().await;
+
+    // Replacing the historical session's cwd with an escaping symlink must block loading.
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir_all(&sub_a).unwrap();
+        std::os::unix::fs::symlink(ws_b.path(), &sub_a).unwrap();
+        let rt_a2 = make_rt(ws_a.path(), vec![]).await;
+        assert!(
+            rt_a2.snapshot(&sid_a).await.is_err(),
+            "loading a session whose cwd became an escaping symlink must fail"
+        );
+        assert!(rt_a2.list_sessions().await.unwrap().is_empty());
+        rt_a2.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn rewind_to_empty_survives_restart_and_continues_from_no_parent() {
+    let ws = tempfile::tempdir().unwrap();
+    let (rt, _mock) = setup(ws.path(), vec![ScriptedTurn::text("hello")]).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("first")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let first_user = snap
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::UserMessage { text, .. } if text == "first"))
+        .unwrap();
+    let after = rt
+        .rewind(&sid, EntryId::from(first_user.id.0.clone()))
+        .await
+        .unwrap();
+    assert!(after.items.is_empty(), "{:?}", after.items);
+    assert_eq!(after.meta.leaf, None);
+    assert!(after.meta.leaf_authoritative);
+    rt.shutdown().await;
+
+    // Restart: the empty branch is preserved, not repointed at the old log tail.
+    let (rt2, mock2) = setup(ws.path(), vec![ScriptedTurn::text("fresh answer")]).await;
+    let reloaded = rt2.snapshot(&sid).await.unwrap();
+    assert!(reloaded.items.is_empty());
+    assert_eq!(reloaded.meta.leaf, None);
+    let mut sub2 = rt2.subscribe(&sid, Some(reloaded.last_seq)).await.unwrap();
+    rt2.submit(&sid, submit_req("fresh")).await.unwrap();
+    let (_events, done) = collect_turn(&mut sub2).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    let final_snap = rt2.snapshot(&sid).await.unwrap();
+    assert!(
+        final_snap
+            .items
+            .iter()
+            .all(|i| !matches!(&i.kind, ItemKind::UserMessage { text, .. } if text == "first"))
+    );
+    // The first request after restart only sees the new user message.
+    let req = mock2.requests().first().cloned().unwrap();
+    assert_eq!(req.messages.len(), 1);
+    assert_eq!(req.messages[0].text_content(), "fresh");
+    // Persisted log confirms the new root entry has no parent.
+    let jsonl = std::fs::read_to_string(
+        ws.path()
+            .join(".ris-data")
+            .join("sessions")
+            .join(sid.as_str())
+            .join("session.jsonl"),
+    )
+    .unwrap();
+    let last_line = jsonl
+        .lines()
+        .rev()
+        .find(|l| l.contains("user_message"))
+        .unwrap();
+    let entry: SessionEntry = serde_json::from_str(last_line).unwrap();
+    assert_eq!(entry.parent_id, None);
+}
+
+#[tokio::test]
+async fn rewind_restores_each_version_of_repeatedly_edited_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut scripts = Vec::new();
+    for (old, new) in [("A", "B"), ("B", "C"), ("C", "D")] {
+        scripts.push(
+            ScriptedTurn::new()
+                .with_tool(
+                    "write",
+                    json!({"path": "versions.txt", "content": format!("{old}\n")}),
+                )
+                .with_stop(StopReason::ToolUse),
+        );
+        scripts.push(ScriptedTurn::text(format!("wrote {old}")));
+        scripts.push(
+            ScriptedTurn::new()
+                .with_tool(
+                    "edit",
+                    json!({"path": "versions.txt", "old_text": old, "new_text": new}),
+                )
+                .with_stop(StopReason::ToolUse),
+        );
+        scripts.push(ScriptedTurn::text(format!("edited to {new}")));
+    }
+    let (rt, _) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::AcceptEdits).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    for i in 0..6 {
+        rt.submit(&sid, submit_req(&format!("step {i}")))
+            .await
+            .unwrap();
+        let (_e, done) = collect_turn(&mut sub).await;
+        assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    }
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("versions.txt")).unwrap(),
+        "D\n"
+    );
+    // Rewind through the changes in reverse: D -> C -> B -> A -> absent.
+    let targets = [
+        ("step 5", "C\n"),
+        ("step 3", "B\n"),
+        ("step 1", "A\n"),
+        ("step 0", ""),
+    ];
+    let mut current = rt.snapshot(&sid).await.unwrap();
+    for (text, want) in targets {
+        let user = current
+            .items
+            .iter()
+            .find(|i| matches!(&i.kind, ItemKind::UserMessage { text: t, .. } if t == text))
+            .unwrap_or_else(|| panic!("missing user item {text}"));
+        current = rt
+            .rewind(&sid, EntryId::from(user.id.0.clone()))
+            .await
+            .unwrap();
+        let got = std::fs::read_to_string(ws.path().join("versions.txt")).unwrap_or_default();
+        assert_eq!(got, want, "after rewinding to {text}");
+    }
+    assert!(current.items.is_empty());
+}
+
+#[tokio::test]
+async fn fork_copies_blobs_so_child_rewinds_after_parent_deletion() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("write", json!({"path": "doc.txt", "content": "v1\n"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("wrote v1"),
+        ScriptedTurn::new()
+            .with_tool(
+                "edit",
+                json!({"path": "doc.txt", "old_text": "v1", "new_text": "v2"}),
+            )
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("edited to v2"),
+    ];
+    let (rt, _) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::AcceptEdits).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("write")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+    rt.submit(&sid, submit_req("edit")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("doc.txt")).unwrap(),
+        "v2\n"
+    );
+
+    let child = rt.fork_session(&sid).await.unwrap();
+    let child_id = child.meta.id.clone();
+    assert_eq!(child.meta.parent, Some(sid.clone()));
+    rt.delete_session(&sid).await.unwrap();
+    assert!(rt.snapshot(&sid).await.is_err());
+    rt.shutdown().await;
+
+    let (rt2, _) = setup(ws.path(), vec![]).await;
+    let loaded = rt2.snapshot(&child_id).await.unwrap();
+    let second_user = loaded
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::UserMessage { text, .. } if text == "edit"))
+        .expect("child history contains second user message");
+    let rewound = rt2
+        .rewind(&child_id, EntryId::from(second_user.id.0.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("doc.txt")).unwrap(),
+        "v1\n",
+        "child fork must retain blobs for rewind after parent deletion"
+    );
+    assert!(
+        !rewound
+            .items
+            .iter()
+            .any(|i| matches!(&i.kind, ItemKind::UserMessage { text, .. } if text == "edit"))
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_rejects_symlinked_directory_and_preserves_external_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("write", json!({"path": "sub/file.txt", "content": "v1\n"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("v1"),
+        ScriptedTurn::new()
+            .with_tool(
+                "edit",
+                json!({"path": "sub/file.txt", "old_text": "v1", "new_text": "v2"}),
+            )
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("v2"),
+    ];
+    let (rt, _) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::AcceptEdits).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("write")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+    rt.submit(&sid, submit_req("edit")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+
+    // Replace the intermediate directory with a symlink escaping the workspace.
+    std::fs::remove_dir_all(ws.path().join("sub")).unwrap();
+    let target = outside.path().join("file.txt");
+    std::fs::write(&target, "v2\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before = std::fs::metadata(&target).unwrap();
+    let mtime_before = (before.mtime(), before.mtime_nsec());
+    let sentinel = outside.path().join("sentinel.txt");
+    std::fs::write(&sentinel, "untouched").unwrap();
+    let sentinel_before = std::fs::metadata(&sentinel).unwrap();
+    std::os::unix::fs::symlink(outside.path(), ws.path().join("sub")).unwrap();
+
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let second_user = snap
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::UserMessage { text, .. } if text == "edit"))
+        .unwrap();
+    let err = rt
+        .rewind(&sid, EntryId::from(second_user.id.0.clone()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Conflict(_)), "got {err:?}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v2\n");
+    let after = std::fs::metadata(&target).unwrap();
+    assert_eq!(after.permissions().mode(), before.permissions().mode());
+    assert_eq!((after.mtime(), after.mtime_nsec()), mtime_before);
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+    let sentinel_after = std::fs::metadata(&sentinel).unwrap();
+    assert_eq!(
+        (sentinel_after.mtime(), sentinel_after.mtime_nsec()),
+        (sentinel_before.mtime(), sentinel_before.mtime_nsec())
+    );
+    // History was not advanced by the rejected rewind.
+    assert_eq!(rt.snapshot(&sid).await.unwrap().meta.leaf, snap.meta.leaf);
+}
+
+struct FaultyStore {
+    inner: ris_store::JsonlStore,
+    fail_append: std::sync::atomic::AtomicBool,
+    fail_meta: std::sync::atomic::AtomicBool,
+}
+
+impl FaultyStore {
+    fn new(root: std::path::PathBuf) -> Self {
+        Self {
+            inner: ris_store::JsonlStore::new(root),
+            fail_append: std::sync::atomic::AtomicBool::new(false),
+            fail_meta: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionStore for FaultyStore {
+    async fn create(&self, meta: SessionMeta) -> Result<(), ris_store::StoreError> {
+        self.inner.create(meta).await
+    }
+    async fn load(
+        &self,
+        id: &SessionId,
+    ) -> Result<ris_store::LoadedSession, ris_store::StoreError> {
+        self.inner.load(id).await
+    }
+    async fn list(&self) -> Result<Vec<SessionSummary>, ris_store::StoreError> {
+        self.inner.list().await
+    }
+    async fn append_entry(
+        &self,
+        id: &SessionId,
+        entry: SessionEntry,
+        meta: &SessionMeta,
+    ) -> Result<(), ris_store::StoreError> {
+        if self.fail_append.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ris_store::StoreError::Io("injected disk full".into()));
+        }
+        self.inner.append_entry(id, entry, meta).await
+    }
+    async fn update_meta(&self, meta: &SessionMeta) -> Result<(), ris_store::StoreError> {
+        if self.fail_meta.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ris_store::StoreError::Io(
+                "injected metadata failure".into(),
+            ));
+        }
+        self.inner.update_meta(meta).await
+    }
+    async fn delete(&self, id: &SessionId) -> Result<(), ris_store::StoreError> {
+        self.inner.delete(id).await
+    }
+    async fn put_blob(
+        &self,
+        id: &SessionId,
+        hash: &str,
+        data: &[u8],
+    ) -> Result<(), ris_store::StoreError> {
+        self.inner.put_blob(id, hash, data).await
+    }
+    async fn get_blob(
+        &self,
+        id: &SessionId,
+        hash: &str,
+    ) -> Result<Option<Vec<u8>>, ris_store::StoreError> {
+        self.inner.get_blob(id, hash).await
+    }
+    async fn write_spill(
+        &self,
+        id: &SessionId,
+        name: &str,
+        data: &[u8],
+    ) -> Result<std::path::PathBuf, ris_store::StoreError> {
+        self.inner.write_spill(id, name, data).await
+    }
+}
+
+async fn build_config(ws: &Path, tweak: impl FnOnce(&mut RuntimeConfig)) -> RuntimeConfig {
+    let no_cfg = ws.join("no-such-config.toml");
+    let mut cfg = RuntimeConfig::load(
+        ws,
+        &CliOverrides {
+            provider: Some("mock".into()),
+            model: Some("mock".into()),
+            data_dir: Some(ws.join(".ris-data").display().to_string()),
+            config_file: Some(no_cfg.display().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.agent.max_steps = 16;
+    tweak(&mut cfg);
+    cfg
+}
+
+#[tokio::test]
+async fn persistence_failure_does_not_publish_false_success_or_advance_snapshot() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![ScriptedTurn::text("hello")]);
+    let store = Arc::new(FaultyStore::new(data.clone()));
+    store
+        .fail_append
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let rt = AgentRuntime::new_with_store(cfg, vec![mock.clone()], store.clone())
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("hi")).await.unwrap();
+    let (events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Failed, "{done:?}");
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("persistence"),
+        "{done:?}"
+    );
+    // No false Completed item success was published.
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::Notice {
+            level: NoticeLevel::Error,
+            ..
+        }
+    )));
+    for ev in &events {
+        if let EventPayload::ItemCompleted { item } = &ev.payload {
+            assert_ne!(item.status, ItemStatus::Completed, "{item:?}");
+        }
+    }
+    let snap = rt.snapshot(&sid).await.unwrap();
+    assert_eq!(snap.meta.leaf, None);
+    assert!(snap.items.iter().all(|i| i.status != ItemStatus::Completed));
+    assert!(
+        mock.requests().is_empty(),
+        "inference must not start after failed persistence"
+    );
+    rt.shutdown().await;
+
+    // Restart with a healthy store: disk matches the non-advanced snapshot.
+    let cfg2 = build_config(ws.path(), |_| {}).await;
+    let rt2 = AgentRuntime::new_with_providers(cfg2, vec![])
+        .await
+        .unwrap();
+    let reloaded = rt2.snapshot(&sid).await.unwrap();
+    assert!(reloaded.items.is_empty());
+    assert_eq!(reloaded.meta.leaf, None);
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn metadata_failure_keeps_old_mode_and_blocks_further_mutation() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let store = Arc::new(FaultyStore::new(data.clone()));
+    let rt = AgentRuntime::new_with_store(cfg, vec![], store.clone())
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    store
+        .fail_meta
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = rt.set_mode(&sid, PermissionMode::Plan).await.unwrap_err();
+    assert!(
+        err.to_string().contains("metadata") || err.to_string().contains("injected"),
+        "{err}"
+    );
+    let snap2 = rt.snapshot(&sid).await.unwrap();
+    assert_eq!(snap2.meta.mode, PermissionMode::Default);
+    // No ModeChanged event was published.
+    while let Some(ev) = sub.next_replay() {
+        assert!(!matches!(ev.payload, EventPayload::ModeChanged { .. }));
+    }
+    // A subsequent metadata mutation is rejected because persistence is paused.
+    let err = rt.set_mode(&sid, PermissionMode::Yolo).await.unwrap_err();
+    assert!(err.to_string().contains("persistence"), "{err}");
+    rt.shutdown().await;
+
+    // Restart with a healthy store sees the original mode.
+    let cfg2 = build_config(ws.path(), |_| {}).await;
+    let rt2 = AgentRuntime::new_with_providers(cfg2, vec![])
+        .await
+        .unwrap();
+    let reloaded = rt2.snapshot(&sid).await.unwrap();
+    assert_eq!(reloaded.meta.mode, PermissionMode::Default);
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_capacity_is_reserved_atomically_and_released() {
+    let ws = tempfile::tempdir().unwrap();
+    let (rt, _) = setup_with_models(
+        ws.path(),
+        vec![],
+        vec![ModelInfo::simple("mock", 128_000)],
+        |cfg| cfg.server.max_sessions = 2,
+    )
+    .await;
+    let futs = (0..20).map(|_| {
+        let rt = rt.clone();
+        async move {
+            rt.create_session(CreateSessionRequest {
+                mode: Some(PermissionMode::Default),
+                ..Default::default()
+            })
+            .await
+        }
+    });
+    let results = futures::future::join_all(futs).await;
+    let ok: Vec<SessionSnapshot> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().cloned())
+        .collect();
+    let busy = results
+        .iter()
+        .filter(|r| matches!(r, Err(RuntimeError::Busy(_))))
+        .count();
+    assert_eq!(
+        ok.len(),
+        2,
+        "peak active sessions must not exceed the limit"
+    );
+    assert_eq!(busy, 18);
+    let ids: Vec<SessionId> = ok.iter().map(|s| s.meta.id.clone()).collect();
+    // Fork needs a new slot and is rejected while at capacity.
+    assert!(matches!(
+        rt.fork_session(&ids[0]).await,
+        Err(RuntimeError::Busy(_))
+    ));
+    // Deleting one session releases its slot for a new create or fork.
+    rt.delete_session(&ids[0]).await.unwrap();
+    let created = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let ids2 = [ids[1].clone(), created.meta.id.clone()];
+    rt.shutdown().await;
+
+    // Loading is capacity-limited too, and a failed load releases its permit.
+    let cfg = build_config(ws.path(), |cfg| cfg.server.max_sessions = 1).await;
+    let rt2 = AgentRuntime::new_with_providers(cfg, vec![]).await.unwrap();
+    let missing = SessionId::parse("sess_missing_000").unwrap();
+    assert!(matches!(
+        rt2.load_session(&missing).await,
+        Err(RuntimeError::NotFound(_)) | Err(RuntimeError::Storage(_))
+    ));
+    let first = rt2.load_session(&ids2[0]).await.unwrap();
+    assert_eq!(first.id, ids2[0]);
+    assert!(matches!(
+        rt2.load_session(&ids2[1]).await,
+        Err(RuntimeError::Busy(_))
+    ));
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_load_and_delete_keep_one_lifecycle_per_session() {
+    let ws = tempfile::tempdir().unwrap();
+    let (rt, _) = setup(ws.path(), vec![]).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(10));
+    let mut tasks = Vec::new();
+    for i in 0..10 {
+        let rt = rt.clone();
+        let sid = sid.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            if i % 2 == 0 {
+                let _ = rt.delete_session(&sid).await;
+                None
+            } else {
+                Some(rt.load_session(&sid).await.is_ok())
+            }
+        }));
+    }
+    let mut deletes = 0usize;
+    for t in tasks {
+        if t.await.unwrap().is_none() {
+            deletes += 1;
+        }
+    }
+    assert!(deletes > 0);
+    // After at least one delete succeeded, no valid handle remains.
+    assert!(matches!(
+        rt.snapshot(&sid).await,
+        Err(RuntimeError::NotFound(_)) | Err(RuntimeError::Storage(_))
+    ));
+}
+
+#[tokio::test]
+async fn invalid_or_replayed_approval_and_question_requests_are_rejected() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo ok"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+    ];
+    let (rt, _) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let other = new_session(&rt, PermissionMode::Default).await;
+    let other_id = other.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("run")).await.unwrap();
+    let (_events, req) = collect_until_approval(&mut sub).await;
+
+    // Unknown request id -> NotFound (404).
+    let unknown = RequestId::from("req_does_not_exist");
+    assert!(matches!(
+        rt.approve(&sid, unknown.clone(), ApprovalChoice::AllowOnce)
+            .await,
+        Err(RuntimeError::NotFound(_))
+    ));
+    assert!(matches!(
+        rt.answer_question(&sid, unknown, "x".into()).await,
+        Err(RuntimeError::NotFound(_))
+    ));
+    // Cross-session request id -> NotFound.
+    assert!(matches!(
+        rt.approve(&other_id, req.request_id.clone(), ApprovalChoice::AllowOnce)
+            .await,
+        Err(RuntimeError::NotFound(_))
+    ));
+    // First resolution succeeds; replay -> Conflict (409).
+    rt.approve(&sid, req.request_id.clone(), ApprovalChoice::AllowOnce)
+        .await
+        .unwrap();
+    let (_, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    assert!(matches!(
+        rt.approve(&sid, req.request_id.clone(), ApprovalChoice::AllowOnce)
+            .await,
+        Err(RuntimeError::Conflict(_))
+    ));
+    assert!(matches!(
+        rt.answer_question(&sid, req.request_id, "late".into())
+            .await,
+        Err(RuntimeError::Conflict(_)) | Err(RuntimeError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn switching_to_plan_while_waiting_for_approval_cancels_stale_approval() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo stale > stale.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo stale2 > stale.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("never runs"),
+    ];
+    let (rt, _mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("run")).await.unwrap();
+    let (_events, req) = collect_until_approval(&mut sub).await;
+    rt.set_mode(&sid, PermissionMode::Plan).await.unwrap();
+    // The pending request was invalidated and can no longer be resolved.
+    let err = rt
+        .approve(&sid, req.request_id.clone(), ApprovalChoice::AllowOnce)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Conflict(_)), "got {err:?}");
+    let (events, done) = collect_turn(&mut sub).await;
+    assert!(!ws.path().join("stale.txt").exists());
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.payload,
+            EventPayload::ApprovalResolved {
+                cancelled: true,
+                ..
+            }
+        )),
+        "pending approval should be resolved as cancelled"
+    );
+    assert!(!events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::ApprovalResolved {
+            cancelled: false,
+            ..
+        }
+    )));
+    assert_ne!(done.status, TurnStatus::Completed);
+    assert_eq!(
+        rt.snapshot(&sid).await.unwrap().meta.mode,
+        PermissionMode::Plan
+    );
+}
+
+#[tokio::test]
+async fn switching_to_plan_between_tools_in_one_batch_blocks_the_rest() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "sleep 0.4; echo one > one.txt"}))
+            .with_tool("shell", json!({"command": "echo two > two.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+    ];
+    let (rt, _mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Yolo).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("run two")).await.unwrap();
+    let rt2 = rt.clone();
+    let sid2 = sid.clone();
+    let switcher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        rt2.set_mode(&sid2, PermissionMode::Plan).await.unwrap();
+    });
+    let (_events, done) = collect_turn(&mut sub).await;
+    switcher.await.unwrap();
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("one.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(
+        !ws.path().join("two.txt").exists(),
+        "a tool after the downgrade must not start"
+    );
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let calls = tool_calls(&snap);
+    assert_eq!(calls[0].status, ItemStatus::Completed);
+    assert_eq!(calls[1].status, ItemStatus::Denied);
+    assert!(
+        matches!(
+            &calls[1].kind,
+            ItemKind::ToolCall { output, .. }
+                if output.as_deref().unwrap_or("").contains("plan_boundary")
+        ),
+        "{:?}",
+        calls[1]
+    );
+}
+
+#[tokio::test]
+async fn switching_to_plan_during_inference_blocks_the_resulting_tool_call() {
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn {
+            items: vec![
+                ScriptItem::Delay(350),
+                ScriptItem::ToolCall {
+                    name: "write".into(),
+                    arguments: json!({"path": "late.txt", "content": "late"}),
+                },
+            ],
+            stop_reason: Some(StopReason::ToolUse),
+            start_error: None,
+            usage: None,
+        },
+        ScriptedTurn::text("done"),
+    ]);
+    let rt = AgentRuntime::new_with_providers(cfg, vec![mock])
+        .await
+        .unwrap();
+    let snap = new_session(&rt, PermissionMode::AcceptEdits).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("write late")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    rt.set_mode(&sid, PermissionMode::Plan).await.unwrap();
+    let (_events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    assert!(!ws.path().join("late.txt").exists());
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let call = tool_calls(&snap)[0];
+    assert_eq!(call.status, ItemStatus::Denied);
+    assert!(matches!(
+        &call.kind,
+        ItemKind::ToolCall { output, .. }
+            if output.as_deref().unwrap_or("").contains("plan_boundary")
+    ));
 }

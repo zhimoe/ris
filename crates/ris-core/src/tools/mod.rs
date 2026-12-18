@@ -228,13 +228,3 @@ pub fn head_tail_bytes(text: &str, budget: usize) -> (String, usize) {
         omitted,
     )
 }
-
-pub fn human_bytes(n: usize) -> String {
-    if n < 1024 {
-        format!("{n} B")
-    } else if n < 1024 * 1024 {
-        format!("{:.1} KB", n as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
-    }
-}

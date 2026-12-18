@@ -10,13 +10,13 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 /// TUI host backed by a remote Ris server (HTTP + SSE).
-pub struct RemoteHost {
+pub(crate) struct RemoteHost {
     client: Arc<RisClient>,
     subs: Mutex<HashMap<SessionId, CancellationToken>>,
 }
 
 impl RemoteHost {
-    pub fn new(client: Arc<RisClient>) -> Self {
+    pub(crate) fn new(client: Arc<RisClient>) -> Self {
         Self {
             client,
             subs: Mutex::new(HashMap::new()),

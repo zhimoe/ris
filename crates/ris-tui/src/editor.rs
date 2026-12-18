@@ -344,17 +344,6 @@ fn normalize_paste(input: &str) -> String {
     out
 }
 
-/// Visual layout for rendering the editor: hard-wrapped lines (by display
-/// width) and the cursor position as (row index, column in cells).
-pub fn layout_editor(text: &str, width: usize) -> (Vec<String>, (usize, usize)) {
-    let _width = width.max(1);
-    let lines: Vec<String> = Vec::new();
-    let cursor_pos = (0usize, 0usize);
-    // We need byte cursor, so callers use `layout_editor_with_cursor`.
-    let _ = text;
-    (lines, cursor_pos)
-}
-
 /// Layout with cursor at a byte index.
 pub fn layout_editor_with_cursor(
     text: &str,

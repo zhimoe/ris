@@ -376,15 +376,6 @@ pub fn progress_bar(percent: u8, width: usize) -> String {
     s
 }
 
-/// Simple styled-char helpers used by the markdown renderer.
-pub fn styled_chars(text: &str, style: Style) -> Vec<(char, Style)> {
-    text.chars().map(|c| (c, style)).collect()
-}
-
-pub fn push_fg(style: Style, color: ratatui::style::Color) -> Style {
-    style.fg(color)
-}
-
 pub fn add_modifier(style: Style, m: Modifier) -> Style {
     style.add_modifier(m)
 }

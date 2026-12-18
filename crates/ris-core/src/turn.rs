@@ -136,6 +136,15 @@ fn backoff_delay(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
     Duration::from_millis(base.min(2_000))
 }
 
+/// Sleep for `delay`, returning true early if the turn was cancelled.
+async fn sleep_or_cancel(control: &TurnControl, delay: Duration) -> bool {
+    tokio::select! {
+        biased;
+        _ = control.cancel.cancelled() => true,
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main turn entry point
 // ---------------------------------------------------------------------------
@@ -225,9 +234,26 @@ async fn run_turn_inner(
                 final_text,
             );
         }
+        if let Some(err) = shared.persist_failure() {
+            let msg =
+                format!("Persistence failed: {err}. Restart or repair storage before continuing.");
+            return build_report(
+                &shared,
+                TurnStatus::Failed,
+                total_usage,
+                cost_usd,
+                Some(msg),
+                final_text,
+            );
+        }
 
-        // Inject any pending steering at this step boundary.
-        let steers = shared.take_steering(&control.steering);
+        // Inject pending steering only between model calls, never before the
+        // first inference of a turn.
+        let steers = if step_no > 0 {
+            shared.take_steering(&control.steering)
+        } else {
+            Vec::new()
+        };
         for q in steers {
             let item = emit_user_item(&shared, &turn_id, q.text, q.images).await;
             shared.emit(
@@ -557,10 +583,22 @@ async fn run_turn_inner(
                 "running {} tool call(s)",
                 outcome.tool_calls.len()
             ));
-            let batch =
-                execute_tool_batch(&shared, &control, prepared.meta.mode, outcome.tool_calls).await;
+            let batch = execute_tool_batch(&shared, &control, outcome.tool_calls).await;
             extra_sections.extend(batch.hook_contexts);
             step_no += 1;
+            if let Some(err) = shared.persist_failure() {
+                let msg = format!(
+                    "Persistence failed: {err}. Restart or repair storage before continuing."
+                );
+                return build_report(
+                    &shared,
+                    TurnStatus::Failed,
+                    total_usage,
+                    cost_usd,
+                    Some(msg),
+                    final_text,
+                );
+            }
             if batch.cancelled || control.cancel.is_cancelled() {
                 return build_report(
                     &shared,
@@ -637,8 +675,6 @@ struct InferredToolCall {
     id: CallId,
     name: String,
     arguments: Value,
-    #[allow(dead_code)]
-    raw_arguments: String,
 }
 
 enum InferStatus {
@@ -681,7 +717,6 @@ impl InferenceOutcome {
 struct ToolAcc {
     id: String,
     name: String,
-    raw: String,
     arguments: Option<Value>,
     completed: bool,
 }
@@ -730,7 +765,9 @@ async fn infer_step(
                             ),
                         },
                     );
-                    tokio::time::sleep(backoff_delay(attempt, e.retry_after_ms())).await;
+                    if sleep_or_cancel(control, backoff_delay(attempt, e.retry_after_ms())).await {
+                        return InferenceOutcome::cancelled(Usage::default(), String::new(), None);
+                    }
                     continue;
                 }
                 return InferenceOutcome::error(e.to_string(), Usage::default(), String::new());
@@ -865,8 +902,9 @@ async fn infer_step(
                             acc.name = name;
                         }
                     }
-                    StreamEvent::ToolCallDelta { index, delta } => {
-                        tool_acc.entry(index).or_default().raw.push_str(&delta);
+                    StreamEvent::ToolCallDelta { .. } => {
+                        // Arguments are finalized by ToolCallCompleted; deltas
+                        // are progress-only and not retained after parsing.
                     }
                     StreamEvent::ToolCallCompleted {
                         index,
@@ -929,7 +967,9 @@ async fn infer_step(
                         ),
                     },
                 );
-                tokio::time::sleep(backoff_delay(attempt, e.retry_after_ms())).await;
+                if sleep_or_cancel(control, backoff_delay(attempt, e.retry_after_ms())).await {
+                    return InferenceOutcome::cancelled(usage, text, stop_reason);
+                }
                 continue;
             }
             return InferenceOutcome::error(e.to_string(), usage, text);
@@ -940,7 +980,9 @@ async fn infer_step(
                         level: NoticeLevel::Warn,
                         message: format!("provider stream ended early; retrying (attempt {}/{MAX_INFER_ATTEMPTS})", attempt + 1),
                     });
-                tokio::time::sleep(backoff_delay(attempt, None)).await;
+                if sleep_or_cancel(control, backoff_delay(attempt, None)).await {
+                    return InferenceOutcome::cancelled(usage, text, stop_reason);
+                }
                 continue;
             }
             return InferenceOutcome::error("provider stream ended before completion", usage, text);
@@ -961,7 +1003,6 @@ async fn infer_step(
                     id: CallId::from(id),
                     name: acc.name,
                     arguments: acc.arguments.unwrap_or(Value::Null),
-                    raw_arguments: acc.raw,
                 })
             })
             .collect();
@@ -1231,14 +1272,41 @@ async fn finalize_tool_item(
     let _ = shared.finish_item(item).await;
 }
 
+fn policy_denied_message(decision: &crate::policy::PolicyDecision) -> String {
+    let p = &decision.provenance;
+    format!(
+        "Denied by policy ({}): {}",
+        p.stage,
+        p.detail
+            .clone()
+            .or_else(|| p.rule.clone())
+            .unwrap_or_else(|| "not allowed".into())
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors finalize_tool_item inputs
+async fn finalize_failed_plan(
+    shared: &Arc<SharedSession>,
+    control: &TurnControl,
+    name: String,
+    args: Value,
+    item: Item,
+    status: ItemStatus,
+    msg: String,
+    hook_contexts: &mut Vec<String>,
+) {
+    let outcome = synthetic_failure(&name, status, msg);
+    let text = outcome.output.content.clone();
+    run_post_hook(shared, control, &name, &args, &text, true, hook_contexts).await;
+    finalize_tool_item(shared, item, status, outcome, 0).await;
+}
+
 async fn execute_tool_batch(
     shared: &Arc<SharedSession>,
     control: &TurnControl,
-    mode: PermissionMode,
     calls: Vec<InferredToolCall>,
 ) -> ToolBatchResult {
     let turn_id = control.turn_id.clone();
-    let engine = shared.policy.with_mode(mode);
     let mut hook_contexts: Vec<String> = Vec::new();
     let mut plans: Vec<CallPlan> = Vec::new();
 
@@ -1311,7 +1379,10 @@ async fn execute_tool_batch(
                 );
             }
             if let Some(c) = h.additional_context {
-                hook_contexts.push(format!("Hook context from pre_tool_use:\n{c}"));
+                hook_contexts.push(format!(
+                    "Hook context from pre_tool_use:
+{c}"
+                ));
             }
             if h.blocked {
                 let reason = h
@@ -1327,21 +1398,14 @@ async fn execute_tool_batch(
         }
         let tool = plan.tool.clone().unwrap();
         let descriptor = tool.permission(&plan.call.arguments);
-        let decision = engine.evaluate(&plan.call.name, &descriptor, shared.has_grant(&plan.sig));
+        let decision = shared.current_policy().evaluate(
+            &plan.call.name,
+            &descriptor,
+            shared.has_grant(&plan.sig),
+        );
         plan.descriptor = Some(descriptor);
         if matches!(decision.decision, Decision::Deny) {
-            let p = &decision.provenance;
-            plan.pre_error = Some((
-                format!(
-                    "Denied by policy ({}): {}",
-                    p.stage,
-                    p.detail
-                        .clone()
-                        .or_else(|| p.rule.clone())
-                        .unwrap_or_else(|| "not allowed".into())
-                ),
-                ItemStatus::Denied,
-            ));
+            plan.pre_error = Some((policy_denied_message(&decision), ItemStatus::Denied));
         }
         plans.push(plan);
     }
@@ -1358,11 +1422,14 @@ async fn execute_tool_batch(
             if !desc.effect.is_read_only() || !tool.concurrency_safe(&p.call.arguments) {
                 return false;
             }
-            let decision = engine.evaluate(&p.call.name, desc, shared.has_grant(&p.sig));
+            let decision =
+                shared
+                    .current_policy()
+                    .evaluate(&p.call.name, desc, shared.has_grant(&p.sig));
             matches!(decision.decision, Decision::Allow)
         });
 
-    if parallel_ok {
+    if parallel_ok && shared.persist_failure().is_none() {
         // All calls are read-only and policy-allowed: execute concurrently, then
         // finalize and persist strictly in call order.
         let futs = plans.iter().map(|p| {
@@ -1448,111 +1515,186 @@ async fn execute_tool_batch(
             finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, outcome, 0).await;
             continue;
         }
-        if let Some((msg, status)) = plan.pre_error.take() {
+        if let Some(_err) = shared.persist_failure() {
             let name = plan.call.name.clone();
             let args = plan.call.arguments.clone();
-            let outcome = synthetic_failure(&name, status, msg);
-            let text = outcome.output.content.clone();
-            run_post_hook(
+            finalize_failed_plan(
                 shared,
                 control,
-                &name,
-                &args,
-                &text,
-                true,
+                name,
+                args,
+                plan.item,
+                ItemStatus::Failed,
+                "Persistence failed; no further side effects will start. Restart or repair storage before continuing.".into(),
                 &mut hook_contexts,
             )
             .await;
-            finalize_tool_item(shared, plan.item, status, outcome, 0).await;
+            batch_cancelled = true;
+            continue;
+        }
+        if let Some((msg, status)) = plan.pre_error.take() {
+            let name = plan.call.name.clone();
+            let args = plan.call.arguments.clone();
+            finalize_failed_plan(
+                shared,
+                control,
+                name,
+                args,
+                plan.item,
+                status,
+                msg,
+                &mut hook_contexts,
+            )
+            .await;
             continue;
         }
         let tool = plan.tool.clone().unwrap();
         let descriptor = plan.descriptor.clone().unwrap();
-        // Re-evaluate at execution time so session grants added earlier in this
-        // batch are honored and policy is always the single gate.
-        let decision = engine.evaluate(&plan.call.name, &descriptor, shared.has_grant(&plan.sig));
-        let mut allowed = matches!(decision.decision, Decision::Allow);
-        if matches!(decision.decision, Decision::Deny) {
-            let p = &decision.provenance;
-            let msg = format!(
-                "Denied by policy ({}): {}",
-                p.stage,
-                p.detail
-                    .clone()
-                    .or_else(|| p.rule.clone())
-                    .unwrap_or_else(|| "not allowed".into())
-            );
-            let outcome = synthetic_failure(&plan.call.name, ItemStatus::Denied, msg);
-            let name = plan.call.name.clone();
-            let args = plan.call.arguments.clone();
-            let text = outcome.output.content.clone();
-            run_post_hook(
+        // Evaluate against the live mode at each step; session grants added
+        // earlier in this batch are honored.
+        let decision = shared.current_policy().evaluate(
+            &plan.call.name,
+            &descriptor,
+            shared.has_grant(&plan.sig),
+        );
+        let mut approved_version: Option<u64> = None;
+        match decision.decision {
+            Decision::Deny => {
+                let msg = policy_denied_message(&decision);
+                finalize_failed_plan(
+                    shared,
+                    control,
+                    plan.call.name.clone(),
+                    plan.call.arguments.clone(),
+                    plan.item,
+                    ItemStatus::Denied,
+                    msg,
+                    &mut hook_contexts,
+                )
+                .await;
+                continue;
+            }
+            Decision::Ask => {
+                let version_before = shared.policy_version();
+                let outcome = control
+                    .approvals
+                    .request(
+                        plan.call.id.clone(),
+                        &plan.call.name,
+                        plan.call.arguments.clone(),
+                        descriptor.summary.clone(),
+                        descriptor.preview.clone(),
+                        decision.provenance.clone(),
+                    )
+                    .await;
+                match outcome {
+                    ApprovalOutcome::Choice(ApprovalChoice::AllowOnce) => {
+                        approved_version = Some(version_before);
+                    }
+                    ApprovalOutcome::Choice(ApprovalChoice::AllowSession) => {
+                        shared.add_grant(plan.sig.clone());
+                        approved_version = Some(version_before);
+                    }
+                    ApprovalOutcome::Choice(ApprovalChoice::Deny) => {
+                        finalize_failed_plan(
+                            shared,
+                            control,
+                            plan.call.name.clone(),
+                            plan.call.arguments.clone(),
+                            plan.item,
+                            ItemStatus::Denied,
+                            "User denied this tool call.".to_string(),
+                            &mut hook_contexts,
+                        )
+                        .await;
+                        continue;
+                    }
+                    ApprovalOutcome::Cancelled => {
+                        batch_cancelled = true;
+                        let name = plan.call.name.clone();
+                        let msg = if control.cancel.is_cancelled() {
+                            "Tool call cancelled by user.".to_string()
+                        } else {
+                            "Approval was cancelled.".to_string()
+                        };
+                        let out = synthetic_failure(&name, ItemStatus::Cancelled, msg);
+                        finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, out, 0).await;
+                        continue;
+                    }
+                }
+            }
+            Decision::Allow => {}
+        }
+
+        // Serialize authorization and launch against mode changes. Any mode
+        // change invalidates stale approvals and is re-checked under the gate.
+        let mode_guard = shared.mode_gate.lock().await;
+        if let Some(v) = approved_version
+            && shared.policy_version() != v
+        {
+            drop(mode_guard);
+            finalize_failed_plan(
                 shared,
                 control,
-                &name,
-                &args,
-                &text,
-                true,
+                plan.call.name.clone(),
+                plan.call.arguments.clone(),
+                plan.item,
+                ItemStatus::Denied,
+                "Permission mode changed while awaiting approval; the stale approval was discarded. Re-run the request under the current mode.".to_string(),
                 &mut hook_contexts,
             )
             .await;
-            finalize_tool_item(shared, plan.item, ItemStatus::Denied, outcome, 0).await;
             continue;
         }
-        if matches!(decision.decision, Decision::Ask) {
-            let outcome = control
-                .approvals
-                .request(
-                    plan.call.id.clone(),
-                    &plan.call.name,
+        let live = shared.current_policy().evaluate(
+            &plan.call.name,
+            &descriptor,
+            shared.has_grant(&plan.sig),
+        );
+        match live.decision {
+            Decision::Deny => {
+                let msg = policy_denied_message(&live);
+                drop(mode_guard);
+                finalize_failed_plan(
+                    shared,
+                    control,
+                    plan.call.name.clone(),
                     plan.call.arguments.clone(),
-                    descriptor.summary.clone(),
-                    descriptor.preview.clone(),
-                    decision.provenance.clone(),
+                    plan.item,
+                    ItemStatus::Denied,
+                    msg,
+                    &mut hook_contexts,
                 )
                 .await;
-            match outcome {
-                ApprovalOutcome::Choice(ApprovalChoice::AllowOnce) => {
-                    allowed = true;
-                }
-                ApprovalOutcome::Choice(ApprovalChoice::AllowSession) => {
-                    shared.add_grant(plan.sig.clone());
-                    allowed = true;
-                }
-                ApprovalOutcome::Choice(ApprovalChoice::Deny) => {
-                    let msg = "User denied this tool call.".to_string();
-                    let name = plan.call.name.clone();
-                    let args = plan.call.arguments.clone();
-                    let out = synthetic_failure(&name, ItemStatus::Denied, msg);
-                    let text = out.output.content.clone();
-                    run_post_hook(
+                continue;
+            }
+            Decision::Ask => {
+                if approved_version == Some(shared.policy_version()) {
+                    // Explicitly approved under the current policy version
+                    // (AllowOnce; AllowSession added a grant so this is Allow).
+                } else {
+                    // The plan was previously authorized (or approved) but the
+                    // current live policy now requires approval; treat the plan
+                    // as stale instead of prompting or proceeding implicitly.
+                    drop(mode_guard);
+                    finalize_failed_plan(
                         shared,
                         control,
-                        &name,
-                        &args,
-                        &text,
-                        true,
+                        plan.call.name.clone(),
+                        plan.call.arguments.clone(),
+                        plan.item,
+                        ItemStatus::Denied,
+                        "Permission mode changed; the tool authorization is stale. Re-run the request to approve under the current mode.".to_string(),
                         &mut hook_contexts,
                     )
                     .await;
-                    finalize_tool_item(shared, plan.item, ItemStatus::Denied, out, 0).await;
-                    continue;
-                }
-                ApprovalOutcome::Cancelled => {
-                    batch_cancelled = true;
-                    let name = plan.call.name.clone();
-                    let msg = if control.cancel.is_cancelled() {
-                        "Tool call cancelled by user.".to_string()
-                    } else {
-                        "Approval was cancelled.".to_string()
-                    };
-                    let out = synthetic_failure(&name, ItemStatus::Cancelled, msg);
-                    finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, out, 0).await;
                     continue;
                 }
             }
+            Decision::Allow => {}
         }
-        if !allowed || control.cancel.is_cancelled() {
+        if control.cancel.is_cancelled() {
+            drop(mode_guard);
             batch_cancelled = true;
             let name = plan.call.name.clone();
             let out = synthetic_failure(
@@ -1567,6 +1709,7 @@ async fn execute_tool_batch(
         let ctx = make_tool_context(shared, control, &plan.item.id, plan.call.id.clone());
         let started = Instant::now();
         let res = tool.execute(plan.call.arguments.clone(), &ctx).await;
+        drop(mode_guard);
         let duration_ms = started.elapsed().as_millis() as u64;
         let name = plan.call.name.clone();
         let args = plan.call.arguments.clone();
@@ -1666,6 +1809,7 @@ pub async fn run_subagent(
         model: parent_meta.model.clone(),
         mode,
         leaf: None,
+        leaf_authoritative: true,
         todos: Vec::new(),
         usage: Usage::default(),
         cost_usd: 0.0,
@@ -1712,6 +1856,11 @@ pub async fn run_subagent(
         hooks: parent.hooks.clone(),
         git_branch: parent.git_branch.clone(),
         auto_deny_approvals: true,
+        mode_gate: tokio::sync::Mutex::new(()),
+        policy_version: std::sync::atomic::AtomicU64::new(0),
+        issued_approvals: std::sync::Mutex::new(std::collections::HashSet::new()),
+        issued_questions: std::sync::Mutex::new(std::collections::HashSet::new()),
+        persist_failure: std::sync::Mutex::new(None),
     });
     let child_turn_id = TurnId::new();
     let mut control = TurnControl::new(
@@ -1743,7 +1892,7 @@ pub async fn run_subagent(
         .run(
             "subagent_stop",
             &parent.session_id(),
-            json!({"subagent_session_id": meta.id.0, "description": req.description, "status": format!("{:?}", report.status)}),
+            json!({"subagent_session_id": meta.id.as_str(), "description": req.description, "status": format!("{:?}", report.status)}),
         )
         .await;
     match report.status {

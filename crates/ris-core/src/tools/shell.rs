@@ -90,7 +90,7 @@ impl Tool for ShellTool {
         req.timeout_ms = Some(timeout_ms);
         req.max_output_bytes = Some(4 * 1024 * 1024);
         req.env
-            .push(("RIS_SESSION_ID".into(), ctx.session_id.0.clone()));
+            .push(("RIS_SESSION_ID".into(), ctx.session_id.to_string()));
         req.env
             .push(("RIS_WORKSPACE".into(), ctx.workspace.display().to_string()));
 
@@ -208,7 +208,7 @@ mod tests {
         ToolContext {
             workspace: ws.to_path_buf(),
             cwd: ws.to_path_buf(),
-            session_id: SessionId::from("sess_t"),
+            session_id: SessionId::parse("sess_t").unwrap(),
             call_id: CallId::from("call_shell"),
             turn_id: TurnId::from("turn_t"),
             cancel: CancellationToken::new(),

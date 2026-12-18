@@ -23,10 +23,20 @@ use std::sync::Arc;
 pub enum StoreError {
     #[error("session not found: {0}")]
     NotFound(String),
+    #[error("invalid session id: {0}")]
+    InvalidSessionId(String),
     #[error("io error: {0}")]
     Io(String),
     #[error("serialization error: {0}")]
     Serde(String),
+    /// Structurally invalid session history (bad header/meta, duplicate entry
+    /// ids, missing parents, parent cycles, or a dangling authoritative leaf).
+    #[error("corrupt session history: {0}")]
+    Corrupt(String),
+    /// A final, incomplete JSONL record (crash during append). The history is
+    /// refused rather than silently truncated or appended to.
+    #[error("truncated session history: {0}")]
+    Truncated(String),
     #[error("store error: {0}")]
     Other(String),
 }
@@ -78,7 +88,8 @@ impl LoadedSession {
 }
 
 /// Entries on the path from the root to `leaf` (inclusive), root first.
-/// Stops on missing parents or cycles.
+/// Stops on missing parents or cycles; callers that need integrity guarantees
+/// should use [`validate_entries`] / [`reconcile_leaf`] first.
 pub fn active_path<'a>(
     entries: &'a [SessionEntry],
     leaf: Option<&ris_protocol::EntryId>,
@@ -99,6 +110,113 @@ pub fn active_path<'a>(
     }
     path.reverse();
     path
+}
+
+/// Distinct states of the persisted leaf cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeafState {
+    /// `Some(id)` (found in entries) or `None` on an explicitly authoritative
+    /// empty branch.
+    Valid(Option<ris_protocol::EntryId>),
+    /// Legacy metadata with no leaf cursor and no authoritative marker.
+    Unset,
+    /// The cursor names an entry that is not present in the log.
+    Dangling(ris_protocol::EntryId),
+}
+
+/// Classify the leaf cursor without mutating metadata.
+pub fn leaf_state(meta: &SessionMeta, entries: &[SessionEntry]) -> LeafState {
+    match &meta.leaf {
+        Some(id) if entries.iter().any(|e| &e.id == id) => LeafState::Valid(Some(id.clone())),
+        Some(id) => LeafState::Dangling(id.clone()),
+        None if meta.leaf_authoritative => LeafState::Valid(None),
+        None => LeafState::Unset,
+    }
+}
+
+/// Validate the structural integrity of a session entry log: duplicate ids,
+/// missing parents, and parent cycles are rejected.
+pub fn validate_entries(entries: &[SessionEntry]) -> Result<(), StoreError> {
+    use std::collections::HashMap;
+    let mut by_id: HashMap<&str, &SessionEntry> = HashMap::with_capacity(entries.len());
+    for (idx, entry) in entries.iter().enumerate() {
+        if by_id.insert(entry.id.0.as_str(), entry).is_some() {
+            return Err(StoreError::Corrupt(format!(
+                "duplicate entry id `{}` (record {})",
+                entry.id.0,
+                idx + 1
+            )));
+        }
+    }
+    for entry in entries {
+        if let Some(parent) = &entry.parent_id
+            && !by_id.contains_key(parent.0.as_str())
+        {
+            return Err(StoreError::Corrupt(format!(
+                "entry `{}` references missing parent `{}`",
+                entry.id.0, parent.0
+            )));
+        }
+    }
+    // Cycle detection on the parent chain (each entry has at most one parent),
+    // O(n) with three-color marking instead of walking each chain separately.
+    let mut state: HashMap<&str, u8> = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        if state.get(entry.id.0.as_str()).copied().unwrap_or(0) == 2 {
+            continue;
+        }
+        let mut path: Vec<&str> = Vec::new();
+        let mut cur = Some(entry);
+        while let Some(e) = cur {
+            let id = e.id.0.as_str();
+            match state.get(id).copied().unwrap_or(0) {
+                1 => {
+                    return Err(StoreError::Corrupt(format!(
+                        "entry parent cycle involving `{id}`"
+                    )));
+                }
+                2 => break,
+                _ => {
+                    state.insert(id, 1);
+                    path.push(id);
+                    cur = e
+                        .parent_id
+                        .as_ref()
+                        .and_then(|p| by_id.get(p.0.as_str()).copied());
+                }
+            }
+        }
+        for id in path {
+            state.insert(id, 2);
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the leaf cursor after validating entries. A dangling cursor is an
+/// error (history is corrupt, not silently repointed). Legacy metadata with no
+/// authoritative marker and a non-empty log is repaired to the last recorded
+/// entry; returns `Ok(true)` when that legacy repair occurred.
+pub fn reconcile_leaf(
+    meta: &mut SessionMeta,
+    entries: &[SessionEntry],
+) -> Result<bool, StoreError> {
+    match leaf_state(meta, entries) {
+        LeafState::Valid(_) => Ok(false),
+        LeafState::Dangling(id) => Err(StoreError::Corrupt(format!(
+            "leaf cursor `{}` does not exist in the entry log",
+            id.0
+        ))),
+        LeafState::Unset => {
+            if let Some(last) = entries.last() {
+                meta.leaf = Some(last.id.clone());
+                meta.leaf_authoritative = true;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 pub fn summarize(meta: &SessionMeta, entries: &[SessionEntry]) -> SessionSummary {
@@ -203,6 +321,7 @@ mod tests {
     use ris_protocol::*;
 
     fn meta(id: SessionId, leaf: Option<EntryId>) -> SessionMeta {
+        let leaf_authoritative = leaf.is_some();
         SessionMeta {
             id,
             title: String::new(),
@@ -214,6 +333,7 @@ mod tests {
             model: "mock".into(),
             mode: PermissionMode::Default,
             leaf,
+            leaf_authoritative,
             todos: vec![],
             usage: Usage::default(),
             cost_usd: 0.0,
@@ -303,28 +423,235 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jsonl_ignores_corrupted_trailing_line() {
+    async fn jsonl_distinguishes_truncation_corruption_and_valid_empty_leaf() {
         let root = tempfile::tempdir().unwrap();
         let store = JsonlStore::new(root.path().to_path_buf());
         let id = SessionId::new();
         let mut m = meta(id.clone(), None);
+        m.leaf_authoritative = true;
         store.create(m.clone()).await.unwrap();
         let e = user_entry(None, "valid");
         m.leaf = Some(e.id.clone());
-        store.append_entry(&id, e, &m).await.unwrap();
-        // Simulate a crash mid-write.
+        store.append_entry(&id, e.clone(), &m).await.unwrap();
         let file = root
             .path()
             .join("sessions")
             .join(id.as_str())
             .join("session.jsonl");
+
+        // Truncated final line (crash mid-write) is reported distinctly and
+        // appending onto it is refused.
+        let original = std::fs::read_to_string(&file).unwrap();
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&file)
             .unwrap();
-        writeln!(f, "{{\"id\":\"ent_broken\",\"type\":\"item\",\"item\":{{").unwrap();
+        write!(f, "{{\"id\":\"ent_broken\",\"type\":\"item\",\"item\":{{").unwrap();
+        drop(f);
+        assert!(matches!(
+            store.load(&id).await,
+            Err(StoreError::Truncated(_))
+        ));
+        let e2 = user_entry(Some(e.id.clone()), "next");
+        assert!(matches!(
+            store.append_entry(&id, e2, &m).await,
+            Err(StoreError::Truncated(_))
+        ));
+        // Restore, then inject a corrupt middle line followed by a valid line.
+        std::fs::write(&file, &original).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "not json").unwrap();
+        let e3 = user_entry(Some(e.id.clone()), "after");
+        writeln!(f, "{}", serde_json::to_string(&e3).unwrap()).unwrap();
+        drop(f);
+        assert!(matches!(store.load(&id).await, Err(StoreError::Corrupt(_))));
+        assert!(matches!(
+            store.append_entry(&id, e3, &m).await,
+            Err(StoreError::Corrupt(_))
+        ));
+
+        // Duplicate entry id and missing parent are structural corruption.
+        std::fs::write(&file, &original).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+        drop(f);
+        assert!(matches!(store.load(&id).await, Err(StoreError::Corrupt(_))));
+
+        let mut bad_parent = e.clone();
+        bad_parent.id = EntryId::new();
+        bad_parent.parent_id = Some(EntryId::new());
+        std::fs::write(&file, &original).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{}", serde_json::to_string(&bad_parent).unwrap()).unwrap();
+        drop(f);
+        assert!(matches!(store.load(&id).await, Err(StoreError::Corrupt(_))));
+
+        // Cycle: a -> b -> a.
+        let a = user_entry(None, "a");
+        let mut b = user_entry(Some(a.id.clone()), "b");
+        let mut a_cyclic = a.clone();
+        a_cyclic.parent_id = Some(b.id.clone());
+        b.parent_id = Some(a.id.clone());
+        std::fs::write(&file, &original).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{}", serde_json::to_string(&a_cyclic).unwrap()).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&b).unwrap()).unwrap();
+        drop(f);
+        assert!(matches!(store.load(&id).await, Err(StoreError::Corrupt(_))));
+
+        // Valid explicit empty leaf survives a reload (rewound-to-empty branch).
+        std::fs::write(&file, &original).unwrap();
+        let mut empty = m.clone();
+        empty.leaf = None;
+        empty.leaf_authoritative = true;
+        store.update_meta(&empty).await.unwrap();
         let loaded = store.load(&id).await.unwrap();
         assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.meta.leaf, None);
+        assert!(loaded.meta.leaf_authoritative);
+        assert!(loaded.active_path().is_empty());
+
+        // Dangling authoritative cursor is corruption, not silently repointed.
+        let mut dangling = empty;
+        dangling.leaf = Some(EntryId::new());
+        store.update_meta(&dangling).await.unwrap();
+        assert!(matches!(store.load(&id).await, Err(StoreError::Corrupt(_))));
+
+        // Legacy metadata without an authoritative marker is repaired to the last entry.
+        std::fs::write(&file, &original).unwrap();
+        let mut legacy = m.clone();
+        legacy.leaf = None;
+        legacy.leaf_authoritative = false;
+        store.update_meta(&legacy).await.unwrap();
+        let loaded = store.load(&id).await.unwrap();
+        assert_eq!(loaded.meta.leaf, Some(e.id.clone()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jsonl_permission_error_is_io_not_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(root.path().to_path_buf());
+        let id = SessionId::new();
+        let m = meta(id.clone(), None);
+        store.create(m.clone()).await.unwrap();
+        let file = root
+            .path()
+            .join("sessions")
+            .join(id.as_str())
+            .join("session.jsonl");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = store.load(&id).await;
+        // Restore permissions before asserting so the tempdir can be cleaned up.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(res, Err(StoreError::Io(_))), "{res:?}");
+    }
+
+    #[tokio::test]
+    async fn jsonl_rejects_symlink_and_non_session_dir_on_delete() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("sentinel.txt");
+        std::fs::write(&sentinel, "do-not-delete").unwrap();
+
+        let store = JsonlStore::new(root.path().to_path_buf());
+        let sessions_dir = root.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        // Non-session directory lacking session.jsonl and meta.json
+        let bogus_id = SessionId::parse("sess_not_a_session").unwrap();
+        let bogus_dir = sessions_dir.join(bogus_id.as_str());
+        std::fs::create_dir_all(&bogus_dir).unwrap();
+        std::fs::write(bogus_dir.join("keep.txt"), "keep").unwrap();
+        assert!(matches!(
+            store.delete(&bogus_id).await,
+            Err(StoreError::InvalidSessionId(_))
+        ));
+        assert!(bogus_dir.join("keep.txt").is_file());
+
+        // Symlinked session dir pointing outside the store root
+        #[cfg(unix)]
+        {
+            let link_id = SessionId::parse("sess_symlink_escape").unwrap();
+            let link_path = sessions_dir.join(link_id.as_str());
+            std::os::unix::fs::symlink(outside.path(), &link_path).unwrap();
+            assert!(matches!(
+                store.load(&link_id).await,
+                Err(StoreError::InvalidSessionId(_))
+            ));
+            assert!(matches!(
+                store.delete(&link_id).await,
+                Err(StoreError::InvalidSessionId(_))
+            ));
+            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do-not-delete");
+        }
+    }
+
+    #[tokio::test]
+    async fn jsonl_storage_io_does_not_block_async_heartbeat() {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(root.path().to_path_buf());
+        let id = SessionId::new();
+        let m = meta(id.clone(), None);
+        store.create(m.clone()).await.unwrap();
+        let dir = root.path().join("sessions").join(id.as_str());
+        let mut body = String::new();
+        let header = serde_json::to_string(&SessionHeader::new(m)).unwrap();
+        body.push_str(&header);
+        body.push('\n');
+        let mut parent: Option<EntryId> = None;
+        for i in 0..6000 {
+            let e = user_entry(
+                parent.clone(),
+                &format!("entry {i} payload {}", "x".repeat(80)),
+            );
+            parent = Some(e.id.clone());
+            body.push_str(&serde_json::to_string(&e).unwrap());
+            body.push('\n');
+        }
+        std::fs::write(dir.join("session.jsonl"), body).unwrap();
+        // Heartbeat task ticks on the async executor while load/list run.
+        let stats = std::sync::Arc::new(std::sync::Mutex::new((0u128, 0u64)));
+        let stats2 = stats.clone();
+        let hb = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(2));
+            let mut last = Instant::now();
+            loop {
+                interval.tick().await;
+                let gap = last.elapsed().as_millis();
+                last = Instant::now();
+                let mut s = stats2.lock().unwrap();
+                s.0 = s.0.max(gap);
+                s.1 += 1;
+            }
+        });
+        let loaded = store.load(&id).await.unwrap();
+        assert_eq!(loaded.entries.len(), 6000);
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        hb.abort();
+        let _ = hb.await;
+        let (max_gap, ticks) = *stats.lock().unwrap();
+        assert!(ticks > 0, "heartbeat task never ran");
+        assert!(
+            max_gap < 150,
+            "blocking storage I/O stalled async heartbeat for {max_gap}ms"
+        );
     }
 }

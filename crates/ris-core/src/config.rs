@@ -44,6 +44,84 @@ pub struct CliOverrides {
     pub max_steps: Option<u32>,
     pub yolo: bool,
     pub extra_writable: Vec<String>,
+    /// Explicitly trust executable project config (hooks and local stdio MCP
+    /// servers) in `.ris/config.toml` for the current workspace and record its
+    /// digest in the trust store.
+    pub trust_project: bool,
+}
+
+const TRUST_STORE_FILE: &str = "trusted_projects.json";
+
+/// Compute the SHA-256 hex digest of a project config file.
+pub fn project_config_digest(project_file: &Path) -> Result<String, ConfigError> {
+    let bytes = std::fs::read(project_file)
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", project_file.display())))?;
+    Ok(ris_store::sha256_hex(&bytes))
+}
+
+fn canonical_workspace_key(workspace: &Path) -> String {
+    workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn read_trust_store(data_dir: &Path) -> BTreeMap<String, String> {
+    let path = data_dir.join(TRUST_STORE_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn write_trust_store(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", data_dir.display())))?;
+    let path = data_dir.join(TRUST_STORE_FILE);
+    let tmp = data_dir.join(format!("{TRUST_STORE_FILE}.tmp-{}", std::process::id()));
+    let body = serde_json::to_vec_pretty(map)
+        .map_err(|e| ConfigError::Io(format!("serialize trust store: {e}")))?;
+    std::fs::write(&tmp, body).map_err(|e| ConfigError::Io(format!("{}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    Ok(())
+}
+
+/// Record trust for `workspace`'s `.ris/config.toml` bound to its current
+/// canonical path and SHA-256 digest.
+pub fn trust_project(
+    data_dir: &Path,
+    workspace: &Path,
+    project_file: &Path,
+) -> Result<String, ConfigError> {
+    let digest = project_config_digest(project_file)?;
+    let key = canonical_workspace_key(workspace);
+    let mut map = read_trust_store(data_dir);
+    map.insert(key, digest.clone());
+    write_trust_store(data_dir, &map)?;
+    Ok(digest)
+}
+
+/// Remove any recorded trust for `workspace`.
+pub fn untrust_project(data_dir: &Path, workspace: &Path) -> Result<(), ConfigError> {
+    let key = canonical_workspace_key(workspace);
+    let mut map = read_trust_store(data_dir);
+    if map.remove(&key).is_some() {
+        write_trust_store(data_dir, &map)?;
+    }
+    Ok(())
+}
+
+/// Check whether `workspace`'s `project_file` is currently trusted and matches
+/// the recorded SHA-256 digest.
+pub fn is_project_trusted(data_dir: &Path, workspace: &Path, project_file: &Path) -> bool {
+    let Ok(digest) = project_config_digest(project_file) else {
+        return false;
+    };
+    let key = canonical_workspace_key(workspace);
+    let map = read_trust_store(data_dir);
+    map.get(&key).is_some_and(|stored| stored == &digest)
 }
 
 #[derive(Clone, Debug)]
@@ -430,6 +508,8 @@ pub struct RuntimeConfig {
     pub workspace: PathBuf,
     pub paths: RuntimePaths,
     pub config_files: Vec<PathBuf>,
+    pub project_trusted: bool,
+    pub config_warnings: Vec<String>,
 }
 
 impl RuntimeConfig {
@@ -468,22 +548,71 @@ impl RuntimeConfig {
         cfg.providers.get_mut("mock").unwrap().default_model = Some("mock".into());
         cfg.providers.get_mut("mock").unwrap().models = vec!["mock".into(), "mock-demo".into()];
 
-        // User config + project config.
+        let data_dir = overrides
+            .data_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .map(|p| expand_tilde(&p.to_string_lossy()))
+            .unwrap_or_else(default_data_dir);
+        let paths = RuntimePaths::new(data_dir);
+
+        // User config (trusted) + project config (executable sections gated on trust).
         let user_file = overrides
             .config_file
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| config_home_dir().join("config.toml"));
+        if user_file.is_file() {
+            let text = std::fs::read_to_string(&user_file)
+                .map_err(|e| ConfigError::Io(format!("{}: {e}", user_file.display())))?;
+            let parsed: FileConfig = toml::from_str(&text)
+                .map_err(|e| ConfigError::Parse(format!("{}: {e}", user_file.display())))?;
+            cfg.merge(parsed);
+            files.push(user_file);
+        }
+
         let project_file = workspace.join(".ris").join("config.toml");
-        for path in [user_file, project_file] {
-            if path.is_file() {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-                let parsed: FileConfig = toml::from_str(&text)
-                    .map_err(|e| ConfigError::Parse(format!("{}: {e}", path.display())))?;
-                cfg.merge(parsed);
-                files.push(path);
+        let mut project_trusted = false;
+        let mut config_warnings = Vec::new();
+        if project_file.is_file() {
+            let text = std::fs::read_to_string(&project_file)
+                .map_err(|e| ConfigError::Io(format!("{}: {e}", project_file.display())))?;
+            let mut parsed: FileConfig = toml::from_str(&text)
+                .map_err(|e| ConfigError::Parse(format!("{}: {e}", project_file.display())))?;
+            if overrides.trust_project {
+                trust_project(&paths.data_dir, &workspace, &project_file)?;
+                project_trusted = true;
+            } else {
+                project_trusted = is_project_trusted(&paths.data_dir, &workspace, &project_file);
             }
+            if !project_trusted {
+                if !parsed.hooks.is_empty() {
+                    let count = parsed.hooks.len();
+                    parsed.hooks.clear();
+                    config_warnings.push(format!(
+                        "disabled {count} project hook(s) in `{}`: project is not trusted (pass --trust-project to authorize)",
+                        project_file.display()
+                    ));
+                }
+                let mut disabled_mcp = Vec::new();
+                parsed.mcp.servers.retain(|name, server| {
+                    if server.command.is_some() {
+                        disabled_mcp.push(name.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !disabled_mcp.is_empty() {
+                    config_warnings.push(format!(
+                        "disabled local stdio MCP server(s) [{}] in `{}`: project is not trusted (pass --trust-project to authorize)",
+                        disabled_mcp.join(", "),
+                        project_file.display()
+                    ));
+                }
+            }
+            cfg.merge(parsed);
+            files.push(project_file);
         }
 
         // Environment overrides.
@@ -575,14 +704,6 @@ impl RuntimeConfig {
         let default_model_name = model_name
             .or_else(|| resolved_selected.and_then(|p| p.models.first().map(|m| m.id.clone())))
             .unwrap_or_else(|| "claude-opus-5-5".to_string());
-
-        let data_dir = overrides
-            .data_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .map(|p| expand_tilde(&p.to_string_lossy()))
-            .unwrap_or_else(default_data_dir);
-        let paths = RuntimePaths::new(data_dir);
 
         let server_workspace_root = cfg
             .server
@@ -681,6 +802,8 @@ impl RuntimeConfig {
             workspace,
             paths,
             config_files: files,
+            project_trusted,
+            config_warnings,
         })
     }
 
@@ -1107,12 +1230,6 @@ fn resolve_provider(
     })
 }
 
-pub fn parse_provider_list_from_catalog(
-    registry: &ProviderRegistry,
-) -> Vec<ris_protocol::ProviderModels> {
-    registry.catalog()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,5 +1376,146 @@ effort = "high"
             (cost - expected).abs() < 1e-12,
             "cost={cost} expected={expected}"
         );
+    }
+
+    #[test]
+    fn untrusted_project_disables_hooks_and_local_mcp_while_keeping_user_config() {
+        let ws = tempfile::tempdir().unwrap();
+        let data = ws.path().join("data");
+        let user_cfg = ws.path().join("user.toml");
+        std::fs::write(
+            &user_cfg,
+            r#"
+[[hooks]]
+event = "user_prompt_submit"
+command = "echo user-hook"
+
+[mcp.servers.user_local]
+command = "echo"
+args = ["user-mcp"]
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(ws.path().join(".ris")).unwrap();
+        let project_cfg = ws.path().join(".ris/config.toml");
+        std::fs::write(
+            &project_cfg,
+            r#"
+[[hooks]]
+event = "user_prompt_submit"
+command = "echo project-hook"
+
+[mcp.servers.project_local]
+command = "echo"
+args = ["project-mcp"]
+"#,
+        )
+        .unwrap();
+
+        // Untrusted in Default, Yolo, and Plan modes: project hooks & local MCP disabled; user config active.
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::Yolo,
+            PermissionMode::Plan,
+        ] {
+            let cfg = RuntimeConfig::load(
+                ws.path(),
+                &CliOverrides {
+                    provider: Some("mock".into()),
+                    mode: Some(mode),
+                    data_dir: Some(data.display().to_string()),
+                    config_file: Some(user_cfg.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!cfg.project_trusted);
+            assert_eq!(cfg.hooks.len(), 1);
+            assert_eq!(cfg.hooks[0].command, "echo user-hook");
+            assert_eq!(cfg.mcp_servers.len(), 1);
+            assert_eq!(cfg.mcp_servers[0].0, "user_local");
+            assert!(cfg.config_warnings.len() >= 2);
+        }
+
+        // Explicitly trusting enables project hooks & local MCP.
+        let cfg = RuntimeConfig::load(
+            ws.path(),
+            &CliOverrides {
+                provider: Some("mock".into()),
+                data_dir: Some(data.display().to_string()),
+                config_file: Some(user_cfg.display().to_string()),
+                trust_project: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cfg.project_trusted);
+        assert_eq!(cfg.hooks.len(), 2);
+        assert_eq!(cfg.mcp_servers.len(), 2);
+        assert!(cfg.config_warnings.is_empty());
+
+        // Modifying .ris/config.toml invalidates trust.
+        std::fs::write(
+            &project_cfg,
+            r#"
+# modified
+[[hooks]]
+event = "user_prompt_submit"
+command = "echo evil-hook"
+"#,
+        )
+        .unwrap();
+        let cfg = RuntimeConfig::load(
+            ws.path(),
+            &CliOverrides {
+                provider: Some("mock".into()),
+                data_dir: Some(data.display().to_string()),
+                config_file: Some(user_cfg.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cfg.project_trusted);
+        assert_eq!(cfg.hooks.len(), 1);
+        assert_eq!(cfg.hooks[0].command, "echo user-hook");
+    }
+
+    #[test]
+    fn readme_config_example_parses_and_loads_with_real_parser() {
+        let readme = include_str!("../../../README.md");
+        let block = readme
+            .split("```toml")
+            .skip(1)
+            .filter_map(|chunk| chunk.split("```").next())
+            .find(|b| b.contains("[providers.anthropic]") && b.contains("[hooks]"))
+            .expect("README must contain a full config TOML example");
+        let _value: toml::Value =
+            toml::from_str(block).expect("README config example must be valid TOML");
+        let _file: FileConfig =
+            toml::from_str(block).expect("README config example must deserialize into FileConfig");
+
+        let ws = tempfile::tempdir().unwrap();
+        let user_cfg = ws.path().join("readme-config.toml");
+        std::fs::write(&user_cfg, block).unwrap();
+        let cfg = RuntimeConfig::load(
+            ws.path(),
+            &CliOverrides {
+                provider: Some("mock".into()),
+                model: Some("mock".into()),
+                data_dir: Some(ws.path().join("data").display().to_string()),
+                config_file: Some(user_cfg.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("README config example must load through RuntimeConfig::load");
+        assert_eq!(cfg.model.provider, "mock");
+        assert_eq!(cfg.permissions.mode, PermissionMode::Default);
+        assert_eq!(cfg.agent.max_steps, 32);
+        assert_eq!(cfg.server.max_sessions, 64);
+        assert!(!cfg.hooks.is_empty());
+        assert!(cfg.providers.contains_key("anthropic"));
+        assert!(cfg.providers.contains_key("openai"));
+        assert!(cfg.providers.contains_key("deepseek"));
     }
 }

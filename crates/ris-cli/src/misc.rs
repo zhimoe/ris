@@ -13,7 +13,7 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     err.to_string()
 }
 
-pub fn format_ts(ms: i64) -> String {
+pub(crate) fn format_ts(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|dt| {
             dt.with_timezone(&chrono::Local)
@@ -27,16 +27,20 @@ fn store_for(cfg: &RuntimeConfig) -> JsonlStore {
     JsonlStore::new(cfg.paths.data_dir.clone())
 }
 
-pub async fn resolve_session(store: &JsonlStore, id_or_prefix: &str) -> Result<SessionId, String> {
-    let exact = SessionId::from(id_or_prefix);
-    if store.load(&exact).await.is_ok() {
+pub(crate) async fn resolve_session(
+    store: &JsonlStore,
+    id_or_prefix: &str,
+) -> Result<SessionId, String> {
+    if let Ok(exact) = SessionId::parse(id_or_prefix)
+        && store.load(&exact).await.is_ok()
+    {
         return Ok(exact);
     }
     let sessions = store.list().await.map_err(e)?;
     let matches: Vec<SessionId> = sessions
         .into_iter()
         .map(|s| s.id)
-        .filter(|id| id.0.starts_with(id_or_prefix) || id.short().starts_with(id_or_prefix))
+        .filter(|id| id.as_str().starts_with(id_or_prefix) || id.short().starts_with(id_or_prefix))
         .collect();
     match matches.len() {
         0 => Err(format!("no session matches `{id_or_prefix}`")),
@@ -57,7 +61,7 @@ fn resolve_audit_path(data_dir: &Path, file: Option<&str>) -> std::path::PathBuf
         .unwrap_or_else(|| audit_path(data_dir))
 }
 
-pub fn audit_verify(data_dir: &Path, file: Option<&str>) -> Result<(), String> {
+pub(crate) fn audit_verify(data_dir: &Path, file: Option<&str>) -> Result<(), String> {
     let path = resolve_audit_path(data_dir, file);
     match verify_file(&path) {
         Ok(v) => {
@@ -69,7 +73,7 @@ pub fn audit_verify(data_dir: &Path, file: Option<&str>) -> Result<(), String> {
     }
 }
 
-pub fn audit_list(
+pub(crate) fn audit_list(
     data_dir: &Path,
     limit: usize,
     json: bool,
@@ -114,7 +118,7 @@ pub fn audit_list(
     Ok(())
 }
 
-pub async fn sessions_list(cfg: &RuntimeConfig) -> Result<(), String> {
+pub(crate) async fn sessions_list(cfg: &RuntimeConfig) -> Result<(), String> {
     let store = store_for(cfg);
     let sessions = store.list().await.map_err(e)?;
     if sessions.is_empty() {
@@ -133,7 +137,7 @@ pub async fn sessions_list(cfg: &RuntimeConfig) -> Result<(), String> {
         };
         println!(
             "{:<26} {:<17} {:<28} {:>5}  {}",
-            s.id.0,
+            s.id.as_str(),
             format_ts(s.updated_at),
             format!("{}/{}", s.provider, s.model),
             s.item_count,
@@ -143,7 +147,7 @@ pub async fn sessions_list(cfg: &RuntimeConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn sessions_show(
+pub(crate) async fn sessions_show(
     cfg: &RuntimeConfig,
     id_or_prefix: &str,
     json: bool,
@@ -247,7 +251,7 @@ pub async fn sessions_show(
     Ok(())
 }
 
-pub async fn sessions_delete(cfg: &RuntimeConfig, id_or_prefix: &str) -> Result<(), String> {
+pub(crate) async fn sessions_delete(cfg: &RuntimeConfig, id_or_prefix: &str) -> Result<(), String> {
     let store = store_for(cfg);
     let id = resolve_session(&store, id_or_prefix).await?;
     store.delete(&id).await.map_err(e)?;
@@ -255,7 +259,7 @@ pub async fn sessions_delete(cfg: &RuntimeConfig, id_or_prefix: &str) -> Result<
     Ok(())
 }
 
-pub async fn sessions_export(
+pub(crate) async fn sessions_export(
     cfg: &RuntimeConfig,
     id_or_prefix: &str,
     output: Option<&str>,
@@ -342,7 +346,7 @@ pub async fn sessions_export(
     Ok(())
 }
 
-pub fn models_list(cfg: &RuntimeConfig) {
+pub(crate) fn models_list(cfg: &RuntimeConfig) {
     println!("Default model: {}/{}", cfg.model.provider, cfg.model.name);
     println!();
     for id in &cfg.provider_order {
@@ -382,7 +386,7 @@ pub fn models_list(cfg: &RuntimeConfig) {
     }
 }
 
-pub async fn mcp_list(cfg: &RuntimeConfig) {
+pub(crate) async fn mcp_list(cfg: &RuntimeConfig) {
     if cfg.mcp_servers.is_empty() {
         println!(
             "No MCP servers configured. Add [mcp.servers.<name>] to ~/.config/ris/config.toml or .ris/config.toml."
@@ -406,7 +410,7 @@ pub async fn mcp_list(cfg: &RuntimeConfig) {
     }
 }
 
-pub async fn mcp_test(cfg: &RuntimeConfig, only: Option<&str>) {
+pub(crate) async fn mcp_test(cfg: &RuntimeConfig, only: Option<&str>) {
     let configs: Vec<(String, ris_mcp::McpServerConfig)> = match only {
         Some(name) => cfg
             .mcp_servers
@@ -458,7 +462,7 @@ pub async fn mcp_test(cfg: &RuntimeConfig, only: Option<&str>) {
     mgr.close_all().await;
 }
 
-pub fn skills_list(cfg: &RuntimeConfig) {
+pub(crate) fn skills_list(cfg: &RuntimeConfig) {
     let home = ris_core::config::home_dir();
     let reg = SkillRegistry::discover(&cfg.workspace, home.as_deref(), &cfg.skills_extra_dirs);
     if reg.skills().is_empty() {
@@ -488,7 +492,7 @@ pub fn skills_list(cfg: &RuntimeConfig) {
     }
 }
 
-pub fn skills_show(cfg: &RuntimeConfig, name: &str, args: &str) -> Result<(), String> {
+pub(crate) fn skills_show(cfg: &RuntimeConfig, name: &str, args: &str) -> Result<(), String> {
     let home = ris_core::config::home_dir();
     let reg = SkillRegistry::discover(&cfg.workspace, home.as_deref(), &cfg.skills_extra_dirs);
     let exp = reg.expand(name, args)?;
@@ -509,7 +513,7 @@ pub fn skills_show(cfg: &RuntimeConfig, name: &str, args: &str) -> Result<(), St
     Ok(())
 }
 
-pub fn doctor(cfg: &RuntimeConfig) {
+pub(crate) fn doctor(cfg: &RuntimeConfig) {
     println!("Ris doctor\n=============");
     for line in cfg.doctor_lines() {
         println!("{line}");
@@ -560,7 +564,7 @@ pub fn doctor(cfg: &RuntimeConfig) {
     }
 }
 
-pub fn init(workspace: &Path, force: bool) -> Result<(), String> {
+pub(crate) fn init(workspace: &Path, force: bool) -> Result<(), String> {
     let config_path = workspace.join(".ris").join("config.toml");
     let agents_path = workspace.join("AGENTS.md");
     let mut wrote = 0;

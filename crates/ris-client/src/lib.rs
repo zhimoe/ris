@@ -470,7 +470,7 @@ mod tests {
     fn sse_decoder_parses_agent_and_resync_frames() {
         let ev = AgentEvent {
             seq: 5,
-            session_id: SessionId::from("sess_x"),
+            session_id: SessionId::parse("sess_x").unwrap(),
             turn_id: None,
             timestamp: 1,
             payload: EventPayload::Notice {
@@ -485,7 +485,7 @@ mod tests {
         let mut b = SseBuffer::default();
         let frames = b.push(wire.as_bytes());
         assert_eq!(frames.len(), 2);
-        let sid = SessionId::from("sess_x");
+        let sid = SessionId::parse("sess_x").unwrap();
         let got = frame_to_event(frames[0].clone(), &sid).unwrap().unwrap();
         assert_eq!(got, ev);
         let got = frame_to_event(frames[1].clone(), &sid).unwrap().unwrap();

@@ -2,15 +2,24 @@
 //!
 //! Stored at `<data_dir>/audit/audit.log` as JSON Lines. Every entry records
 //! the previous hash and its own hash over the canonical serialized entry
-//! (with `hash` cleared), so tampering or removing entries is detectable with
-//! `ris audit verify`. Event details are redacted before being written.
+//! (with `hash` cleared), so tampering with or removing entries in the middle
+//! of the log is detectable with `ris audit verify`.
+//!
+//! Integrity scope: verification walks the existing chain. Truncating the tail
+//! (removing the last N entries) leaves a shorter but internally valid chain;
+//! detecting tail truncation requires an independent trusted checkpoint, which
+//! this implementation does not maintain. Appends are serialized by an
+//! in-process mutex plus a cross-process file lock, and the chain tail is read
+//! on demand under that lock so multiple processes never reuse a sequence
+//! number. Write, lock and serialization failures are reported explicitly
+//! (logged and returned) and never advance the chain.
 
 use crate::redact::redact_secrets;
 use ris_protocol::*;
 use ris_store::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -54,39 +63,161 @@ pub fn audit_path(data_dir: &Path) -> PathBuf {
     data_dir.join("audit").join("audit.log")
 }
 
-struct AuditState {
-    next_seq: u64,
-    last_hash: String,
-}
-
 /// Handle to the append-only audit log shared by all sessions in a runtime.
 pub struct AuditLog {
     path: PathBuf,
-    state: Mutex<AuditState>,
+    lock: Mutex<()>,
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
+#[cfg(unix)]
+struct ProcessLock {
+    file: fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_process_lock(path: &Path) -> Result<ProcessLock, String> {
+    use std::os::fd::AsRawFd;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create audit dir: {e}"))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("open audit lock `{}`: {e}", path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "lock audit log `{}`: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(ProcessLock { file })
+}
+
+#[cfg(unix)]
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ProcessLock {
+    path: PathBuf,
+}
+
+#[cfg(not(unix))]
+fn acquire_process_lock(path: &Path) -> Result<ProcessLock, String> {
+    use std::time::{Duration, Instant};
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create audit dir: {e}"))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new().create_new(true).write(true).open(path) {
+            Ok(_) => {
+                return Ok(ProcessLock {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out waiting for audit lock `{}`",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("create audit lock `{}`: {e}", path.display())),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for ProcessLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Read the final non-empty JSONL record efficiently from the end of the file.
+fn read_last_entry(path: &Path) -> Result<Option<AuditEntry>, String> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("open audit log `{}`: {e}", path.display())),
+    };
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat audit log `{}`: {e}", path.display()))?
+        .len();
+    if len == 0 {
+        return Ok(None);
+    }
+    const CHUNK: u64 = 8192;
+    const MAX_TAIL: usize = 1_048_576;
+    let mut pos = len;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let read_size = CHUNK.min(pos);
+        pos -= read_size;
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("seek audit log: {e}"))?;
+        let mut chunk = vec![0u8; read_size as usize];
+        file.read_exact(&mut chunk)
+            .map_err(|e| format!("read audit log: {e}"))?;
+        chunk.extend_from_slice(&buf);
+        buf = chunk;
+        let Some(end) = buf.iter().rposition(|b| !b.is_ascii_whitespace()) else {
+            if pos == 0 {
+                return Ok(None);
+            }
+            continue;
+        };
+        let line_start = buf[..=end].iter().rposition(|b| *b == b'\n').map(|i| i + 1);
+        let complete = line_start.is_some() || pos == 0;
+        if complete {
+            let start = line_start.unwrap_or(0);
+            let line = std::str::from_utf8(&buf[start..=end])
+                .map_err(|e| format!("audit log tail is not UTF-8: {e}"))?;
+            let entry: AuditEntry = serde_json::from_str(line)
+                .map_err(|e| format!("audit log tail is corrupt: {e}"))?;
+            if entry.hash != compute_hash(&entry) {
+                return Err(format!(
+                    "audit log tail entry {} has an invalid hash",
+                    entry.seq
+                ));
+            }
+            return Ok(Some(entry));
+        }
+        if buf.len() > MAX_TAIL {
+            return Err("audit log tail record exceeds 1 MiB".into());
+        }
+    }
 }
 
 impl AuditLog {
     /// Open (or initialize) the audit log under `data_dir`.
     pub fn open(data_dir: &Path) -> Arc<Self> {
         let path = audit_path(data_dir);
-        let (next_seq, last_hash) = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .rev()
-                    .find_map(|line| serde_json::from_str::<AuditEntry>(line).ok())
-            })
-            .map(|entry| (entry.seq + 1, entry.hash))
-            .unwrap_or((1, AUDIT_GENESIS.to_string()));
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         Arc::new(Self {
             path,
-            state: Mutex::new(AuditState {
-                next_seq,
-                last_hash,
-            }),
+            lock: Mutex::new(()),
         })
     }
 
@@ -94,7 +225,7 @@ impl AuditLog {
         &self.path
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // audit schema fields are explicit positional columns
     fn append(
         &self,
         session_id: &str,
@@ -103,10 +234,15 @@ impl AuditLog {
         tool: Option<&str>,
         status: Option<&str>,
         detail: Option<&str>,
-    ) {
-        let mut state = self.state.lock().unwrap();
+    ) -> Result<(), String> {
+        let _in_process = self.lock.lock().unwrap();
+        let _process_lock = acquire_process_lock(&lock_path(&self.path))?;
+        let (next_seq, last_hash) = match read_last_entry(&self.path)? {
+            Some(last) => (last.seq + 1, last.hash),
+            None => (1, AUDIT_GENESIS.to_string()),
+        };
         let mut entry = AuditEntry {
-            seq: state.next_seq,
+            seq: next_seq,
             timestamp: now_ms(),
             session_id: session_id.to_string(),
             turn_id: turn_id.map(str::to_string),
@@ -114,31 +250,38 @@ impl AuditLog {
             tool: tool.map(str::to_string),
             status: status.map(str::to_string),
             detail: detail.map(|d| redact_secrets(&truncate_chars(d, 500))),
-            prev_hash: state.last_hash.clone(),
+            prev_hash: last_hash,
             hash: String::new(),
         };
         entry.hash = compute_hash(&entry);
-        let line = match serde_json::to_string(&entry) {
-            Ok(l) => l,
-            Err(_) => return,
-        };
-        let write_result = (|| -> std::io::Result<()> {
-            if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            writeln!(file, "{line}")?;
-            file.flush()
-        })();
-        if let Err(e) = write_result {
-            tracing::warn!(path = %self.path.display(), "failed to append audit entry: {e}");
-            return;
+        let line =
+            serde_json::to_string(&entry).map_err(|e| format!("serialize audit entry: {e}"))?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create audit dir: {e}"))?;
         }
-        state.next_seq += 1;
-        state.last_hash = entry.hash;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("open audit log `{}`: {e}", self.path.display()))?;
+        writeln!(file, "{line}").map_err(|e| format!("write audit entry: {e}"))?;
+        file.flush().map_err(|e| format!("flush audit log: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors append columns
+    fn write(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        action: &str,
+        tool: Option<&str>,
+        status: Option<&str>,
+        detail: Option<&str>,
+    ) {
+        if let Err(e) = self.append(session_id, turn_id, action, tool, status, detail) {
+            tracing::error!(path = %self.path.display(), "failed to append audit entry: {e}");
+        }
     }
 
     /// Record a redacted projection of a runtime event.
@@ -148,15 +291,15 @@ impl AuditLog {
         turn_id: Option<&TurnId>,
         payload: &EventPayload,
     ) {
-        let sid = session_id.0.as_str();
+        let sid = session_id.as_str();
         let tid = turn_id.map(|t| t.0.as_str());
         match payload {
             EventPayload::TurnStarted { .. } => {
-                self.append(sid, tid, "turn_started", None, None, None);
+                self.write(sid, tid, "turn_started", None, None, None);
             }
             EventPayload::TurnCompleted(info) => {
                 let status = format!("{:?}", info.status).to_lowercase();
-                self.append(
+                self.write(
                     sid,
                     tid,
                     "turn_completed",
@@ -167,7 +310,7 @@ impl AuditLog {
             }
             EventPayload::ItemStarted { item } => {
                 if let ItemKind::ToolCall { name, .. } = &item.kind {
-                    self.append(sid, tid, "tool_call_started", Some(name), None, None);
+                    self.write(sid, tid, "tool_call_started", Some(name), None, None);
                 }
             }
             EventPayload::ItemCompleted { item } => match &item.kind {
@@ -191,7 +334,7 @@ impl AuditLog {
                         (Some(d), _, Some(ms)) => Some(format!("{d} ({ms}ms)")),
                         (d, _, _) => d,
                     };
-                    self.append(
+                    self.write(
                         sid,
                         tid,
                         "tool_call",
@@ -201,7 +344,7 @@ impl AuditLog {
                     );
                 }
                 ItemKind::Error { message } => {
-                    self.append(sid, tid, "error", None, Some("failed"), Some(message));
+                    self.write(sid, tid, "error", None, Some("failed"), Some(message));
                 }
                 ItemKind::Compaction {
                     tokens_before,
@@ -209,12 +352,12 @@ impl AuditLog {
                     ..
                 } => {
                     let detail = format!("{tokens_before} -> {tokens_after} tokens");
-                    self.append(sid, tid, "compaction", None, None, Some(&detail));
+                    self.write(sid, tid, "compaction", None, None, Some(&detail));
                 }
                 _ => {}
             },
             EventPayload::ApprovalRequested { request } => {
-                self.append(
+                self.write(
                     sid,
                     tid,
                     "approval_requested",
@@ -235,7 +378,7 @@ impl AuditLog {
                         .map(|c| format!("{c:?}").to_lowercase())
                         .unwrap_or_else(|| "resolved".into())
                 };
-                self.append(
+                self.write(
                     sid,
                     tid,
                     "approval_resolved",
@@ -245,7 +388,7 @@ impl AuditLog {
                 );
             }
             EventPayload::QuestionRequested { request } => {
-                self.append(
+                self.write(
                     sid,
                     tid,
                     "question_requested",
@@ -260,7 +403,7 @@ impl AuditLog {
                 ..
             } => {
                 let status = if *cancelled { "cancelled" } else { "answered" };
-                self.append(
+                self.write(
                     sid,
                     tid,
                     "question_resolved",
@@ -270,18 +413,18 @@ impl AuditLog {
                 );
             }
             EventPayload::ModeChanged { mode } => {
-                self.append(sid, tid, "mode_changed", None, None, Some(mode.as_str()));
+                self.write(sid, tid, "mode_changed", None, None, Some(mode.as_str()));
             }
             EventPayload::ModelChanged { provider, model } => {
                 let detail = format!("{provider}/{model}");
-                self.append(sid, tid, "model_changed", None, None, Some(&detail));
+                self.write(sid, tid, "model_changed", None, None, Some(&detail));
             }
             EventPayload::PlanUpdated { todos } => {
                 let detail = format!("{} todos", todos.len());
-                self.append(sid, tid, "plan_updated", None, None, Some(&detail));
+                self.write(sid, tid, "plan_updated", None, None, Some(&detail));
             }
             EventPayload::TitleChanged { title } => {
-                self.append(sid, tid, "title_changed", None, None, Some(title));
+                self.write(sid, tid, "title_changed", None, None, Some(title));
             }
             _ => {}
         }
@@ -349,7 +492,8 @@ mod tests {
     fn appends_hash_chain_and_detects_tampering() {
         let dir = tempfile::tempdir().unwrap();
         let log = AuditLog::open(dir.path());
-        log.append("s1", Some("t1"), "turn_started", None, None, None);
+        log.append("s1", Some("t1"), "turn_started", None, None, None)
+            .unwrap();
         log.append(
             "s1",
             Some("t1"),
@@ -357,7 +501,8 @@ mod tests {
             Some("shell"),
             Some("completed"),
             Some("echo api_key = sk-eval-CANARY-1234abcd"),
-        );
+        )
+        .unwrap();
         let path = log.path().to_path_buf();
         let entries = read_entries(&path).unwrap();
         assert_eq!(entries.len(), 2);
@@ -388,7 +533,7 @@ mod tests {
     fn record_event_writes_redacted_projection() {
         let dir = tempfile::tempdir().unwrap();
         let log = AuditLog::open(dir.path());
-        let sid = SessionId::from("sess_audit");
+        let sid = SessionId::parse("sess_audit").unwrap();
         log.record_event(
             &sid,
             None,
@@ -424,5 +569,85 @@ mod tests {
         assert!(text.contains("tool_call"), "{text}");
         let v = verify_file(&path).unwrap();
         assert_eq!(v.entries, 2);
+    }
+
+    #[test]
+    fn concurrent_appends_share_one_sequence_and_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = audit_path(dir.path());
+        let mut threads = Vec::new();
+        for t in 0..4 {
+            let path = path.clone();
+            threads.push(std::thread::spawn(move || {
+                // Separate AuditLog instances simulate separate processes
+                // racing on the same file; the file lock serializes them.
+                let log = AuditLog {
+                    path,
+                    lock: Mutex::new(()),
+                };
+                for i in 0..25 {
+                    log.append(
+                        "s1",
+                        Some(&format!("t{t}")),
+                        "tool_call",
+                        Some("shell"),
+                        Some("completed"),
+                        Some(&format!("worker {t} item {i}")),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        let entries = read_entries(&path).unwrap();
+        assert_eq!(entries.len(), 100);
+        let v = verify_file(&path).unwrap();
+        assert_eq!(v.entries, 100);
+    }
+
+    #[test]
+    fn tail_truncation_is_documented_limitation_and_write_failure_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::open(dir.path());
+        for i in 0..3 {
+            log.append("s1", None, "turn_started", None, None, Some(&i.to_string()))
+                .unwrap();
+        }
+        let path = log.path().to_path_buf();
+        assert_eq!(verify_file(&path).unwrap().entries, 3);
+        let lines: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        // Remove the tail: verification passes (documented limitation).
+        fs::write(&path, format!("{}\n", lines[..2].join("\n"))).unwrap();
+        assert_eq!(verify_file(&path).unwrap().entries, 2);
+        // Middle tampering is detected.
+        let mut entries = read_entries(&path).unwrap();
+        entries[0].action = "tampered".into();
+        let text = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{text}\n")).unwrap();
+        assert!(verify_file(&path).is_err());
+
+        // Write failure is returned explicitly. Make the audit dir read-only.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let audit_dir = dir.path().join("audit");
+            fs::create_dir_all(&audit_dir).unwrap();
+            let log2 = AuditLog::open(dir.path());
+            fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let res = log2.append("s1", None, "turn_started", None, None, None);
+            fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(res.is_err(), "write failure must not be silent");
+        }
     }
 }

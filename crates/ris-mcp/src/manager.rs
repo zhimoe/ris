@@ -5,7 +5,6 @@ use crate::transport::{HttpTransport, StdioTransport, Transport};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct RegisteredMcpTool {
@@ -180,12 +179,6 @@ impl McpManager {
         Ok(())
     }
 
-    pub fn server_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.clients.read().unwrap().keys().cloned().collect();
-        names.sort();
-        names
-    }
-
     pub fn tool_count(&self) -> usize {
         self.clients
             .read()
@@ -237,21 +230,6 @@ impl McpManager {
         };
         let _ = server;
         state.client.call_tool(&remote_name, arguments).await
-    }
-
-    pub async fn call_tool_remote(
-        &self,
-        server: &str,
-        remote_name: &str,
-        arguments: Value,
-    ) -> Result<McpCallResult, McpError> {
-        let client = {
-            let map = self.clients.read().unwrap();
-            map.get(server)
-                .map(|s| s.client.clone())
-                .ok_or_else(|| McpError::NotConnected(server.to_string()))?
-        };
-        client.call_tool(remote_name, arguments).await
     }
 
     pub async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, McpError> {
@@ -351,11 +329,6 @@ pub fn qualified_tool_name(server: &str, tool: &str) -> String {
         let prefix: String = base.chars().take(55).collect();
         format!("{prefix}_{hash}")
     }
-}
-
-#[allow(dead_code)]
-fn _duration_default() -> Duration {
-    Duration::from_secs(120)
 }
 
 #[cfg(test)]
