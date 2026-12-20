@@ -3,21 +3,25 @@
 //! Everything shared between the runtime, model providers, stores, the TUI, the
 //! HTTP server and clients lives here. No I/O, no runtime, no UI dependencies.
 
+mod artifact;
 mod command;
 mod content;
 mod event;
 mod ids;
 mod item;
 mod model;
+mod schema;
 mod session;
 mod tool;
 
+pub use artifact::*;
 pub use command::*;
 pub use content::*;
 pub use event::*;
 pub use ids::*;
 pub use item::*;
 pub use model::*;
+pub use schema::*;
 pub use session::*;
 pub use tool::*;
 

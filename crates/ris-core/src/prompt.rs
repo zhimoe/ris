@@ -9,6 +9,8 @@ pub struct PromptContext<'a> {
     pub skills_catalog: &'a str,
     pub git_branch: Option<&'a str>,
     pub extra_sections: &'a [String],
+    pub identity_override: Option<&'a str>,
+    pub include_workspace_env: bool,
 }
 
 const IDENTITY: &str = r#"You are Ris, an AI agent that works inside a real software workspace. You help with coding, debugging, research, operations and general knowledge tasks. You act through tools: reading and editing files, searching, running shell commands in a sandbox, fetching the web, loading skills, and delegating focused subtasks.
@@ -52,24 +54,26 @@ const MODE_YOLO: &str = "Current mode: YOLO (enforced by policy). Approvals are 
 /// so providers can cache the prefix; volatile environment data comes later.
 pub fn assemble_system_prompt(ctx: &PromptContext<'_>) -> Vec<String> {
     let mut sections = Vec::new();
-    sections.push(IDENTITY.to_string());
+    sections.push(ctx.identity_override.unwrap_or(IDENTITY).to_string());
 
-    let mut env = String::from("## Environment\n");
-    env.push_str(&format!("- Workspace: {}\n", ctx.workspace.display()));
-    env.push_str(&format!("- Working directory: {}\n", ctx.cwd.display()));
-    env.push_str(&format!(
-        "- Platform: {} ({})\n",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    ));
-    if let Some(branch) = ctx.git_branch {
-        env.push_str(&format!("- Git branch: {branch}\n"));
+    if ctx.include_workspace_env {
+        let mut env = String::from("## Environment\n");
+        env.push_str(&format!("- Workspace: {}\n", ctx.workspace.display()));
+        env.push_str(&format!("- Working directory: {}\n", ctx.cwd.display()));
+        env.push_str(&format!(
+            "- Platform: {} ({})\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        if let Some(branch) = ctx.git_branch {
+            env.push_str(&format!("- Git branch: {branch}\n"));
+        }
+        env.push_str(&format!(
+            "- Date: {}\n",
+            chrono::Local::now().format("%Y-%m-%d")
+        ));
+        sections.push(env.trim_end().to_string());
     }
-    env.push_str(&format!(
-        "- Date: {}\n",
-        chrono::Local::now().format("%Y-%m-%d")
-    ));
-    sections.push(env.trim_end().to_string());
 
     let mode = match ctx.mode {
         PermissionMode::Plan => MODE_PLAN,
@@ -152,6 +156,8 @@ mod tests {
             skills_catalog: "- deploy: ship it",
             git_branch: Some("main"),
             extra_sections: &["hook context".to_string()],
+            identity_override: None,
+            include_workspace_env: true,
         });
         assert!(sections[0].starts_with("You are Ris"));
         assert!(sections[1].contains("Workspace:"));

@@ -159,7 +159,7 @@ pub struct SessionSnapshot {
     pub pending: PendingRequests,
 }
 
-/// A queued follow-up or pending steer.
+/// A queued follow-up, durable enqueue, or pending steer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueuedInput {
     pub id: String,
@@ -167,6 +167,13 @@ pub struct QueuedInput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<InputImage>,
     pub created_at: i64,
+    /// True for durable `Enqueue` inputs (dispatched even if the previous turn
+    /// is cancelled or fails). False for `StartOrQueue` follow-ups (only
+    /// consumed after `TurnStatus::Completed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -177,6 +184,27 @@ pub struct QueueState {
     pub followups: Vec<QueuedInput>,
     #[serde(default)]
     pub revision: u64,
+}
+
+/// Durable per-session runtime state persisted atomically alongside `session.jsonl`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionRuntimeState {
+    #[serde(default = "default_generation")]
+    pub generation: u64,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub idempotency: std::collections::HashMap<String, crate::command::IdempotencyRecord>,
+    #[serde(default)]
+    pub runs: Vec<crate::command::RunRecord>,
+    #[serde(default)]
+    pub queue: QueueState,
+    #[serde(default)]
+    pub interactions: Vec<crate::command::PersistedInteraction>,
+}
+
+fn default_generation() -> u64 {
+    1
 }
 
 /// Pending interactive requests. Used by snapshots so a reconnecting client can

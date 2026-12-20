@@ -710,3 +710,147 @@ fn audit_verify_and_list_detect_tampering() {
     assert_eq!(code, 1, "tampered audit log must fail verification");
     assert!(err.contains("verification failed"), "{err}");
 }
+
+#[test]
+fn m5_final_json_schema_rename_search_and_serve_ready_json() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let data_s = data.display().to_string();
+    let cfg = ws.path().join("none.toml").display().to_string();
+
+    // 1. `--final-json` emits a single structured JSON summary object on stdout.
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--model",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "--final-json",
+            "--preset",
+            "minimal",
+            "hello world",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let summary: Value = serde_json::from_str(&out).expect("valid final-json");
+    assert_eq!(summary["status"], "completed");
+    let sid = summary["session_id"].as_str().unwrap().to_string();
+
+    // 2. `--output-schema` rejects non-conforming output with non-zero exit code.
+    let (code, out_bad, _) = run(
+        ws.path(),
+        &[
+            "run",
+            "--provider",
+            "mock",
+            "--model",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "--final-json",
+            "--output-schema",
+            r#"{"type":"object","required":["answer"]}"#,
+            "echo plain text",
+        ],
+    );
+    assert_ne!(code, 0, "schema validation failure must not exit 0");
+    let bad_summary: Value = serde_json::from_str(&out_bad).expect("valid final-json on failure");
+    assert_eq!(bad_summary["status"], "failed");
+    assert!(
+        bad_summary["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("output schema validation failed")
+    );
+
+    // 3. `sessions rename` and `sessions search`.
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "sessions",
+            "rename",
+            &sid,
+            "Quarterly Sales Analysis",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Quarterly Sales Analysis"), "{out}");
+
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "sessions",
+            "search",
+            "Quarterly",
+            "--provider",
+            "mock",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Quarterly Sales Analysis"), "{out}");
+
+    // 4. `serve --bind 127.0.0.1:0 --ready-json --exit-on-stdin-eof` prints
+    // single-line ready JSON with ephemeral port and exits cleanly on stdin EOF.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .args([
+            "serve",
+            "--provider",
+            "mock",
+            "--model",
+            "mock",
+            "--bind",
+            "127.0.0.1:0",
+            "--data-dir",
+            &data_s,
+            "--config",
+            &cfg,
+            "--preset",
+            "office",
+            "--ready-json",
+            "--exit-on-stdin-eof",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    let ready: Value = serde_json::from_str(line.trim()).expect("valid ready JSON line");
+    assert_eq!(ready["ready"], true);
+    assert_eq!(ready["preset"], "office");
+    assert!(
+        ready["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("http://127.0.0.1:")
+    );
+
+    // Close stdin -> server exits cleanly with code 0.
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "serve must exit cleanly on stdin EOF: {status}"
+    );
+}

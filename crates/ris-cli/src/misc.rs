@@ -56,6 +56,65 @@ pub(crate) async fn resolve_session(
     }
 }
 
+pub(crate) async fn sessions_rename(
+    cfg: &RuntimeConfig,
+    id_or_prefix: &str,
+    title: &str,
+) -> Result<(), String> {
+    let store = store_for(cfg);
+    let id = resolve_session(&store, id_or_prefix).await?;
+    let mut loaded = store.load(&id).await.map_err(e)?;
+    loaded.meta.title = title.trim().to_string();
+    loaded.meta.updated_at = ris_protocol::now_ms();
+    store.update_meta(&loaded.meta).await.map_err(e)?;
+    println!("Renamed {} -> {}", id.short(), loaded.meta.title);
+    Ok(())
+}
+
+pub(crate) async fn sessions_search(cfg: &RuntimeConfig, query: &str) -> Result<(), String> {
+    let store = store_for(cfg);
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Err("search query cannot be empty".into());
+    }
+    let summaries = store.list().await.map_err(e)?;
+    let mut hits = 0usize;
+    for s in summaries {
+        let mut matched = s.title.to_ascii_lowercase().contains(&q)
+            || s.preview.to_ascii_lowercase().contains(&q);
+        if !matched && let Ok(loaded) = store.load(&s.id).await {
+            for entry in &loaded.entries {
+                if let SessionEntryKind::Item { item } = &entry.kind {
+                    let hay = match &item.kind {
+                        ItemKind::UserMessage { text, .. } | ItemKind::AgentMessage { text } => {
+                            text.as_str()
+                        }
+                        _ => "",
+                    };
+                    if hay.to_ascii_lowercase().contains(&q) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched {
+            hits += 1;
+            println!(
+                "{}  {}  {}  {}",
+                s.id.short(),
+                format_ts(s.updated_at),
+                s.model,
+                s.title
+            );
+        }
+    }
+    if hits == 0 {
+        println!("No sessions matched `{query}`.");
+    }
+    Ok(())
+}
+
 fn resolve_audit_path(data_dir: &Path, file: Option<&str>) -> std::path::PathBuf {
     file.map(std::path::PathBuf::from)
         .unwrap_or_else(|| audit_path(data_dir))

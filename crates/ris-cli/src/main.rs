@@ -115,12 +115,21 @@ struct RunArgs {
     /// The prompt. Reads from stdin when omitted.
     #[arg(value_name = "PROMPT")]
     prompt: Vec<String>,
-    /// Output format.
+    /// Output format (text, json, or final-json).
     #[arg(long, value_enum, default_value = "text")]
     format: OutputFormat,
     /// Shorthand for --format json (JSONL AgentEvent stream).
     #[arg(long)]
     json: bool,
+    /// Shorthand for --format final-json (single structured summary JSON on stdout).
+    #[arg(long)]
+    final_json: bool,
+    /// JSON Schema (inline JSON or path to .json file) that the final response must satisfy.
+    #[arg(long, value_name = "JSON_OR_PATH")]
+    output_schema: Option<String>,
+    /// Tool preset: minimal, coding, research, office, or custom.
+    #[arg(long)]
+    preset: Option<String>,
     /// Maximum agent steps for this run.
     #[arg(long)]
     max_steps: Option<u32>,
@@ -137,10 +146,10 @@ struct RunArgs {
 
 #[derive(clap::Args, Debug)]
 struct ServeArgs {
-    /// Address to bind (default: [server].bind or 127.0.0.1:8787).
+    /// Address to bind (default: [server].bind or 127.0.0.1:8787). Use :0 for an ephemeral port.
     #[arg(long)]
     bind: Option<String>,
-    /// Bearer token required for /v1 requests (overrides config/env).
+    /// Bearer token required for /v1 and /api/v1 requests (overrides config/env).
     #[arg(long)]
     token: Option<String>,
     /// Workspace root: sessions cannot escape this directory.
@@ -149,6 +158,15 @@ struct ServeArgs {
     /// Allow CORS from this origin for browser clients on another host.
     #[arg(long)]
     cors_origin: Option<String>,
+    /// Tool preset: minimal, coding, research, office, or custom.
+    #[arg(long)]
+    preset: Option<String>,
+    /// Emit a single-line JSON readiness announcement on stdout once bound.
+    #[arg(long)]
+    ready_json: bool,
+    /// Exit cleanly when stdin reaches EOF (for parent process managers).
+    #[arg(long)]
+    exit_on_stdin_eof: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -170,6 +188,10 @@ enum SessionsCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Rename a session.
+    Rename { id: String, title: String },
+    /// Search sessions by title or message content.
+    Search { query: String },
     /// Delete a session.
     Delete { id: String },
     /// Export a session as Markdown.
@@ -453,10 +475,43 @@ async fn resume_latest(runtime: &Arc<AgentRuntime>) -> Result<SessionSnapshot, S
 }
 
 async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
-    let format = if args.json {
+    let format = if args.final_json {
+        OutputFormat::FinalJson
+    } else if args.json {
         OutputFormat::Json
     } else {
         args.format
+    };
+    let output_schema = match args.output_schema.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let text = if trimmed.starts_with('{') {
+                trimmed.to_string()
+            } else {
+                match std::fs::read_to_string(trimmed) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return fail(format!("cannot read --output-schema `{trimmed}`: {e}"));
+                    }
+                }
+            };
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => Some(v),
+                Err(e) => return fail(format!("invalid --output-schema JSON: {e}")),
+            }
+        }
+        None => None,
+    };
+    let preset = match args.preset.as_deref() {
+        Some(raw) => match ToolPreset::parse(raw) {
+            Some(p) => p,
+            None => {
+                return fail(format!(
+                    "unknown tool preset `{raw}` (expected minimal, coding, research, office, or custom)"
+                ));
+            }
+        },
+        None => ToolPreset::Coding,
     };
     let mut prompt = args.prompt.join(" ");
     if prompt.trim().is_empty() {
@@ -498,7 +553,16 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             Some(id) if id.is_empty() => Some(run_cmd::ResumeTarget::Latest),
             Some(id) => Some(run_cmd::ResumeTarget::Session(id)),
         };
-        return run_cmd::run_remote(client, create, prompt, format, args.quiet, resume).await;
+        return run_cmd::run_remote(
+            client,
+            create,
+            prompt,
+            format,
+            args.quiet,
+            resume,
+            output_schema,
+        )
+        .await;
     }
     let mut cfg = match load_cfg(&cli) {
         Ok(c) => c,
@@ -518,7 +582,16 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             }
         }
     };
-    run_cmd::run_local(cfg, prompt, format, args.quiet, resume).await
+    run_cmd::run_local(
+        cfg,
+        prompt,
+        format,
+        args.quiet,
+        resume,
+        output_schema,
+        preset,
+    )
+    .await
 }
 
 fn cmd_audit(cfg: RuntimeConfig, cmd: AuditCmd) -> i32 {
@@ -587,7 +660,23 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
     cfg.server.workspace_root = workspace_root.clone();
     cfg.server.cors_origin = cors.clone();
 
-    let runtime = match AgentRuntime::new(cfg).await {
+    let preset = match args.preset.as_deref() {
+        Some(raw) => match ToolPreset::parse(raw) {
+            Some(p) => p,
+            None => {
+                return fail(format!(
+                    "unknown tool preset `{raw}` (expected minimal, coding, research, office, or custom)"
+                ));
+            }
+        },
+        None => ToolPreset::Coding,
+    };
+
+    let runtime = match ris_core::RuntimeBuilder::new(cfg)
+        .tool_preset(preset)
+        .build()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!("ris: {e}");
@@ -598,24 +687,74 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
     for w in runtime.startup_warnings() {
         eprintln!("ris: warning: {w}");
     }
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            runtime.shutdown().await;
+            return fail(format!("cannot bind {bind}: {e}"));
+        }
+    };
+    let actual_addr = match listener.local_addr() {
+        Ok(a) => a.to_string(),
+        Err(_) => bind.clone(),
+    };
     let state =
         ris_server::server_state(runtime.clone(), token.clone(), workspace_root.clone(), cors);
-    println!("Ris server");
-    println!("  url:            http://{bind}");
-    println!("  workspace root: {}", workspace_root.display());
-    println!(
-        "  auth:           {}",
-        if token.is_some() {
-            "bearer token required"
+    if args.ready_json {
+        use std::io::Write;
+        let ready_line = serde_json::json!({
+            "ready": true,
+            "addr": actual_addr,
+            "url": format!("http://{actual_addr}"),
+            "version": env!("CARGO_PKG_VERSION"),
+            "workspace": workspace_root.display().to_string(),
+            "preset": preset.as_str(),
+            "auth": token.is_some(),
+        });
+        println!("{ready_line}");
+        let _ = std::io::stdout().flush();
+    } else {
+        println!("Ris server");
+        println!("  url:            http://{actual_addr}");
+        println!("  workspace root: {}", workspace_root.display());
+        println!("  preset:         {}", preset.as_str());
+        println!(
+            "  auth:           {}",
+            if token.is_some() {
+                "bearer token required"
+            } else {
+                "none (loopback only)"
+            }
+        );
+        println!("  web ui:         http://{actual_addr}/");
+    }
+
+    let stdin_eof = async {
+        if args.exit_on_stdin_eof {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 64];
+            let mut stdin = tokio::io::stdin();
+            loop {
+                match stdin.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
         } else {
-            "none (loopback only)"
+            std::future::pending::<()>().await;
         }
-    );
-    println!("  web ui:         http://{bind}/");
+    };
+
     let res = tokio::select! {
-        r = ris_server::run_server(state, &bind) => r,
+        r = ris_server::run_with_listener(state, listener) => r,
         _ = tokio::signal::ctrl_c() => {
-            println!("\nShutting down…");
+            if !args.ready_json {
+                println!("\nShutting down…");
+            }
+            runtime.shutdown().await;
+            return 0;
+        }
+        _ = stdin_eof => {
             runtime.shutdown().await;
             return 0;
         }
@@ -682,6 +821,8 @@ async fn cmd_sessions(cli: Cli, cmd: SessionsCmd) -> i32 {
     let res = match cmd {
         SessionsCmd::List => misc::sessions_list(&cfg).await,
         SessionsCmd::Show { id, json } => misc::sessions_show(&cfg, &id, json).await,
+        SessionsCmd::Rename { id, title } => misc::sessions_rename(&cfg, &id, &title).await,
+        SessionsCmd::Search { query } => misc::sessions_search(&cfg, &query).await,
         SessionsCmd::Delete { id } => misc::sessions_delete(&cfg, &id).await,
         SessionsCmd::Export { id, output } => {
             misc::sessions_export(&cfg, &id, output.as_deref()).await

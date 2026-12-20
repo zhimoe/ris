@@ -14,7 +14,10 @@ pub use jsonl::JsonlStore;
 pub use memory::MemoryStore;
 
 use async_trait::async_trait;
-use ris_protocol::{SessionEntry, SessionId, SessionMeta, SessionSummary};
+use ris_protocol::{
+    AgentEvent, ArtifactCleanupReport, ArtifactRecord, SessionEntry, SessionId, SessionMeta,
+    SessionRuntimeState, SessionSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +40,8 @@ pub enum StoreError {
     /// refused rather than silently truncated or appended to.
     #[error("truncated session history: {0}")]
     Truncated(String),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("store error: {0}")]
     Other(String),
 }
@@ -291,6 +296,115 @@ pub trait SessionStore: Send + Sync {
         name: &str,
         data: &[u8],
     ) -> Result<PathBuf, StoreError>;
+
+    /// Load durable runtime state (idempotency keys, runs, queue, interactions,
+    /// monotonic event seq). Returns default state for legacy sessions that do
+    /// not yet have a runtime state file.
+    async fn load_runtime_state(&self, id: &SessionId) -> Result<SessionRuntimeState, StoreError> {
+        let _ = id;
+        Ok(SessionRuntimeState::default())
+    }
+
+    /// Atomically persist the session's durable runtime state.
+    async fn save_runtime_state(
+        &self,
+        id: &SessionId,
+        state: &SessionRuntimeState,
+    ) -> Result<(), StoreError> {
+        let _ = (id, state);
+        Ok(())
+    }
+
+    /// Append a durable event to the session's event log.
+    async fn append_event(&self, id: &SessionId, event: &AgentEvent) -> Result<(), StoreError> {
+        let _ = (id, event);
+        Ok(())
+    }
+
+    /// Load persisted events with `seq > after_seq` (up to `limit` most recent).
+    async fn load_events(
+        &self,
+        id: &SessionId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<AgentEvent>, StoreError> {
+        let _ = (id, after_seq, limit);
+        Ok(Vec::new())
+    }
+
+    /// Atomically commit a submission's runtime state (idempotency record, run
+    /// or queue entry, updated `last_seq`) together with its initial durable
+    /// events under a single per-session write boundary.
+    async fn commit_submission(
+        &self,
+        id: &SessionId,
+        state: &SessionRuntimeState,
+        events: &[AgentEvent],
+    ) -> Result<(), StoreError> {
+        for ev in events {
+            self.append_event(id, ev).await?;
+        }
+        self.save_runtime_state(id, state).await
+    }
+
+    /// Store an immutable content-addressed artifact snapshot and commit its
+    /// metadata record only after the snapshot is written. Enforces `quota_bytes`.
+    async fn put_artifact(
+        &self,
+        id: &SessionId,
+        record: ArtifactRecord,
+        data: &[u8],
+        quota_bytes: u64,
+    ) -> Result<ArtifactRecord, StoreError> {
+        let _ = (id, record, data, quota_bytes);
+        Err(StoreError::Other("artifacts not supported by store".into()))
+    }
+
+    /// List artifact metadata records for a session.
+    async fn list_artifacts(&self, id: &SessionId) -> Result<Vec<ArtifactRecord>, StoreError> {
+        let _ = id;
+        Ok(Vec::new())
+    }
+
+    /// Fetch artifact metadata and immutable bytes, verifying SHA-256 integrity.
+    async fn get_artifact(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<Option<(ArtifactRecord, Vec<u8>)>, StoreError> {
+        let _ = (id, artifact_id);
+        Ok(None)
+    }
+
+    /// Fetch artifact metadata without loading content bytes.
+    async fn get_artifact_meta(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<Option<ArtifactRecord>, StoreError> {
+        let _ = (id, artifact_id);
+        Ok(None)
+    }
+
+    /// Delete an artifact record and garbage-collect its unreferenced snapshot.
+    async fn delete_artifact(&self, id: &SessionId, artifact_id: &str) -> Result<bool, StoreError> {
+        let _ = (id, artifact_id);
+        Ok(false)
+    }
+
+    /// Remove expired artifacts and orphaned temporary/unreferenced object files.
+    async fn cleanup_artifacts(
+        &self,
+        id: &SessionId,
+        now_ms: i64,
+    ) -> Result<ArtifactCleanupReport, StoreError> {
+        let _ = (id, now_ms);
+        Ok(ArtifactCleanupReport {
+            expired_removed: 0,
+            orphan_files_removed: 0,
+            reclaimed_bytes: 0,
+        })
+    }
 }
 
 pub type DynStore = Arc<dyn SessionStore>;

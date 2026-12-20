@@ -38,6 +38,8 @@ pub enum RuntimeError {
     InvalidInput(String),
     #[error("rewind conflict; the following files changed since the agent wrote them: {0}")]
     Conflict(String),
+    #[error("quota exceeded: {0}")]
+    QuotaExceeded(String),
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -48,12 +50,199 @@ impl From<ris_store::StoreError> for RuntimeError {
         match e {
             StoreError::NotFound(m) => RuntimeError::NotFound(m),
             StoreError::InvalidSessionId(m) => RuntimeError::InvalidInput(m),
+            StoreError::QuotaExceeded(m) => RuntimeError::QuotaExceeded(m),
             StoreError::Io(m)
             | StoreError::Serde(m)
             | StoreError::Corrupt(m)
             | StoreError::Truncated(m)
             | StoreError::Other(m) => RuntimeError::Storage(m),
         }
+    }
+}
+
+/// Optional callback invoked on every published `AgentEvent`.
+pub type EventHook = Arc<dyn Fn(&AgentEvent) + Send + Sync>;
+
+/// Default per-session artifact storage quota (100 MiB).
+pub const DEFAULT_ARTIFACT_QUOTA_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Host customization options assembled by [`RuntimeBuilder`].
+#[derive(Clone)]
+pub struct HostOptions {
+    pub tool_preset: ToolPreset,
+    pub system_prompt_override: Option<String>,
+    pub extra_instructions: Vec<String>,
+    pub discover_local_skills: bool,
+    pub discover_local_instructions: bool,
+    pub enable_git_context: bool,
+    pub include_workspace_env: bool,
+    pub sandbox_override: Option<Arc<dyn ris_sandbox::Sandbox>>,
+    pub event_hook: Option<EventHook>,
+    pub artifact_quota_bytes: u64,
+}
+
+impl Default for HostOptions {
+    fn default() -> Self {
+        Self::for_preset(ToolPreset::Coding)
+    }
+}
+
+impl HostOptions {
+    pub fn for_preset(preset: ToolPreset) -> Self {
+        let coding_like = matches!(preset, ToolPreset::Coding | ToolPreset::Office);
+        let workspace_like = matches!(
+            preset,
+            ToolPreset::Coding | ToolPreset::Office | ToolPreset::Research
+        );
+        Self {
+            tool_preset: preset,
+            system_prompt_override: None,
+            extra_instructions: Vec::new(),
+            discover_local_skills: coding_like,
+            discover_local_instructions: coding_like,
+            enable_git_context: matches!(preset, ToolPreset::Coding),
+            include_workspace_env: workspace_like,
+            sandbox_override: None,
+            event_hook: None,
+            artifact_quota_bytes: DEFAULT_ARTIFACT_QUOTA_BYTES,
+        }
+    }
+}
+
+/// Builder for embedding RIS as a general-purpose or domain-specific Agent
+/// runtime with injected providers, storage, tool presets, custom tools,
+/// instructions, sandbox, budgets, and event hooks.
+pub struct RuntimeBuilder {
+    config: RuntimeConfig,
+    providers: Vec<Arc<dyn ModelProvider>>,
+    store: Option<DynStore>,
+    host: HostOptions,
+    custom_tools: Vec<Arc<dyn crate::tools::Tool>>,
+    connect_mcp: Option<bool>,
+}
+
+impl RuntimeBuilder {
+    pub fn new(config: RuntimeConfig) -> Self {
+        Self {
+            config,
+            providers: Vec::new(),
+            store: None,
+            host: HostOptions::default(),
+            custom_tools: Vec::new(),
+            connect_mcp: None,
+        }
+    }
+
+    pub fn provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.providers.push(provider);
+        self
+    }
+
+    pub fn providers(mut self, providers: Vec<Arc<dyn ModelProvider>>) -> Self {
+        self.providers.extend(providers);
+        self
+    }
+
+    pub fn store(mut self, store: DynStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn tool_preset(mut self, preset: ToolPreset) -> Self {
+        let prev_prompt = self.host.system_prompt_override.take();
+        let prev_extra = std::mem::take(&mut self.host.extra_instructions);
+        let prev_sandbox = self.host.sandbox_override.take();
+        let prev_hook = self.host.event_hook.take();
+        self.host = HostOptions::for_preset(preset);
+        self.host.system_prompt_override = prev_prompt;
+        self.host.extra_instructions = prev_extra;
+        self.host.sandbox_override = prev_sandbox;
+        self.host.event_hook = prev_hook;
+        self
+    }
+
+    pub fn tool(mut self, tool: Arc<dyn crate::tools::Tool>) -> Self {
+        self.custom_tools.push(tool);
+        self
+    }
+
+    pub fn tools(mut self, tools: Vec<Arc<dyn crate::tools::Tool>>) -> Self {
+        self.custom_tools.extend(tools);
+        self
+    }
+
+    pub fn system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.host.system_prompt_override = Some(prompt.into());
+        self
+    }
+
+    pub fn extra_instruction(mut self, instruction: impl Into<String>) -> Self {
+        self.host.extra_instructions.push(instruction.into());
+        self
+    }
+
+    pub fn discover_local_skills(mut self, enabled: bool) -> Self {
+        self.host.discover_local_skills = enabled;
+        self
+    }
+
+    pub fn discover_local_instructions(mut self, enabled: bool) -> Self {
+        self.host.discover_local_instructions = enabled;
+        self
+    }
+
+    pub fn enable_git_context(mut self, enabled: bool) -> Self {
+        self.host.enable_git_context = enabled;
+        self
+    }
+
+    pub fn include_workspace_env(mut self, enabled: bool) -> Self {
+        self.host.include_workspace_env = enabled;
+        self
+    }
+
+    pub fn connect_mcp(mut self, enabled: bool) -> Self {
+        self.connect_mcp = Some(enabled);
+        self
+    }
+
+    pub fn sandbox(mut self, sandbox: Arc<dyn ris_sandbox::Sandbox>) -> Self {
+        self.host.sandbox_override = Some(sandbox);
+        self
+    }
+
+    pub fn max_steps(mut self, max_steps: u32) -> Self {
+        self.config.agent.max_steps = max_steps;
+        self
+    }
+
+    pub fn event_hook(mut self, hook: EventHook) -> Self {
+        self.host.event_hook = Some(hook);
+        self
+    }
+
+    pub fn artifact_quota_bytes(mut self, quota_bytes: u64) -> Self {
+        self.host.artifact_quota_bytes = quota_bytes;
+        self
+    }
+
+    pub async fn build(self) -> Result<Arc<AgentRuntime>, RuntimeError> {
+        let store: DynStore = self
+            .store
+            .unwrap_or_else(|| Arc::new(JsonlStore::new(self.config.paths.data_dir.clone())));
+        let connect_mcp = self.connect_mcp.unwrap_or(matches!(
+            self.host.tool_preset,
+            ToolPreset::Coding | ToolPreset::Office
+        ));
+        AgentRuntime::build_internal(
+            self.config,
+            self.providers,
+            store,
+            self.host,
+            self.custom_tools,
+            connect_mcp,
+        )
+        .await
     }
 }
 
@@ -65,19 +254,21 @@ pub struct RuntimeInner {
     pub mcp: Arc<McpManager>,
     pub audit: Arc<crate::audit::AuditLog>,
     pub startup_warnings: Vec<String>,
+    pub host: HostOptions,
 }
 
 pub struct SessionHandle {
     pub id: SessionId,
     pub hub: Arc<EventHub>,
     pub workspace: PathBuf,
+    shared: Arc<SharedSession>,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<ActorCommand>,
 }
 
 enum ActorCommand {
     Submit {
         req: SubmitRequest,
-        reply: oneshot::Sender<SubmitOutcome>,
+        reply: oneshot::Sender<Result<SubmitOutcome, RuntimeError>>,
     },
     Cancel {
         reply: oneshot::Sender<()>,
@@ -108,9 +299,28 @@ enum ActorCommand {
         entry_id: EntryId,
         reply: oneshot::Sender<Result<SessionSnapshot, RuntimeError>>,
     },
+    EditQueued {
+        queue_id: String,
+        text: String,
+        expected_revision: Option<u64>,
+        reply: oneshot::Sender<Result<QueueState, RuntimeError>>,
+    },
     RemoveQueued {
         queue_id: String,
+        expected_revision: Option<u64>,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ClearQueue {
+        expected_revision: Option<u64>,
+        reply: oneshot::Sender<Result<QueueState, RuntimeError>>,
+    },
+    GetRuns {
+        reply: oneshot::Sender<Vec<RunRecord>>,
+    },
+    RetryRun {
+        turn_id: TurnId,
+        confirm_side_effects: bool,
+        reply: oneshot::Sender<Result<SubmitOutcome, RuntimeError>>,
     },
     GetSnapshot {
         reply: oneshot::Sender<SessionSnapshot>,
@@ -139,6 +349,18 @@ struct ActiveTurn {
 }
 
 impl SessionHandle {
+    pub fn is_idle(&self) -> bool {
+        self.shared.is_idle()
+    }
+
+    pub fn last_activity_ms(&self) -> i64 {
+        self.shared.last_activity_ms()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.shared.state.lock().unwrap().running
+    }
+
     async fn request<T>(
         &self,
         make: impl FnOnce(oneshot::Sender<T>) -> ActorCommand,
@@ -158,7 +380,7 @@ impl SessionHandle {
 
     pub async fn submit(&self, req: SubmitRequest) -> Result<SubmitOutcome, RuntimeError> {
         self.request(|reply| ActorCommand::Submit { req, reply })
-            .await
+            .await?
     }
 
     pub async fn cancel(&self) -> Result<(), RuntimeError> {
@@ -215,9 +437,64 @@ impl SessionHandle {
             .await?
     }
 
+    pub async fn edit_queued(
+        &self,
+        queue_id: String,
+        text: String,
+        expected_revision: Option<u64>,
+    ) -> Result<QueueState, RuntimeError> {
+        self.request(|reply| ActorCommand::EditQueued {
+            queue_id,
+            text,
+            expected_revision,
+            reply,
+        })
+        .await?
+    }
+
     pub async fn remove_queued(&self, queue_id: String) -> Result<(), RuntimeError> {
-        self.request(|reply| ActorCommand::RemoveQueued { queue_id, reply })
-            .await?
+        self.remove_queued_checked(queue_id, None).await
+    }
+
+    pub async fn remove_queued_checked(
+        &self,
+        queue_id: String,
+        expected_revision: Option<u64>,
+    ) -> Result<(), RuntimeError> {
+        self.request(|reply| ActorCommand::RemoveQueued {
+            queue_id,
+            expected_revision,
+            reply,
+        })
+        .await?
+    }
+
+    pub async fn clear_queue(
+        &self,
+        expected_revision: Option<u64>,
+    ) -> Result<QueueState, RuntimeError> {
+        self.request(|reply| ActorCommand::ClearQueue {
+            expected_revision,
+            reply,
+        })
+        .await?
+    }
+
+    pub async fn runs(&self) -> Result<Vec<RunRecord>, RuntimeError> {
+        self.request(|reply| ActorCommand::GetRuns { reply }).await
+    }
+
+    pub async fn retry_run(
+        &self,
+        turn_id: TurnId,
+        confirm_side_effects: bool,
+    ) -> Result<SubmitOutcome, RuntimeError> {
+        self.request(|reply| ActorCommand::RetryRun {
+            turn_id,
+            confirm_side_effects,
+            reply,
+        })
+        .await?
     }
 
     async fn fork_data(&self) -> Result<ForkData, RuntimeError> {
@@ -239,6 +516,10 @@ pub struct AgentRuntime {
     pub(crate) inner: Arc<RuntimeInner>,
     sessions: StdMutex<HashMap<SessionId, ActiveSession>>,
     capacity: Arc<Semaphore>,
+    run_slots: Arc<Semaphore>,
+    max_concurrent_runs: usize,
+    total_evictions: Arc<std::sync::atomic::AtomicU64>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_locks: StdMutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -266,6 +547,25 @@ impl AgentRuntime {
         extra_providers: Vec<Arc<dyn ModelProvider>>,
         store: DynStore,
     ) -> Result<Arc<Self>, RuntimeError> {
+        Self::build_internal(
+            config,
+            extra_providers,
+            store,
+            HostOptions::default(),
+            Vec::new(),
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn build_internal(
+        config: RuntimeConfig,
+        extra_providers: Vec<Arc<dyn ModelProvider>>,
+        store: DynStore,
+        host: HostOptions,
+        custom_tools: Vec<Arc<dyn crate::tools::Tool>>,
+        connect_mcp: bool,
+    ) -> Result<Arc<Self>, RuntimeError> {
         std::fs::create_dir_all(&config.paths.data_dir)
             .map_err(|e| RuntimeError::Internal(format!("cannot create data dir: {e}")))?;
         let mut providers = config.build_providers()?;
@@ -277,28 +577,34 @@ impl AgentRuntime {
 
         let mcp = Arc::new(McpManager::new());
         let mut startup_warnings = config.config_warnings.clone();
-        startup_warnings.extend(mcp.connect_all(&config.mcp_servers).await);
-        let deferred_servers: HashMap<String, bool> = config
-            .mcp_servers
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.is_deferred()))
-            .collect();
-        let mut tools = ToolRegistry::with_builtins();
-        for t in mcp.tools() {
-            let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
-                registered: t.clone(),
-                manager: mcp.clone(),
-            });
-            if deferred_servers.get(&t.server).copied().unwrap_or(false) {
-                tools.register_deferred(t.server.clone(), adapter);
-            } else {
-                tools.register(adapter);
+        let mut tools = ToolRegistry::for_preset(host.tool_preset);
+        for t in custom_tools {
+            tools.register(t);
+        }
+        if connect_mcp {
+            startup_warnings.extend(mcp.connect_all(&config.mcp_servers).await);
+            let deferred_servers: HashMap<String, bool> = config
+                .mcp_servers
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.is_deferred()))
+                .collect();
+            for t in mcp.tools() {
+                let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
+                    registered: t.clone(),
+                    manager: mcp.clone(),
+                });
+                if deferred_servers.get(&t.server).copied().unwrap_or(false) {
+                    tools.register_deferred(t.server.clone(), adapter);
+                } else {
+                    tools.register(adapter);
+                }
+            }
+            if tools.has_deferred() {
+                tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
             }
         }
-        if tools.has_deferred() {
-            tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
-        }
         let max_sessions = config.server.max_sessions;
+        let max_concurrent_runs = max_sessions.clamp(1, 16);
         let inner = Arc::new(RuntimeInner {
             providers,
             tools,
@@ -307,13 +613,49 @@ impl AgentRuntime {
             audit,
             config,
             startup_warnings,
+            host,
         });
         Ok(Arc::new(Self {
             inner,
             sessions: StdMutex::new(HashMap::new()),
             capacity: Arc::new(Semaphore::new(max_sessions)),
+            run_slots: Arc::new(Semaphore::new(max_concurrent_runs)),
+            max_concurrent_runs,
+            total_evictions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle_locks: StdMutex::new(HashMap::new()),
         }))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn diagnostics(&self) -> RuntimeDiagnostics {
+        let (resident_actors, running_turns) = {
+            let map = self.sessions.lock().unwrap();
+            let running = map.values().filter(|a| a.handle.is_running()).count();
+            (map.len(), running)
+        };
+        let total_persisted_sessions = self
+            .inner
+            .store
+            .list()
+            .await
+            .map(|v| v.len())
+            .unwrap_or(resident_actors);
+        RuntimeDiagnostics {
+            resident_actors,
+            max_resident_actors: self.inner.config.server.max_sessions,
+            running_turns,
+            max_concurrent_runs: self.max_concurrent_runs,
+            total_persisted_sessions,
+            total_evictions: self
+                .total_evictions
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     fn lifecycle_lock(&self, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
@@ -324,17 +666,53 @@ impl AgentRuntime {
     }
 
     fn active_handle(&self, id: &SessionId) -> Option<Arc<SessionHandle>> {
-        self.sessions
+        let h = self
+            .sessions
             .lock()
             .unwrap()
             .get(id)
-            .map(|entry| entry.handle.clone())
+            .map(|entry| entry.handle.clone());
+        if let Some(ref handle) = h {
+            handle.shared.touch_activity();
+        }
+        h
     }
 
-    fn try_reserve(&self) -> Result<OwnedSemaphorePermit, RuntimeError> {
+    /// Reserve a resident actor slot, evicting the least-recently-active idle
+    /// actor when at capacity. Active, waiting, or queued sessions are never
+    /// evicted.
+    async fn try_reserve_or_evict(&self) -> Result<OwnedSemaphorePermit, RuntimeError> {
+        if let Ok(permit) = self.capacity.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let victim_id = {
+            let map = self.sessions.lock().unwrap();
+            map.iter()
+                .filter(|(_, active)| active.handle.is_idle())
+                .min_by_key(|(_, active)| active.handle.last_activity_ms())
+                .map(|(id, _)| id.clone())
+        };
+        if let Some(vid) = victim_id {
+            let lock = self.lifecycle_lock(&vid);
+            let _guard = lock.lock().await;
+            let removed = {
+                let mut map = self.sessions.lock().unwrap();
+                if map.get(&vid).is_some_and(|a| a.handle.is_idle()) {
+                    map.remove(&vid)
+                } else {
+                    None
+                }
+            };
+            if let Some(active) = removed {
+                active.handle.shutdown().await;
+                self.total_evictions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(active._permit);
+            }
+        }
         self.capacity.clone().try_acquire_owned().map_err(|_| {
             RuntimeError::Busy(format!(
-                "session limit reached ({}); delete or close sessions first",
+                "session limit reached ({}); all resident sessions are active",
                 self.inner.config.server.max_sessions
             ))
         })
@@ -407,17 +785,26 @@ impl AgentRuntime {
             cost_usd: 0.0,
         };
         let id = meta.id.clone();
-        let permit = self.try_reserve()?;
+        let permit = self.try_reserve_or_evict().await?;
         self.inner.store.create(meta.clone()).await?;
         let hub = Arc::new(EventHub::new());
-        let handle =
-            match spawn_actor(self.inner.clone(), validated_cwd, meta, Vec::new(), hub).await {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = self.inner.store.delete(&id).await;
-                    return Err(e);
-                }
-            };
+        let handle = match spawn_actor(
+            self.inner.clone(),
+            validated_cwd,
+            meta,
+            Vec::new(),
+            SessionRuntimeState::default(),
+            hub,
+            self.run_slots.clone(),
+        )
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = self.inner.store.delete(&id).await;
+                return Err(e);
+            }
+        };
         let snapshot = match handle.snapshot().await {
             Ok(s) => s,
             Err(e) => {
@@ -445,17 +832,29 @@ impl AgentRuntime {
         if let Some(h) = self.active_handle(id) {
             return Ok(h);
         }
-        let permit = self.try_reserve()?;
+        let permit = self.try_reserve_or_evict().await?;
         let loaded = self.inner.store.load(id).await?;
         let validated_cwd =
             ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&loaded.meta.cwd))?;
-        let hub = Arc::new(EventHub::new());
+        let mut rt_state = self.inner.store.load_runtime_state(id).await?;
+        let events = self.inner.store.load_events(id, 0, 4096).await?;
+        let initial_seq = rt_state
+            .last_seq
+            .max(events.last().map(|e| e.seq).unwrap_or(0));
+        let recovered = reconcile_crash_recovery(&mut rt_state);
+        rt_state.last_seq = initial_seq;
+        if recovered {
+            let _ = self.inner.store.save_runtime_state(id, &rt_state).await;
+        }
+        let hub = Arc::new(EventHub::with_initial(initial_seq, events));
         let handle = spawn_actor(
             self.inner.clone(),
             validated_cwd,
             loaded.meta,
             loaded.entries,
+            rt_state,
             hub,
+            self.run_slots.clone(),
         )
         .await?;
         if let Some(existing) = self.active_handle(id) {
@@ -541,12 +940,20 @@ impl AgentRuntime {
             // Explicitly restore lifecycle state when deletion fails: bring
             // the actor back with the same capacity permit.
             if handle.is_some() {
+                let rt_state = self
+                    .inner
+                    .store
+                    .load_runtime_state(id)
+                    .await
+                    .unwrap_or_default();
                 let restored = spawn_actor(
                     self.inner.clone(),
                     validated_cwd,
                     loaded.meta,
                     loaded.entries,
+                    rt_state,
                     Arc::new(EventHub::new()),
+                    self.run_slots.clone(),
                 )
                 .await;
                 match restored {
@@ -594,7 +1001,7 @@ impl AgentRuntime {
 
         let validated_cwd =
             ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&meta.cwd))?;
-        let permit = self.try_reserve()?;
+        let permit = self.try_reserve_or_evict().await?;
         let from_id = id.clone();
         let entries = data.entries;
         let result: Result<Arc<SessionHandle>, RuntimeError> = async {
@@ -652,7 +1059,9 @@ impl AgentRuntime {
                 validated_cwd,
                 meta.clone(),
                 entries.clone(),
+                SessionRuntimeState::default(),
                 hub,
+                self.run_slots.clone(),
             )
             .await?;
             Ok(new_handle)
@@ -754,6 +1163,193 @@ impl AgentRuntime {
             .await
     }
 
+    pub async fn remove_queued_checked(
+        &self,
+        id: &SessionId,
+        queue_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<(), RuntimeError> {
+        self.load_session(id)
+            .await?
+            .remove_queued_checked(queue_id.to_string(), expected_revision)
+            .await
+    }
+
+    pub async fn edit_queued(
+        &self,
+        id: &SessionId,
+        queue_id: &str,
+        text: String,
+        expected_revision: Option<u64>,
+    ) -> Result<QueueState, RuntimeError> {
+        self.load_session(id)
+            .await?
+            .edit_queued(queue_id.to_string(), text, expected_revision)
+            .await
+    }
+
+    pub async fn clear_queue(
+        &self,
+        id: &SessionId,
+        expected_revision: Option<u64>,
+    ) -> Result<QueueState, RuntimeError> {
+        self.load_session(id)
+            .await?
+            .clear_queue(expected_revision)
+            .await
+    }
+
+    pub async fn runs(&self, id: &SessionId) -> Result<Vec<RunRecord>, RuntimeError> {
+        self.load_session(id).await?.runs().await
+    }
+
+    pub async fn retry_run(
+        &self,
+        id: &SessionId,
+        turn_id: TurnId,
+        confirm_side_effects: bool,
+    ) -> Result<SubmitOutcome, RuntimeError> {
+        self.load_session(id)
+            .await?
+            .retry_run(turn_id, confirm_side_effects)
+            .await
+    }
+
+    // ---- Web file artifacts ----------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_artifact(
+        &self,
+        id: &SessionId,
+        kind: ArtifactKind,
+        name: &str,
+        content_type: Option<&str>,
+        source_turn_id: Option<TurnId>,
+        ttl_seconds: Option<u64>,
+        data: &[u8],
+    ) -> Result<ArtifactRecord, RuntimeError> {
+        // Ensure session exists and resides inside this runtime's workspace root.
+        let _ = self.load_session(id).await?;
+        let clean_name = ris_store::safe_component(name);
+        let sha = sha256_hex(data);
+        let now = now_ms();
+        let expires_at = ttl_seconds.map(|s| now.saturating_add((s as i64).saturating_mul(1000)));
+        let ct = content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let record = ArtifactRecord {
+            id: format!("art_{}", uuid::Uuid::new_v4().simple()),
+            session_id: id.clone(),
+            kind,
+            name: clean_name,
+            content_type: ct,
+            size_bytes: data.len() as u64,
+            etag: format!("\"{sha}\""),
+            sha256: sha,
+            source_turn_id,
+            created_at: now,
+            expires_at,
+        };
+        let saved = self
+            .inner
+            .store
+            .put_artifact(id, record, data, self.inner.host.artifact_quota_bytes)
+            .await?;
+        Ok(saved)
+    }
+
+    /// Explicitly publish a workspace file as an immutable `Output` artifact.
+    /// Rejects any path outside the session's workspace boundary.
+    pub async fn publish_workspace_artifact(
+        &self,
+        id: &SessionId,
+        req: PublishArtifactRequest,
+    ) -> Result<ArtifactRecord, RuntimeError> {
+        use crate::safe_fs::FileOps;
+        let handle = self.load_session(id).await?;
+        let fs = crate::safe_fs::SafeWorkspace::new(&handle.workspace)
+            .map_err(RuntimeError::InvalidInput)?;
+        let bytes = fs
+            .read(&req.path)
+            .map_err(|e| RuntimeError::InvalidInput(format!("cannot publish `{}`: {e}", req.path)))?
+            .ok_or_else(|| RuntimeError::NotFound(format!("file `{}` not found", req.path)))?;
+        let fallback_name = Path::new(&req.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("artifact");
+        let name = req.name.as_deref().unwrap_or(fallback_name);
+        self.upload_artifact(
+            id,
+            ArtifactKind::Output,
+            name,
+            req.content_type.as_deref(),
+            req.source_turn_id,
+            req.ttl_seconds,
+            &bytes,
+        )
+        .await
+    }
+
+    pub async fn list_artifacts(&self, id: &SessionId) -> Result<ArtifactsResponse, RuntimeError> {
+        let _ = self.load_session(id).await?;
+        let artifacts = self.inner.store.list_artifacts(id).await?;
+        let total_bytes = artifacts.iter().map(|a| a.size_bytes).sum();
+        Ok(ArtifactsResponse {
+            artifacts,
+            total_bytes,
+            quota_bytes: self.inner.host.artifact_quota_bytes,
+        })
+    }
+
+    pub async fn get_artifact_meta(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<ArtifactRecord, RuntimeError> {
+        let _ = self.load_session(id).await?;
+        self.inner
+            .store
+            .get_artifact_meta(id, artifact_id)
+            .await?
+            .ok_or_else(|| RuntimeError::NotFound(format!("artifact {artifact_id}")))
+    }
+
+    pub async fn get_artifact(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<(ArtifactRecord, Vec<u8>), RuntimeError> {
+        let _ = self.load_session(id).await?;
+        self.inner
+            .store
+            .get_artifact(id, artifact_id)
+            .await?
+            .ok_or_else(|| RuntimeError::NotFound(format!("artifact {artifact_id}")))
+    }
+
+    pub async fn delete_artifact(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<(), RuntimeError> {
+        let _ = self.load_session(id).await?;
+        let removed = self.inner.store.delete_artifact(id, artifact_id).await?;
+        if !removed {
+            return Err(RuntimeError::NotFound(format!("artifact {artifact_id}")));
+        }
+        Ok(())
+    }
+
+    pub async fn cleanup_artifacts(
+        &self,
+        id: &SessionId,
+    ) -> Result<ArtifactCleanupReport, RuntimeError> {
+        let _ = self.load_session(id).await?;
+        Ok(self.inner.store.cleanup_artifacts(id, now_ms()).await?)
+    }
+
     pub async fn subscribe(
         &self,
         id: &SessionId,
@@ -766,6 +1362,8 @@ impl AgentRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         let active: Vec<ActiveSession> = self
             .sessions
             .lock()
@@ -839,13 +1437,74 @@ impl ValidatedWorkspacePath {
     }
 }
 
+/// Reconcile persisted runtime state after a crash/restart:
+/// - Any `Running` or `Waiting` run becomes `Interrupted`, and if it had an
+///   unfinished side-effecting tool intent, `side_effect_uncertain` is set.
+/// - Any `Pending` approval/question becomes `Expired` so it cannot authorize
+///   execution after restart.
+/// - Leftover `steering` items from an interrupted turn are demoted to the
+///   front of `followups` so no acknowledged input is lost.
+fn reconcile_crash_recovery(rt: &mut SessionRuntimeState) -> bool {
+    let now = now_ms();
+    let mut changed = false;
+    for run in &mut rt.runs {
+        if matches!(run.status, RunStatus::Running | RunStatus::Waiting) {
+            run.status = RunStatus::Interrupted;
+            run.updated_at = now;
+            run.completed_at = Some(now);
+            if run.error.is_none() {
+                run.error = Some("interrupted by server restart".into());
+            }
+            if run
+                .pending_tool_intents
+                .iter()
+                .any(|i| i.side_effecting && i.completed_at.is_none())
+            {
+                run.side_effect_uncertain = true;
+            }
+            changed = true;
+        }
+    }
+    for inter in &mut rt.interactions {
+        if inter.status == InteractionStatus::Pending {
+            inter.status = InteractionStatus::Expired;
+            inter.resolved_at = Some(now);
+            changed = true;
+        }
+    }
+    if !rt.queue.steering.is_empty() {
+        let leftover = std::mem::take(&mut rt.queue.steering);
+        for (i, item) in leftover.into_iter().enumerate() {
+            rt.queue.followups.insert(i, item);
+        }
+        rt.queue.revision += 1;
+        changed = true;
+    }
+    changed
+}
+
+fn request_digest(req: &SubmitRequest) -> String {
+    let canonical = serde_json::json!({
+        "text": req.text,
+        "images": req.images,
+        "mode": req.mode,
+    });
+    sha256_hex(
+        serde_json::to_string(&canonical)
+            .unwrap_or_default()
+            .as_bytes(),
+    )
+}
+
 /// Spawn the session actor for `meta` + `entries`.
 async fn spawn_actor(
     inner: Arc<RuntimeInner>,
     validated_workspace: ValidatedWorkspacePath,
     mut meta: SessionMeta,
     mut entries: Vec<SessionEntry>,
+    rt_state: SessionRuntimeState,
     hub: Arc<EventHub>,
+    run_slots: Arc<Semaphore>,
 ) -> Result<Arc<SessionHandle>, RuntimeError> {
     let workspace = validated_workspace.into_path_buf();
     // Unified leaf-cursor reconciliation: legacy metadata missing a cursor is
@@ -857,26 +1516,40 @@ async fn spawn_actor(
     }
 
     let home = crate::config::home_dir();
-    let skills = Arc::new(SkillRegistry::discover(
-        &workspace,
-        home.as_deref(),
-        &inner.config.skills_extra_dirs,
-    ));
-    let instructions = discover_instructions(&workspace, &workspace);
+    let skills = if inner.host.discover_local_skills {
+        Arc::new(SkillRegistry::discover(
+            &workspace,
+            home.as_deref(),
+            &inner.config.skills_extra_dirs,
+        ))
+    } else {
+        Arc::new(SkillRegistry::default())
+    };
+    let instructions = if inner.host.discover_local_instructions {
+        discover_instructions(&workspace, &workspace)
+    } else {
+        Vec::new()
+    };
     let policy = PolicyEngine::new(
         meta.mode,
         &inner.config.permissions.allow,
         &inner.config.permissions.deny,
         &workspace,
     );
-    let sandbox = create_sandbox(SandboxPolicy {
-        mode: inner.config.sandbox.mode,
-        network: inner.config.sandbox.network,
-        workspace: workspace.clone(),
-        extra_writable: inner.config.sandbox.extra_writable.clone(),
+    let sandbox = inner.host.sandbox_override.clone().unwrap_or_else(|| {
+        create_sandbox(SandboxPolicy {
+            mode: inner.config.sandbox.mode,
+            network: inner.config.sandbox.network,
+            workspace: workspace.clone(),
+            extra_writable: inner.config.sandbox.extra_writable.clone(),
+        })
     });
     let hooks = HookEngine::new(inner.config.hooks.clone(), &workspace);
-    let branch = git_branch(&workspace);
+    let branch = if inner.host.enable_git_context {
+        git_branch(&workspace)
+    } else {
+        None
+    };
 
     let path = active_path(&entries, meta.leaf.as_ref());
     let items: Vec<Item> = path.iter().filter_map(|e| e.as_item()).collect();
@@ -902,11 +1575,24 @@ async fn spawn_actor(
         ..Default::default()
     };
 
+    let mut issued_approvals = HashSet::new();
+    let mut issued_questions = HashSet::new();
+    for inter in &rt_state.interactions {
+        match inter.kind {
+            InteractionKind::Approval => {
+                issued_approvals.insert(inter.request_id.clone());
+            }
+            InteractionKind::Question => {
+                issued_questions.insert(inter.request_id.clone());
+            }
+        }
+    }
+
     let state = LiveState {
         meta: meta.clone(),
         entries: std::mem::take(&mut entries),
         items,
-        queue: QueueState::default(),
+        queue: rt_state.queue,
         pending_approvals: Vec::new(),
         pending_questions: Vec::new(),
         running: false,
@@ -915,6 +1601,11 @@ async fn spawn_actor(
         context_from_provider: false,
         grants: Default::default(),
         discovered_tools: Default::default(),
+        generation: rt_state.generation.max(1),
+        idempotency: rt_state.idempotency,
+        runs: rt_state.runs,
+        interactions: rt_state.interactions,
+        last_activity_ms: now_ms(),
     };
     let shared = Arc::new(SharedSession {
         inner,
@@ -930,42 +1621,167 @@ async fn spawn_actor(
         auto_deny_approvals: false,
         mode_gate: tokio::sync::Mutex::new(()),
         policy_version: std::sync::atomic::AtomicU64::new(0),
-        issued_approvals: StdMutex::new(HashSet::new()),
-        issued_questions: StdMutex::new(HashSet::new()),
+        issued_approvals: StdMutex::new(issued_approvals),
+        issued_questions: StdMutex::new(issued_questions),
         persist_failure: StdMutex::new(None),
     });
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(actor_loop(shared, rx));
+    tokio::spawn(actor_loop(shared.clone(), rx, run_slots));
     Ok(Arc::new(SessionHandle {
         id: meta.id,
         hub,
         workspace,
+        shared,
         cmd_tx: tx,
     }))
 }
 
-fn start_turn(
+#[allow(clippy::too_many_arguments)]
+async fn start_durable_turn(
     shared: &Arc<SharedSession>,
+    run_slots: &Arc<Semaphore>,
     text: String,
     images: Vec<InputImage>,
     trigger: &str,
-) -> ActiveTurn {
+    idempotency_key: Option<String>,
+    request_digest: Option<String>,
+    parent_turn_id: Option<TurnId>,
+    output_schema: Option<serde_json::Value>,
+) -> Result<ActiveTurn, RuntimeError> {
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
     let turn_id = TurnId::new();
+    let now = now_ms();
+    let sid = shared.session_id();
+    let run = RunRecord {
+        turn_id: turn_id.clone(),
+        session_id: sid.clone(),
+        status: RunStatus::Running,
+        trigger: trigger.to_string(),
+        text: text.clone(),
+        images: images.clone(),
+        idempotency_key: idempotency_key.clone(),
+        parent_turn_id,
+        lease_owner: Some(format!("pid-{}", std::process::id())),
+        lease_expires_at: None,
+        error: None,
+        side_effect_uncertain: false,
+        pending_tool_intents: Vec::new(),
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+    };
+    let idem_rec = idempotency_key
+        .zip(request_digest)
+        .map(|(key, digest)| IdempotencyRecord {
+            key,
+            request_digest: digest,
+            outcome: SubmitOutcome::started(turn_id.clone()),
+            created_at: now,
+        });
+
+    // Commit run record, idempotency entry and initial TurnStarted event before
+    // replying or starting execution.
+    let ev = {
+        let _guard = shared.persist.lock().await;
+        let ev = shared.hub.allocate(
+            &sid,
+            Some(turn_id.clone()),
+            EventPayload::TurnStarted {
+                trigger: trigger.to_string(),
+            },
+        );
+        let mut candidate_rt = shared.snapshot_runtime_state();
+        candidate_rt.last_seq = candidate_rt.last_seq.max(ev.seq);
+        candidate_rt.runs.push(run.clone());
+        if let Some(ref rec) = idem_rec {
+            candidate_rt
+                .idempotency
+                .insert(rec.key.clone(), rec.clone());
+        }
+        shared
+            .inner
+            .store
+            .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
+            .await?;
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.runs.push(run);
+            if let Some(rec) = idem_rec {
+                st.idempotency.insert(rec.key.clone(), rec);
+            }
+            st.running = true;
+            st.last_activity_ms = now;
+        }
+        shared.hub.publish_allocated(ev)
+    };
+    shared
+        .inner
+        .audit
+        .record_event(&sid, Some(&turn_id), &ev.payload);
+
     let cancel = CancellationToken::new();
-    let control = TurnControl::new(shared.clone(), turn_id.clone(), cancel.clone(), 0);
+    let mut control = TurnControl::new(shared.clone(), turn_id.clone(), cancel.clone(), 0);
+    if let Some(ref schema) = output_schema {
+        let schema_str = serde_json::to_string_pretty(schema).unwrap_or_default();
+        control.system_note = Some(format!(
+            "## Structured Output Requirement\nYou MUST respond with valid JSON conforming to the following JSON Schema (output raw JSON with no surrounding prose):\n```json\n{schema_str}\n```"
+        ));
+    }
     let steering = control.steering.clone();
     let approvals = control.approvals.clone();
     let questions = control.questions.clone();
-    shared.state.lock().unwrap().running = true;
-    shared.emit(
-        Some(turn_id.clone()),
-        EventPayload::TurnStarted {
-            trigger: trigger.to_string(),
-        },
-    );
     let shared2 = shared.clone();
-    let task = tokio::spawn(async move { run_turn(shared2, control, text, images).await });
-    ActiveTurn {
+    let slots = run_slots.clone();
+    let task_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        let _permit = tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => {
+                return TurnReport {
+                    status: TurnStatus::Cancelled,
+                    final_text: None,
+                    usage: Usage::default(),
+                    cost_usd: 0.0,
+                    context: None,
+                    error: None,
+                    duration_ms: 0,
+                    model_ms: 0,
+                    tool_ms: 0,
+                };
+            }
+            p = slots.acquire_owned() => match p {
+                Ok(permit) => permit,
+                Err(_) => return TurnReport::failed("runtime shutting down"),
+            }
+        };
+        let mut report = run_turn(shared2, control, text, images).await;
+        if let Some(schema) = output_schema
+            && report.status == TurnStatus::Completed
+        {
+            let raw = report.final_text.as_deref().unwrap_or("");
+            match ris_protocol::parse_structured_json(raw) {
+                Ok(parsed) => {
+                    if let Err(errs) = ris_protocol::validate_json_schema(&schema, &parsed) {
+                        report.status = TurnStatus::Failed;
+                        report.error = Some(format!(
+                            "output schema validation failed: {}",
+                            errs.join("; ")
+                        ));
+                    }
+                }
+                Err(e) => {
+                    report.status = TurnStatus::Failed;
+                    report.error = Some(format!("output schema validation failed: {e}"));
+                }
+            }
+        }
+        report
+    });
+    Ok(ActiveTurn {
         turn_id,
         cancel,
         steering,
@@ -973,14 +1789,26 @@ fn start_turn(
         questions,
         task,
         cancelling: false,
-    }
+    })
 }
 
 async fn actor_loop(
     shared: Arc<SharedSession>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<ActorCommand>,
+    run_slots: Arc<Semaphore>,
 ) {
     let mut active: Option<ActiveTurn> = None;
+
+    // On crash recovery, automatically resume any durable (`Enqueue`) inputs.
+    if let Some(q) = shared.pop_next_queued(true)
+        && let Ok(new_at) = start_durable_turn(
+            &shared, &run_slots, q.text, q.images, "enqueue", None, None, None, None,
+        )
+        .await
+    {
+        active = Some(new_at);
+    }
+
     loop {
         if active.is_some() {
             enum Outcome {
@@ -997,7 +1825,7 @@ async fn actor_loop(
             };
             match outcome {
                 Outcome::Cmd(Some(cmd)) => {
-                    if handle_command(&shared, cmd, &mut active).await {
+                    if handle_command(&shared, &run_slots, cmd, &mut active).await {
                         break;
                     }
                 }
@@ -1013,18 +1841,23 @@ async fn actor_loop(
                 Outcome::Finished(res) => {
                     let at = active.take().unwrap();
                     let report = finish_turn(&shared, &at, res).await;
-                    if report.status == TurnStatus::Completed
-                        && let Some(q) = shared.pop_followup()
-                    {
-                        let new_at = start_turn(&shared, q.text, q.images, "followup");
-                        active = Some(new_at);
+                    let only_durable = report.status != TurnStatus::Completed;
+                    if let Some(q) = shared.pop_next_queued(only_durable) {
+                        let trigger = if q.durable { "enqueue" } else { "followup" };
+                        if let Ok(new_at) = start_durable_turn(
+                            &shared, &run_slots, q.text, q.images, trigger, None, None, None, None,
+                        )
+                        .await
+                        {
+                            active = Some(new_at);
+                        }
                     }
                 }
             }
         } else {
             match rx.recv().await {
                 Some(cmd) => {
-                    if handle_command(&shared, cmd, &mut active).await {
+                    if handle_command(&shared, &run_slots, cmd, &mut active).await {
                         break;
                     }
                 }
@@ -1059,6 +1892,7 @@ async fn finish_turn(
         let mut st = shared.state.lock().unwrap();
         st.running = false;
         st.context.cost_usd = total_cost;
+        st.last_activity_ms = now_ms();
     }
     if let Some(mut ctx) = report.context.clone() {
         ctx.cost_usd = total_cost;
@@ -1083,75 +1917,149 @@ async fn finish_turn(
         report.status = TurnStatus::Failed;
         report.error = Some(format!("persistence failure: {err}"));
     }
-    shared.emit(
-        Some(at.turn_id.clone()),
-        EventPayload::TurnCompleted(TurnCompletedInfo {
-            status: report.status,
-            usage: report.usage,
-            error: report.error.clone(),
-            duration_ms: report.duration_ms,
-            model_ms: report.model_ms,
-            tool_ms: report.tool_ms,
-        }),
-    );
+    let run_status = match report.status {
+        TurnStatus::Completed => RunStatus::Completed,
+        TurnStatus::Cancelled => RunStatus::Cancelled,
+        TurnStatus::Interrupted => RunStatus::Interrupted,
+        TurnStatus::Failed | TurnStatus::MaxSteps | TurnStatus::BudgetExceeded => RunStatus::Failed,
+    };
+    shared.record_run_status(&at.turn_id, run_status, report.error.clone());
+    let completed_payload = EventPayload::TurnCompleted(TurnCompletedInfo {
+        status: report.status,
+        usage: report.usage,
+        error: report.error.clone(),
+        duration_ms: report.duration_ms,
+        model_ms: report.model_ms,
+        tool_ms: report.tool_ms,
+    });
+    if shared
+        .emit_durable(Some(at.turn_id.clone()), completed_payload.clone())
+        .await
+        .is_err()
+    {
+        // Persistence failed earlier or on final commit: still notify live
+        // subscribers of the terminal Failed status so they never hang.
+        shared.emit(Some(at.turn_id.clone()), completed_payload);
+    }
     report
 }
 
 /// Handle one command. Returns true when the actor should shut down.
 async fn handle_command(
     shared: &Arc<SharedSession>,
+    run_slots: &Arc<Semaphore>,
     cmd: ActorCommand,
     active: &mut Option<ActiveTurn>,
 ) -> bool {
+    shared.touch_activity();
     match cmd {
         ActorCommand::Submit { req, reply } => {
             let text_ok = !req.text.trim().is_empty();
             if !text_ok && req.images.is_empty() {
-                let _ = reply.send(SubmitOutcome::rejected("message is empty"));
+                let _ = reply.send(Ok(SubmitOutcome::rejected("message is empty")));
                 return false;
             }
+            let effective_key = req
+                .idempotency_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| req.client_id.as_deref().filter(|s| !s.is_empty()))
+                .map(str::to_string);
+            let digest = request_digest(&req);
+
+            if let Some(ref key) = effective_key {
+                let existing = shared.state.lock().unwrap().idempotency.get(key).cloned();
+                if let Some(rec) = existing {
+                    if rec.request_digest == digest {
+                        let _ = reply.send(Ok(rec.outcome));
+                    } else {
+                        let _ = reply.send(Err(RuntimeError::Conflict(format!(
+                            "idempotency key `{key}` was already used with a different request payload"
+                        ))));
+                    }
+                    return false;
+                }
+            }
+
             let text = req.text.clone();
             let images = req.images.clone();
             match active.as_mut() {
                 None => {
-                    let at = start_turn(shared, text, images, "user");
-                    let tid = at.turn_id.clone();
-                    *active = Some(at);
-                    let _ = reply.send(SubmitOutcome::started(tid));
+                    let trigger = if req.mode == SubmitMode::Enqueue {
+                        "enqueue"
+                    } else {
+                        "user"
+                    };
+                    match start_durable_turn(
+                        shared,
+                        run_slots,
+                        text,
+                        images,
+                        trigger,
+                        effective_key,
+                        Some(digest),
+                        None,
+                        req.output_schema,
+                    )
+                    .await
+                    {
+                        Ok(at) => {
+                            let tid = at.turn_id.clone();
+                            *active = Some(at);
+                            let _ = reply.send(Ok(SubmitOutcome::started(tid)));
+                        }
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                        }
+                    }
                 }
                 Some(at) => {
-                    if at.cancelling {
+                    let busy_mode = if at.cancelling {
                         match req.mode {
-                            SubmitMode::StartOrReject => {
-                                let _ = reply.send(SubmitOutcome::rejected(
-                                    "the current turn is cancelling; try again shortly",
-                                ));
-                            }
-                            _ => {
-                                let q = shared.push_followup(text, images);
-                                let _ = reply.send(SubmitOutcome::queued(q.id));
-                            }
+                            SubmitMode::StartOrReject => SubmitMode::StartOrReject,
+                            SubmitMode::Enqueue => SubmitMode::Enqueue,
+                            _ => SubmitMode::StartOrQueue,
                         }
                     } else {
-                        match req.mode {
-                            SubmitMode::StartOrReject => {
-                                let _ = reply.send(SubmitOutcome::rejected(
-                                    "session is busy with an active turn",
-                                ));
-                            }
-                            SubmitMode::StartOrQueue => {
-                                let q = shared.push_followup(text, images);
-                                let _ = reply.send(SubmitOutcome::queued(q.id));
-                            }
-                            SubmitMode::StartOrSteer => {
-                                if !images.is_empty() {
-                                    let _ = reply.send(SubmitOutcome::rejected(
-                                        "steering accepts text only; queue the message with images instead",
-                                    ));
-                                } else {
-                                    let q = shared.push_steer(&at.steering, text);
-                                    let _ = reply.send(SubmitOutcome::steered(q.id));
-                                }
+                        req.mode
+                    };
+                    match busy_mode {
+                        SubmitMode::StartOrReject => {
+                            let msg = if at.cancelling {
+                                "the current turn is cancelling; try again shortly"
+                            } else {
+                                "session is busy with an active turn"
+                            };
+                            let _ = reply.send(Ok(SubmitOutcome::rejected(msg)));
+                        }
+                        SubmitMode::StartOrQueue | SubmitMode::Enqueue => {
+                            let durable = busy_mode == SubmitMode::Enqueue;
+                            let res = commit_queue_submission(
+                                shared,
+                                text,
+                                images,
+                                durable,
+                                effective_key,
+                                digest,
+                            )
+                            .await;
+                            let _ = reply.send(res);
+                        }
+                        SubmitMode::StartOrSteer => {
+                            if !images.is_empty() {
+                                let _ = reply.send(Ok(SubmitOutcome::rejected(
+                                    "steering accepts text only; queue the message with images instead",
+                                )));
+                            } else {
+                                let res = commit_steer_submission(
+                                    shared,
+                                    &at.steering,
+                                    text,
+                                    effective_key,
+                                    digest,
+                                )
+                                .await;
+                                let _ = reply.send(res);
                             }
                         }
                     }
@@ -1178,12 +2086,15 @@ async fn handle_command(
                 Some(at) => at.approvals.resolve(&request_id, choice),
                 None => Err(if shared.approval_was_issued(&request_id) {
                     RuntimeError::Conflict(format!(
-                        "approval request {request_id} is no longer pending (the turn ended or was cancelled)"
+                        "approval request {request_id} is no longer pending (the turn ended, was cancelled, or expired after restart)"
                     ))
                 } else {
                     RuntimeError::NotFound(format!("approval request {request_id}"))
                 }),
             };
+            if res.is_ok() {
+                let _ = shared.persist_runtime_state().await;
+            }
             let _ = reply.send(res);
         }
         ActorCommand::AnswerQuestion {
@@ -1195,12 +2106,15 @@ async fn handle_command(
                 Some(at) => at.questions.resolve(&request_id, answer),
                 None => Err(if shared.question_was_issued(&request_id) {
                     RuntimeError::Conflict(format!(
-                        "question request {request_id} is no longer pending (the turn ended or was cancelled)"
+                        "question request {request_id} is no longer pending (the turn ended, was cancelled, or expired after restart)"
                     ))
                 } else {
                     RuntimeError::NotFound(format!("question request {request_id}"))
                 }),
             };
+            if res.is_ok() {
+                let _ = shared.persist_runtime_state().await;
+            }
             let _ = reply.send(res);
         }
         ActorCommand::SetMode { mode, reply } => {
@@ -1281,14 +2195,105 @@ async fn handle_command(
                 let _ = reply.send(res);
             }
         }
-        ActorCommand::RemoveQueued { queue_id, reply } => {
+        ActorCommand::EditQueued {
+            queue_id,
+            text,
+            expected_revision,
+            reply,
+        } => {
             let steering = active.as_ref().map(|a| a.steering.clone());
-            let removed = shared.remove_queued(&queue_id, steering.as_ref());
-            let _ = reply.send(if removed {
-                Ok(())
-            } else {
-                Err(RuntimeError::NotFound(format!("queue item {queue_id}")))
-            });
+            let res = shared.edit_queued(&queue_id, text, expected_revision, steering.as_ref());
+            if res.is_ok() {
+                let _ = shared.persist_runtime_state().await;
+            }
+            let _ = reply.send(res);
+        }
+        ActorCommand::RemoveQueued {
+            queue_id,
+            expected_revision,
+            reply,
+        } => {
+            let steering = active.as_ref().map(|a| a.steering.clone());
+            let res = shared
+                .remove_queued_checked(&queue_id, expected_revision, steering.as_ref())
+                .map(|_| ());
+            if res.is_ok() {
+                let _ = shared.persist_runtime_state().await;
+            }
+            let _ = reply.send(res);
+        }
+        ActorCommand::ClearQueue {
+            expected_revision,
+            reply,
+        } => {
+            let steering = active.as_ref().map(|a| a.steering.clone());
+            let res = shared.clear_queue(expected_revision, steering.as_ref());
+            if res.is_ok() {
+                let _ = shared.persist_runtime_state().await;
+            }
+            let _ = reply.send(res);
+        }
+        ActorCommand::GetRuns { reply } => {
+            let runs = shared.state.lock().unwrap().runs.clone();
+            let _ = reply.send(runs);
+        }
+        ActorCommand::RetryRun {
+            turn_id,
+            confirm_side_effects,
+            reply,
+        } => {
+            if active.is_some() {
+                let _ = reply.send(Err(RuntimeError::Busy(
+                    "session is busy with an active turn".into(),
+                )));
+                return false;
+            }
+            let target = shared
+                .state
+                .lock()
+                .unwrap()
+                .runs
+                .iter()
+                .find(|r| r.turn_id == turn_id)
+                .cloned();
+            let Some(run) = target else {
+                let _ = reply.send(Err(RuntimeError::NotFound(format!("run {turn_id}"))));
+                return false;
+            };
+            if run.status == RunStatus::Completed {
+                let _ = reply.send(Err(RuntimeError::Conflict(format!(
+                    "run {turn_id} already completed"
+                ))));
+                return false;
+            }
+            if run.side_effect_uncertain && !confirm_side_effects {
+                let _ = reply.send(Err(RuntimeError::Conflict(format!(
+                    "run {turn_id} was interrupted during a side-effecting tool call; verify external state and pass confirm_side_effects=true to retry"
+                ))));
+                return false;
+            }
+            match start_durable_turn(
+                shared,
+                run_slots,
+                run.text,
+                run.images,
+                "retry",
+                None,
+                None,
+                Some(turn_id),
+                None,
+            )
+            .await
+            {
+                Ok(at) => {
+                    let tid = at.turn_id.clone();
+                    *active = Some(at);
+                    let _ = reply.send(Ok(SubmitOutcome::started(tid)));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
         }
         ActorCommand::GetSnapshot { reply } => {
             let _ = reply.send(shared.snapshot());
@@ -1317,6 +2322,149 @@ async fn handle_command(
         }
     }
     false
+}
+
+async fn commit_queue_submission(
+    shared: &Arc<SharedSession>,
+    text: String,
+    images: Vec<InputImage>,
+    durable: bool,
+    idempotency_key: Option<String>,
+    digest: String,
+) -> Result<SubmitOutcome, RuntimeError> {
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
+    let now = now_ms();
+    let sid = shared.session_id();
+    let input = QueuedInput {
+        id: QueueId::new().0,
+        text,
+        images,
+        created_at: now,
+        durable,
+        idempotency_key: idempotency_key.clone(),
+    };
+    let outcome = SubmitOutcome::queued(input.id.clone());
+    let idem_rec = idempotency_key.map(|key| IdempotencyRecord {
+        key,
+        request_digest: digest,
+        outcome: outcome.clone(),
+        created_at: now,
+    });
+    let _guard = shared.persist.lock().await;
+    let mut candidate_rt = shared.snapshot_runtime_state();
+    candidate_rt.queue.followups.push(input.clone());
+    candidate_rt.queue.revision += 1;
+    let ev = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::QueueUpdated {
+            queue: candidate_rt.queue.clone(),
+        },
+    );
+    candidate_rt.last_seq = candidate_rt.last_seq.max(ev.seq);
+    if let Some(ref rec) = idem_rec {
+        candidate_rt
+            .idempotency
+            .insert(rec.key.clone(), rec.clone());
+    }
+    shared
+        .inner
+        .store
+        .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
+        .await?;
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.queue = candidate_rt.queue;
+        if let Some(rec) = idem_rec {
+            st.idempotency.insert(rec.key.clone(), rec);
+        }
+        st.last_activity_ms = now;
+    }
+    let published = shared.hub.publish_allocated(ev);
+    shared
+        .inner
+        .audit
+        .record_event(&sid, None, &published.payload);
+    Ok(outcome)
+}
+
+async fn commit_steer_submission(
+    shared: &Arc<SharedSession>,
+    steering: &Arc<StdMutex<VecDeque<QueuedInput>>>,
+    text: String,
+    idempotency_key: Option<String>,
+    digest: String,
+) -> Result<SubmitOutcome, RuntimeError> {
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
+    let now = now_ms();
+    let sid = shared.session_id();
+    let input = QueuedInput {
+        id: QueueId::new().0,
+        text: text.clone(),
+        images: Vec::new(),
+        created_at: now,
+        durable: false,
+        idempotency_key: idempotency_key.clone(),
+    };
+    let outcome = SubmitOutcome::steered(input.id.clone());
+    let idem_rec = idempotency_key.map(|key| IdempotencyRecord {
+        key,
+        request_digest: digest,
+        outcome: outcome.clone(),
+        created_at: now,
+    });
+    let _guard = shared.persist.lock().await;
+    let mut candidate_rt = shared.snapshot_runtime_state();
+    candidate_rt.queue.steering.push(input.clone());
+    candidate_rt.queue.revision += 1;
+    let ev1 = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::InputSteered {
+            queue_id: input.id.clone(),
+            text,
+        },
+    );
+    let ev2 = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::QueueUpdated {
+            queue: candidate_rt.queue.clone(),
+        },
+    );
+    candidate_rt.last_seq = candidate_rt.last_seq.max(ev2.seq);
+    if let Some(ref rec) = idem_rec {
+        candidate_rt
+            .idempotency
+            .insert(rec.key.clone(), rec.clone());
+    }
+    shared
+        .inner
+        .store
+        .commit_submission(&sid, &candidate_rt, &[ev1.clone(), ev2.clone()])
+        .await?;
+    steering.lock().unwrap().push_back(input);
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.queue = candidate_rt.queue;
+        if let Some(rec) = idem_rec {
+            st.idempotency.insert(rec.key.clone(), rec);
+        }
+        st.last_activity_ms = now;
+    }
+    let p1 = shared.hub.publish_allocated(ev1);
+    let p2 = shared.hub.publish_allocated(ev2);
+    shared.inner.audit.record_event(&sid, None, &p1.payload);
+    shared.inner.audit.record_event(&sid, None, &p2.payload);
+    Ok(outcome)
 }
 
 fn current_turn(active: &Option<ActiveTurn>) -> Option<TurnId> {

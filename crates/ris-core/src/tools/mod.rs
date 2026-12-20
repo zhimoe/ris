@@ -6,8 +6,8 @@ pub mod web;
 
 use async_trait::async_trait;
 use ris_protocol::{
-    CallId, PermissionDescriptor, SessionId, TodoItem, ToolOutput, ToolPresentation, ToolSpec,
-    TurnId,
+    CallId, PermissionDescriptor, SessionId, TodoItem, ToolOutput, ToolPresentation, ToolPreset,
+    ToolSpec, TurnId,
 };
 use ris_sandbox::Sandbox;
 use ris_skills::SkillRegistry;
@@ -282,19 +282,54 @@ impl ToolRegistry {
 
     /// Register built-in coding/agent tools.
     pub fn with_builtins() -> Self {
+        Self::for_preset(ToolPreset::Coding)
+    }
+
+    /// Assemble a `ToolRegistry` for the requested preset.
+    pub fn for_preset(preset: ToolPreset) -> Self {
         let mut r = Self::new();
-        r.register(Arc::new(fs::ReadTool));
-        r.register(Arc::new(fs::WriteTool));
-        r.register(Arc::new(fs::EditTool));
-        r.register(Arc::new(fs::LsTool));
-        r.register(Arc::new(fs::GlobTool));
-        r.register(Arc::new(fs::GrepTool));
-        r.register(Arc::new(shell::ShellTool));
-        r.register(Arc::new(web::WebFetchTool));
-        r.register(Arc::new(misc::UpdatePlanTool));
-        r.register(Arc::new(misc::UseSkillTool));
-        r.register(Arc::new(misc::TaskTool));
-        r.register(Arc::new(misc::AskUserTool));
+        match preset {
+            ToolPreset::Custom => {}
+            ToolPreset::Minimal => {
+                r.register(Arc::new(misc::AskUserTool));
+            }
+            ToolPreset::Research => {
+                r.register(Arc::new(fs::ReadTool));
+                r.register(Arc::new(fs::LsTool));
+                r.register(Arc::new(fs::GlobTool));
+                r.register(Arc::new(fs::GrepTool));
+                r.register(Arc::new(web::WebFetchTool));
+                r.register(Arc::new(misc::AskUserTool));
+                r.register(Arc::new(misc::TaskTool));
+            }
+            ToolPreset::Office => {
+                r.register(Arc::new(fs::ReadTool));
+                r.register(Arc::new(fs::WriteTool));
+                r.register(Arc::new(fs::EditTool));
+                r.register(Arc::new(fs::LsTool));
+                r.register(Arc::new(fs::GlobTool));
+                r.register(Arc::new(shell::ShellTool));
+                r.register(Arc::new(web::WebFetchTool));
+                r.register(Arc::new(misc::UpdatePlanTool));
+                r.register(Arc::new(misc::UseSkillTool));
+                r.register(Arc::new(misc::TaskTool));
+                r.register(Arc::new(misc::AskUserTool));
+            }
+            ToolPreset::Coding => {
+                r.register(Arc::new(fs::ReadTool));
+                r.register(Arc::new(fs::WriteTool));
+                r.register(Arc::new(fs::EditTool));
+                r.register(Arc::new(fs::LsTool));
+                r.register(Arc::new(fs::GlobTool));
+                r.register(Arc::new(fs::GrepTool));
+                r.register(Arc::new(shell::ShellTool));
+                r.register(Arc::new(web::WebFetchTool));
+                r.register(Arc::new(misc::UpdatePlanTool));
+                r.register(Arc::new(misc::UseSkillTool));
+                r.register(Arc::new(misc::TaskTool));
+                r.register(Arc::new(misc::AskUserTool));
+            }
+        }
         r
     }
 }

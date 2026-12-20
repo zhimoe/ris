@@ -5,12 +5,14 @@
 //! runtime's configured workspace root, and the runtime rejects session `cwd`
 //! values outside it.
 
+mod compat_mote;
+
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures::Stream;
 use ris_core::{AgentRuntime, RuntimeError};
@@ -40,6 +42,7 @@ pub enum ApiError {
     BadRequest(String),
     Conflict(String),
     Unauthorized(String),
+    PayloadTooLarge(String),
     Internal(String),
 }
 
@@ -49,6 +52,7 @@ impl From<RuntimeError> for ApiError {
             RuntimeError::NotFound(m) => ApiError::NotFound(m),
             RuntimeError::Busy(m) => ApiError::Conflict(m),
             RuntimeError::Conflict(m) => ApiError::Conflict(m),
+            RuntimeError::QuotaExceeded(m) => ApiError::PayloadTooLarge(m),
             RuntimeError::InvalidInput(m) => ApiError::BadRequest(m),
             RuntimeError::Config(m) => ApiError::BadRequest(m.to_string()),
             RuntimeError::Storage(m) => ApiError::Internal(m),
@@ -64,6 +68,7 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m, "bad_request"),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m, "conflict"),
             ApiError::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m, "unauthorized"),
+            ApiError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m, "quota_exceeded"),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m, "internal"),
         };
         (
@@ -96,7 +101,7 @@ async fn auth_middleware(
     next: Next,
 ) -> Response {
     if let Some(token) = &state.token
-        && req.uri().path().starts_with("/v1/")
+        && (req.uri().path().starts_with("/v1/") || req.uri().path().starts_with("/api/v1/"))
     {
         let provided = req
             .headers()
@@ -114,10 +119,19 @@ async fn auth_middleware(
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
+    let artifact_upload_route = Router::new()
+        .route(
+            "/v1/sessions/{id}/artifacts",
+            get(list_artifacts).post(upload_artifact),
+        )
+        .layer(DefaultBodyLimit::max(50 * 1024 * 1024));
+
     let mut router = Router::new()
         .route("/", get(index_page))
         .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .route("/v1/models", get(get_models))
+        .route("/v1/diagnostics", get(get_diagnostics))
         .route("/v1/sessions", get(list_sessions).post(create_session))
         .route(
             "/v1/sessions/{id}",
@@ -126,6 +140,8 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/messages", post(post_message))
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/sessions/{id}/cancel", post(cancel_turn))
+        .route("/v1/sessions/{id}/runs", get(list_runs))
+        .route("/v1/sessions/{id}/runs/{turn_id}/retry", post(retry_run))
         .route("/v1/sessions/{id}/approvals/{request_id}", post(approve))
         .route(
             "/v1/sessions/{id}/questions/{request_id}",
@@ -136,12 +152,34 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/sessions/{id}/compact", post(compact))
         .route("/v1/sessions/{id}/rewind", post(rewind))
         .route("/v1/sessions/{id}/fork", post(fork))
-        .route("/v1/sessions/{id}/queue/{queue_id}", delete(remove_queued))
+        .route("/v1/sessions/{id}/queue", delete(clear_queue))
+        .route(
+            "/v1/sessions/{id}/queue/{queue_id}",
+            patch(edit_queued).delete(remove_queued),
+        )
+        .route(
+            "/v1/sessions/{id}/artifacts/publish",
+            post(publish_artifact),
+        )
+        .route(
+            "/v1/sessions/{id}/artifacts/cleanup",
+            post(cleanup_artifacts),
+        )
+        .route(
+            "/v1/sessions/{id}/artifacts/{artifact_id}",
+            get(get_artifact_meta).delete(delete_artifact),
+        )
+        .route(
+            "/v1/sessions/{id}/artifacts/{artifact_id}/content",
+            get(download_artifact),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .merge(artifact_upload_route)
+        .merge(compat_mote::router(state.clone()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ))
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state.clone());
     if let Some(origin) = state
         .cors_origin
@@ -151,8 +189,19 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         router = router.layer(
             CorsLayer::new()
                 .allow_origin(origin)
-                .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT]),
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
+                .allow_headers([
+                    header::AUTHORIZATION,
+                    header::CONTENT_TYPE,
+                    header::ACCEPT,
+                    header::HeaderName::from_static("idempotency-key"),
+                ]),
         );
     }
     router
@@ -224,6 +273,22 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
+async fn ready(State(state): State<Arc<ServerState>>) -> Response {
+    if state.runtime.is_ready() {
+        (StatusCode::OK, Json(json!({"ready": true}))).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ready": false})),
+        )
+            .into_response()
+    }
+}
+
+async fn get_diagnostics(State(state): State<Arc<ServerState>>) -> Json<RuntimeDiagnostics> {
+    Json(state.runtime.diagnostics().await)
+}
+
 async fn get_models(State(state): State<Arc<ServerState>>) -> Json<ModelsResponse> {
     let cfg = state.runtime.config();
     Json(ModelsResponse {
@@ -273,8 +338,43 @@ async fn delete_session_handler(
 async fn post_message(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
-    Json(req): Json<SubmitRequest>,
+    headers: HeaderMap,
+    Json(mut req): Json<SubmitRequest>,
 ) -> Result<Response, ApiError> {
+    let header_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let body_client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body_idem_key = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(hk), Some(bk)) = (header_key.as_deref(), body_idem_key)
+        && hk != bk
+    {
+        return Err(ApiError::BadRequest(
+            "Idempotency-Key header conflicts with body idempotency_key".into(),
+        ));
+    }
+    if let (Some(hk), Some(cid)) = (header_key.as_deref(), body_client_id)
+        && hk != cid
+    {
+        return Err(ApiError::BadRequest(
+            "Idempotency-Key header conflicts with body client_id".into(),
+        ));
+    }
+    if let Some(hk) = header_key {
+        req.idempotency_key = Some(hk);
+    }
+
     let sid = parse_session_id(&id)?;
     let outcome = state.runtime.submit(&sid, req).await?;
     match outcome.result() {
@@ -286,6 +386,29 @@ async fn post_message(
         }
         SubmitResult::Started => Ok((StatusCode::OK, Json(outcome)).into_response()),
     }
+}
+
+async fn list_runs(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<RunsResponse>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let runs = state.runtime.runs(&sid).await?;
+    Ok(Json(RunsResponse { runs }))
+}
+
+async fn retry_run(
+    State(state): State<Arc<ServerState>>,
+    Path((id, turn_id)): Path<(String, String)>,
+    body: Option<Json<RetryRunRequest>>,
+) -> Result<Json<SubmitOutcome>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let confirm = body.map(|b| b.confirm_side_effects).unwrap_or(false);
+    let outcome = state
+        .runtime
+        .retry_run(&sid, TurnId::from(turn_id), confirm)
+        .await?;
+    Ok(Json(outcome))
 }
 
 async fn cancel_turn(
@@ -400,13 +523,171 @@ async fn fork(
     Ok(Json(snap))
 }
 
+#[derive(Deserialize, Default)]
+struct RevisionQuery {
+    expected_revision: Option<u64>,
+}
+
+async fn edit_queued(
+    State(state): State<Arc<ServerState>>,
+    Path((id, queue_id)): Path<(String, String)>,
+    Json(body): Json<QueueEditRequest>,
+) -> Result<Json<QueueState>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let queue = state
+        .runtime
+        .edit_queued(&sid, &queue_id, body.text, body.expected_revision)
+        .await?;
+    Ok(Json(queue))
+}
+
 async fn remove_queued(
     State(state): State<Arc<ServerState>>,
     Path((id, queue_id)): Path<(String, String)>,
+    Query(query): Query<RevisionQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let sid = parse_session_id(&id)?;
-    state.runtime.remove_queued(&sid, &queue_id).await?;
+    state
+        .runtime
+        .remove_queued_checked(&sid, &queue_id, query.expected_revision)
+        .await?;
     Ok(Json(json!({"ok": true})))
+}
+
+async fn clear_queue(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Query(query): Query<RevisionQuery>,
+) -> Result<Json<QueueState>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let queue = state
+        .runtime
+        .clear_queue(&sid, query.expected_revision)
+        .await?;
+    Ok(Json(queue))
+}
+
+#[derive(Deserialize, Default)]
+struct UploadArtifactQuery {
+    name: Option<String>,
+    kind: Option<String>,
+    source_turn_id: Option<String>,
+    ttl_seconds: Option<u64>,
+}
+
+async fn list_artifacts(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ArtifactsResponse>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let resp = state.runtime.list_artifacts(&sid).await?;
+    Ok(Json(resp))
+}
+
+async fn upload_artifact(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Query(query): Query<UploadArtifactQuery>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let name = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("missing `name` query parameter".into()))?;
+    let kind = match query.kind.as_deref() {
+        Some(raw) => ArtifactKind::parse(raw)
+            .ok_or_else(|| ApiError::BadRequest(format!("invalid artifact kind `{raw}`")))?,
+        None => ArtifactKind::Input,
+    };
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let source_turn_id = query.source_turn_id.map(TurnId::from);
+    let rec = state
+        .runtime
+        .upload_artifact(
+            &sid,
+            kind,
+            name,
+            content_type,
+            source_turn_id,
+            query.ttl_seconds,
+            &body,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(rec)).into_response())
+}
+
+async fn publish_artifact(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(req): Json<PublishArtifactRequest>,
+) -> Result<Response, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let rec = state.runtime.publish_workspace_artifact(&sid, req).await?;
+    Ok((StatusCode::CREATED, Json(rec)).into_response())
+}
+
+async fn get_artifact_meta(
+    State(state): State<Arc<ServerState>>,
+    Path((id, artifact_id)): Path<(String, String)>,
+) -> Result<Json<ArtifactRecord>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let rec = state.runtime.get_artifact_meta(&sid, &artifact_id).await?;
+    Ok(Json(rec))
+}
+
+async fn download_artifact(
+    State(state): State<Arc<ServerState>>,
+    Path((id, artifact_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let (rec, bytes) = state.runtime.get_artifact(&sid, &artifact_id).await?;
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm.trim() == rec.etag
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, rec.etag.clone())]).into_response());
+    }
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(&rec.content_type) {
+        resp_headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&rec.etag) {
+        resp_headers.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&rec.sha256) {
+        resp_headers.insert(header::HeaderName::from_static("x-content-sha256"), v);
+    }
+    let disp = format!("attachment; filename=\"{}\"", rec.name.replace('"', "_"));
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok((StatusCode::OK, resp_headers, bytes).into_response())
+}
+
+async fn delete_artifact(
+    State(state): State<Arc<ServerState>>,
+    Path((id, artifact_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    state.runtime.delete_artifact(&sid, &artifact_id).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn cleanup_artifacts(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ArtifactCleanupReport>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let report = state.runtime.cleanup_artifacts(&sid).await?;
+    Ok(Json(report))
 }
 
 #[derive(Deserialize)]

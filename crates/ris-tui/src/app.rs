@@ -776,6 +776,8 @@ impl App {
                     images: vec![],
                     mode: SubmitMode::StartOrQueue,
                     client_id: None,
+                    idempotency_key: None,
+                    output_schema: None,
                 },
             });
             return;
@@ -830,6 +832,8 @@ impl App {
                 images: vec![],
                 mode: SubmitMode::StartOrSteer,
                 client_id: None,
+                idempotency_key: None,
+                output_schema: None,
             },
         });
     }
@@ -1995,6 +1999,7 @@ fn status_label(s: TurnStatus) -> &'static str {
         TurnStatus::Completed => "completed",
         TurnStatus::Cancelled => "cancelled",
         TurnStatus::Failed => "failed",
+        TurnStatus::Interrupted => "interrupted",
         TurnStatus::MaxSteps => "max steps reached",
         TurnStatus::BudgetExceeded => "token budget exceeded",
     }

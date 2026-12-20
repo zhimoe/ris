@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(crate) enum OutputFormat {
     Text,
     Json,
+    FinalJson,
 }
 
 /// Which existing session headless `ris run` should continue.
@@ -70,14 +71,21 @@ async fn resolve_local_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_local(
     cfg: RuntimeConfig,
     prompt: String,
     format: OutputFormat,
     quiet: bool,
     resume: Option<ResumeTarget>,
+    output_schema: Option<serde_json::Value>,
+    preset: ToolPreset,
 ) -> i32 {
-    let runtime = match AgentRuntime::new(cfg).await {
+    let runtime = match ris_core::RuntimeBuilder::new(cfg)
+        .tool_preset(preset)
+        .build()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!("ris: {e}");
@@ -123,6 +131,7 @@ pub(crate) async fn run_local(
             SubmitRequest {
                 text: prompt,
                 mode: SubmitMode::StartOrReject,
+                output_schema,
                 ..Default::default()
             },
         )
@@ -248,6 +257,7 @@ pub(crate) async fn run_remote(
     format: OutputFormat,
     quiet: bool,
     resume: Option<ResumeTarget>,
+    output_schema: Option<serde_json::Value>,
 ) -> i32 {
     let snap = match resolve_remote_snapshot(&client, &create, resume).await {
         Ok(s) => s,
@@ -270,6 +280,7 @@ pub(crate) async fn run_remote(
             &SubmitRequest {
                 text: prompt,
                 mode: SubmitMode::StartOrReject,
+                output_schema,
                 ..Default::default()
             },
         )
@@ -374,17 +385,28 @@ async fn drive_events(
 ) -> i32 {
     let mut at_line_start = true;
     let mut last_error_printed: Option<String> = None;
+    let mut last_agent_text = String::new();
+    let mut last_turn_id: Option<TurnId> = None;
     loop {
         let Some(ev) = next_event(src).await else {
             eprintln!("ris: event stream closed before the turn completed");
             return 1;
         };
+        if ev.turn_id.is_some() {
+            last_turn_id = ev.turn_id.clone();
+        }
+        if let EventPayload::ItemCompleted { item } = &ev.payload
+            && let ItemKind::AgentMessage { text } = &item.kind
+        {
+            last_agent_text = text.clone();
+        }
         match format {
             OutputFormat::Json => {
                 if let Ok(line) = serde_json::to_string(&ev) {
                     println!("{line}");
                 }
             }
+            OutputFormat::FinalJson => {}
             OutputFormat::Text => {
                 if !quiet {
                     render_text_event(&ev, &mut at_line_start, &mut last_error_printed);
@@ -436,6 +458,30 @@ async fn drive_events(
                 }
             }
             EventPayload::TurnCompleted(info) => {
+                if format == OutputFormat::FinalJson {
+                    let structured = ris_protocol::parse_structured_json(&last_agent_text).ok();
+                    let summary = serde_json::json!({
+                        "session_id": sid,
+                        "turn_id": last_turn_id,
+                        "status": info.status,
+                        "text": last_agent_text,
+                        "structured": structured,
+                        "usage": info.usage,
+                        "duration_ms": info.duration_ms,
+                        "model_ms": info.model_ms,
+                        "tool_ms": info.tool_ms,
+                        "error": info.error,
+                    });
+                    if let Ok(out) = serde_json::to_string_pretty(&summary) {
+                        println!("{out}");
+                    }
+                    return match info.status {
+                        TurnStatus::Completed => 0,
+                        TurnStatus::Cancelled | TurnStatus::Interrupted => 2,
+                        TurnStatus::MaxSteps | TurnStatus::BudgetExceeded => 3,
+                        TurnStatus::Failed => 1,
+                    };
+                }
                 if format == OutputFormat::Text {
                     if !quiet && !at_line_start {
                         println!();

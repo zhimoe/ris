@@ -56,10 +56,47 @@ pub enum SubmitMode {
     /// Idle → start; running → steer at the next step boundary.
     #[default]
     StartOrSteer,
-    /// Idle → start; running → append to follow-up queue.
+    /// Idle → start; running → append to follow-up queue (runs only after Completed).
     StartOrQueue,
+    /// Idle → start; running → append to durable FIFO queue (dispatched even after Cancel/Fail).
+    Enqueue,
     /// Idle → start; busy → rejected.
     StartOrReject,
+}
+
+/// Built-in tool presets for assembling a runtime. Defaults to `Coding`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPreset {
+    Minimal,
+    #[default]
+    Coding,
+    Research,
+    Office,
+    Custom,
+}
+
+impl ToolPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolPreset::Minimal => "minimal",
+            ToolPreset::Coding => "coding",
+            ToolPreset::Research => "research",
+            ToolPreset::Office => "office",
+            ToolPreset::Custom => "custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().replace('-', "_").as_str() {
+            "minimal" => Some(ToolPreset::Minimal),
+            "coding" | "code" | "default" => Some(ToolPreset::Coding),
+            "research" | "readonly" | "read_only" => Some(ToolPreset::Research),
+            "office" | "web" => Some(ToolPreset::Office),
+            "custom" | "none" => Some(ToolPreset::Custom),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -72,6 +109,12 @@ pub struct SubmitRequest {
     /// Optional client-generated id for optimistic UI / idempotency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// Optional explicit idempotency key (also populated from `Idempotency-Key` header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Optional JSON Schema that the assistant's final response must satisfy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +294,7 @@ pub enum TurnStatus {
     Completed,
     Cancelled,
     Failed,
+    Interrupted,
     MaxSteps,
     BudgetExceeded,
 }
@@ -259,6 +303,155 @@ impl TurnStatus {
     pub fn is_success(self) -> bool {
         matches!(self, TurnStatus::Completed)
     }
+}
+
+/// Persistent lifecycle state of a durable run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl RunStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            RunStatus::Completed
+                | RunStatus::Failed
+                | RunStatus::Cancelled
+                | RunStatus::Interrupted
+        )
+    }
+}
+
+/// Recorded intent to invoke a tool, persisted before execution so crash
+/// recovery can detect uncertain external side effects.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolIntent {
+    pub call_id: CallId,
+    pub tool: String,
+    pub args_digest: String,
+    #[serde(default)]
+    pub side_effecting: bool,
+    pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+}
+
+/// Durable record of a submitted/running/finished turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub turn_id: TurnId,
+    pub session_id: SessionId,
+    pub status: RunStatus,
+    pub trigger: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<InputImage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<TurnId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// True if a side-effecting tool was started before a crash and its result
+    /// could not be confirmed; prevents blind automatic replay.
+    #[serde(default)]
+    pub side_effect_uncertain: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_tool_intents: Vec<ToolIntent>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionKind {
+    Approval,
+    Question,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionStatus {
+    Pending,
+    Resolved,
+    Expired,
+    Cancelled,
+}
+
+/// Persisted interactive request (approval or question) bound to session,
+/// turn, tool call, argument digest, and policy version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedInteraction {
+    pub request_id: RequestId,
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<CallId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_digest: Option<String>,
+    pub policy_version: u64,
+    pub kind: InteractionKind,
+    pub status: InteractionStatus,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+}
+
+/// Cached result of an idempotent submission for a session.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdempotencyRecord {
+    pub key: String,
+    pub request_digest: String,
+    pub outcome: SubmitOutcome,
+    pub created_at: i64,
+}
+
+/// Request payload to edit a queued input with optimistic concurrency control.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QueueEditRequest {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// Request payload to explicitly retry a non-completed run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RetryRunRequest {
+    /// Must be true when retrying a run whose external side effects are uncertain.
+    #[serde(default)]
+    pub confirm_side_effects: bool,
+}
+
+/// Runtime operational metrics and diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeDiagnostics {
+    pub resident_actors: usize,
+    pub max_resident_actors: usize,
+    pub running_turns: usize,
+    pub max_concurrent_runs: usize,
+    pub total_persisted_sessions: usize,
+    pub total_evictions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunsResponse {
+    pub runs: Vec<RunRecord>,
 }
 
 pub type SessionIdAlias = SessionId;

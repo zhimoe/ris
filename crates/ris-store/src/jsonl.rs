@@ -1,7 +1,10 @@
 use crate::{LoadedSession, SessionHeader, SessionStore, StoreError, summarize};
 use async_trait::async_trait;
-use ris_protocol::{SessionEntry, SessionId, SessionMeta, SessionSummary};
-use std::collections::HashMap;
+use ris_protocol::{
+    AgentEvent, ArtifactCleanupReport, ArtifactRecord, SessionEntry, SessionId, SessionMeta,
+    SessionRuntimeState, SessionSummary,
+};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -93,6 +96,147 @@ fn write_meta_atomic(dir: &Path, meta: &SessionMeta) -> Result<(), StoreError> {
     fs::write(&tmp, data)?;
     fs::rename(&tmp, dir.join("meta.json"))?;
     Ok(())
+}
+
+fn write_runtime_state_atomic(dir: &Path, state: &SessionRuntimeState) -> Result<(), StoreError> {
+    let tmp = dir.join(format!("runtime.json.tmp-{}", uuid_like()));
+    let data = serde_json::to_vec_pretty(state)?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, dir.join("runtime.json"))?;
+    Ok(())
+}
+
+fn read_runtime_state(dir: &Path) -> Result<SessionRuntimeState, StoreError> {
+    let p = dir.join("runtime.json");
+    let data = match fs::read_to_string(&p) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionRuntimeState::default());
+        }
+        Err(e) => return Err(StoreError::Io(format!("read {}: {e}", p.display()))),
+    };
+    serde_json::from_str(&data)
+        .map_err(|e| StoreError::Corrupt(format!("invalid runtime.json: {e}")))
+}
+
+fn append_events_sync(dir: &Path, events: &[AgentEvent]) -> Result<(), StoreError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("events.jsonl"))?;
+    for ev in events {
+        writeln!(f, "{}", serde_json::to_string(ev)?)?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+fn read_artifacts_index(dir: &Path) -> Result<Vec<ArtifactRecord>, StoreError> {
+    let p = dir.join("artifacts").join("index.json");
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::Io(format!("read {}: {e}", p.display()))),
+    };
+    serde_json::from_str(&raw)
+        .map_err(|e| StoreError::Corrupt(format!("invalid artifacts/index.json: {e}")))
+}
+
+fn write_artifacts_index_atomic(dir: &Path, records: &[ArtifactRecord]) -> Result<(), StoreError> {
+    let art_dir = dir.join("artifacts");
+    fs::create_dir_all(&art_dir)?;
+    let tmp = art_dir.join(format!("index.json.tmp-{}", uuid_like()));
+    let data = serde_json::to_vec_pretty(records)?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, art_dir.join("index.json"))?;
+    Ok(())
+}
+
+fn write_artifact_object(dir: &Path, sha256: &str, data: &[u8]) -> Result<(), StoreError> {
+    let obj_dir = dir.join("artifacts").join("objects");
+    fs::create_dir_all(&obj_dir)?;
+    let target = obj_dir.join(crate::safe_component(sha256));
+    if target.is_file() {
+        return Ok(());
+    }
+    let tmp = obj_dir.join(format!(".tmp-{}", uuid_like()));
+    fs::write(&tmp, data)?;
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(()),
+        Err(_) if target.is_file() => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e.into())
+        }
+    }
+}
+
+fn gc_artifact_objects(dir: &Path, records: &[ArtifactRecord]) -> (usize, u64) {
+    let obj_dir = dir.join("artifacts").join("objects");
+    let Ok(entries) = fs::read_dir(&obj_dir) else {
+        return (0, 0);
+    };
+    let referenced: HashSet<String> = records
+        .iter()
+        .map(|r| crate::safe_component(&r.sha256))
+        .collect();
+    let mut removed = 0usize;
+    let mut reclaimed = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !referenced.contains(name) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+                reclaimed = reclaimed.saturating_add(size);
+            }
+        }
+    }
+    (removed, reclaimed)
+}
+
+fn read_events_file(
+    dir: &Path,
+    after_seq: u64,
+    limit: usize,
+) -> Result<Vec<AgentEvent>, StoreError> {
+    let p = dir.join("events.jsonl");
+    let raw = match fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StoreError::Io(format!("read {}: {e}", p.display()))),
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<AgentEvent>(trimmed) {
+            Ok(ev) => {
+                if ev.seq > after_seq {
+                    out.push(ev);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("skipping malformed/truncated event log line: {e}");
+            }
+        }
+    }
+    if limit > 0 && out.len() > limit {
+        let skip = out.len() - limit;
+        out.drain(..skip);
+    }
+    Ok(out)
 }
 
 fn read_meta(dir: &Path) -> Result<Option<SessionMeta>, StoreError> {
@@ -438,6 +582,251 @@ impl SessionStore for JsonlStore {
             Ok(path)
         })
         .await;
+        blocking_join(res)
+    }
+
+    async fn load_runtime_state(&self, id: &SessionId) -> Result<SessionRuntimeState, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let res =
+            tokio::task::spawn_blocking(move || -> Result<SessionRuntimeState, StoreError> {
+                let _guard = lock.lock().unwrap();
+                let dir = existing_session_dir(&root, &id)?;
+                read_runtime_state(&dir)
+            })
+            .await;
+        blocking_join(res)
+    }
+
+    async fn save_runtime_state(
+        &self,
+        id: &SessionId,
+        state: &SessionRuntimeState,
+    ) -> Result<(), StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let state = state.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            let _guard = lock.lock().unwrap();
+            let dir = existing_session_dir(&root, &id)?;
+            write_runtime_state_atomic(&dir, &state)
+        })
+        .await;
+        blocking_join(res)
+    }
+
+    async fn append_event(&self, id: &SessionId, event: &AgentEvent) -> Result<(), StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let event = event.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            let _guard = lock.lock().unwrap();
+            let dir = existing_session_dir(&root, &id)?;
+            append_events_sync(&dir, &[event])
+        })
+        .await;
+        blocking_join(res)
+    }
+
+    async fn load_events(
+        &self,
+        id: &SessionId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<AgentEvent>, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<Vec<AgentEvent>, StoreError> {
+            let _guard = lock.lock().unwrap();
+            let dir = existing_session_dir(&root, &id)?;
+            read_events_file(&dir, after_seq, limit)
+        })
+        .await;
+        blocking_join(res)
+    }
+
+    async fn commit_submission(
+        &self,
+        id: &SessionId,
+        state: &SessionRuntimeState,
+        events: &[AgentEvent],
+    ) -> Result<(), StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let state = state.clone();
+        let events = events.to_vec();
+        let res = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
+            let _guard = lock.lock().unwrap();
+            let dir = existing_session_dir(&root, &id)?;
+            append_events_sync(&dir, &events)?;
+            write_runtime_state_atomic(&dir, &state)?;
+            Ok(())
+        })
+        .await;
+        blocking_join(res)
+    }
+
+    async fn put_artifact(
+        &self,
+        id: &SessionId,
+        record: ArtifactRecord,
+        data: &[u8],
+        quota_bytes: u64,
+    ) -> Result<ArtifactRecord, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let data = data.to_vec();
+        let res = tokio::task::spawn_blocking(move || -> Result<ArtifactRecord, StoreError> {
+            let _guard = lock.lock().unwrap();
+            let dir = existing_session_dir(&root, &id)?;
+            let mut records = read_artifacts_index(&dir)?;
+            let used: u64 = records.iter().map(|r| r.size_bytes).sum();
+            let next_used = used.saturating_add(record.size_bytes);
+            if quota_bytes > 0 && next_used > quota_bytes {
+                return Err(StoreError::QuotaExceeded(format!(
+                    "artifact quota exceeded ({next_used} > {quota_bytes} bytes)"
+                )));
+            }
+            // Write immutable snapshot FIRST, then commit metadata atomically.
+            write_artifact_object(&dir, &record.sha256, &data)?;
+            records.push(record.clone());
+            write_artifacts_index_atomic(&dir, &records)?;
+            Ok(record)
+        })
+        .await;
+        blocking_join(res)
+    }
+
+    async fn list_artifacts(&self, id: &SessionId) -> Result<Vec<ArtifactRecord>, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let res =
+            tokio::task::spawn_blocking(move || -> Result<Vec<ArtifactRecord>, StoreError> {
+                let _guard = lock.lock().unwrap();
+                let dir = existing_session_dir(&root, &id)?;
+                read_artifacts_index(&dir)
+            })
+            .await;
+        blocking_join(res)
+    }
+
+    async fn get_artifact(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<Option<(ArtifactRecord, Vec<u8>)>, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let artifact_id = artifact_id.to_string();
+        let res = tokio::task::spawn_blocking(
+            move || -> Result<Option<(ArtifactRecord, Vec<u8>)>, StoreError> {
+                let _guard = lock.lock().unwrap();
+                let dir = existing_session_dir(&root, &id)?;
+                let records = read_artifacts_index(&dir)?;
+                let Some(rec) = records
+                    .into_iter()
+                    .find(|r| r.id == artifact_id && r.session_id == id)
+                else {
+                    return Ok(None);
+                };
+                let obj_path = dir
+                    .join("artifacts")
+                    .join("objects")
+                    .join(crate::safe_component(&rec.sha256));
+                let bytes = fs::read(&obj_path)?;
+                let actual = crate::sha256_hex(&bytes);
+                if actual != rec.sha256 {
+                    return Err(StoreError::Corrupt(format!(
+                        "artifact {} digest mismatch (expected {}, got {actual})",
+                        rec.id, rec.sha256
+                    )));
+                }
+                Ok(Some((rec, bytes)))
+            },
+        )
+        .await;
+        blocking_join(res)
+    }
+
+    async fn get_artifact_meta(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<Option<ArtifactRecord>, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let artifact_id = artifact_id.to_string();
+        let res =
+            tokio::task::spawn_blocking(move || -> Result<Option<ArtifactRecord>, StoreError> {
+                let _guard = lock.lock().unwrap();
+                let dir = existing_session_dir(&root, &id)?;
+                let records = read_artifacts_index(&dir)?;
+                Ok(records
+                    .into_iter()
+                    .find(|r| r.id == artifact_id && r.session_id == id))
+            })
+            .await;
+        blocking_join(res)
+    }
+
+    async fn delete_artifact(&self, id: &SessionId, artifact_id: &str) -> Result<bool, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let artifact_id = artifact_id.to_string();
+        let res = tokio::task::spawn_blocking(move || -> Result<bool, StoreError> {
+            let _guard = lock.lock().unwrap();
+            let dir = existing_session_dir(&root, &id)?;
+            let mut records = read_artifacts_index(&dir)?;
+            let before = records.len();
+            records.retain(|r| !(r.id == artifact_id && r.session_id == id));
+            if records.len() == before {
+                return Ok(false);
+            }
+            write_artifacts_index_atomic(&dir, &records)?;
+            let _ = gc_artifact_objects(&dir, &records);
+            Ok(true)
+        })
+        .await;
+        blocking_join(res)
+    }
+
+    async fn cleanup_artifacts(
+        &self,
+        id: &SessionId,
+        now_ms: i64,
+    ) -> Result<ArtifactCleanupReport, StoreError> {
+        let lock = self.lock_for(id);
+        let root = self.root.clone();
+        let id = id.clone();
+        let res =
+            tokio::task::spawn_blocking(move || -> Result<ArtifactCleanupReport, StoreError> {
+                let _guard = lock.lock().unwrap();
+                let dir = existing_session_dir(&root, &id)?;
+                let mut records = read_artifacts_index(&dir)?;
+                let before = records.len();
+                records.retain(|r| r.expires_at.is_none_or(|exp| exp > now_ms));
+                let expired_removed = before - records.len();
+                if expired_removed > 0 {
+                    write_artifacts_index_atomic(&dir, &records)?;
+                }
+                let (orphan_files_removed, reclaimed_bytes) = gc_artifact_objects(&dir, &records);
+                Ok(ArtifactCleanupReport {
+                    expired_removed,
+                    orphan_files_removed,
+                    reclaimed_bytes,
+                })
+            })
+            .await;
         blocking_join(res)
     }
 }

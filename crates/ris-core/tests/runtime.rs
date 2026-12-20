@@ -2011,66 +2011,79 @@ async fn session_capacity_is_reserved_atomically_and_released() {
     let ws = tempfile::tempdir().unwrap();
     let (rt, _) = setup_with_models(
         ws.path(),
-        vec![],
+        vec![
+            ScriptedTurn::new()
+                .with_tool("shell", json!({"command": "echo 1"}))
+                .with_stop(StopReason::ToolUse),
+            ScriptedTurn::new()
+                .with_tool("shell", json!({"command": "echo 2"}))
+                .with_stop(StopReason::ToolUse),
+        ],
         vec![ModelInfo::simple("mock", 128_000)],
         |cfg| cfg.server.max_sessions = 2,
     )
     .await;
-    let futs = (0..20).map(|_| {
-        let rt = rt.clone();
-        async move {
-            rt.create_session(CreateSessionRequest {
-                mode: Some(PermissionMode::Default),
-                ..Default::default()
-            })
-            .await
-        }
-    });
-    let results = futures::future::join_all(futs).await;
-    let ok: Vec<SessionSnapshot> = results
-        .iter()
-        .filter_map(|r| r.as_ref().ok().cloned())
-        .collect();
-    let busy = results
-        .iter()
-        .filter(|r| matches!(r, Err(RuntimeError::Busy(_))))
-        .count();
-    assert_eq!(
-        ok.len(),
-        2,
-        "peak active sessions must not exceed the limit"
-    );
-    assert_eq!(busy, 18);
-    let ids: Vec<SessionId> = ok.iter().map(|s| s.meta.id.clone()).collect();
-    // Fork needs a new slot and is rejected while at capacity.
-    assert!(matches!(
-        rt.fork_session(&ids[0]).await,
-        Err(RuntimeError::Busy(_))
-    ));
-    // Deleting one session releases its slot for a new create or fork.
-    rt.delete_session(&ids[0]).await.unwrap();
-    let created = rt
-        .create_session(CreateSessionRequest::default())
+
+    // Idle sessions can exceed max_sessions by evicting LRU idle actors while
+    // keeping resident actors bounded at max_sessions.
+    let s1 = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
         .await
         .unwrap();
-    let ids2 = [ids[1].clone(), created.meta.id.clone()];
-    rt.shutdown().await;
+    let s2 = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let s3 = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(rt.diagnostics().await.resident_actors <= 2);
 
-    // Loading is capacity-limited too, and a failed load releases its permit.
-    let cfg = build_config(ws.path(), |cfg| cfg.server.max_sessions = 1).await;
-    let rt2 = AgentRuntime::new_with_providers(cfg, vec![]).await.unwrap();
-    let missing = SessionId::parse("sess_missing_000").unwrap();
+    // Reloading evicted s1 succeeds and stays within max_sessions.
+    let reloaded = rt.load_session(&s1.meta.id).await.unwrap();
+    assert_eq!(reloaded.id, s1.meta.id);
+    assert!(rt.diagnostics().await.resident_actors <= 2);
+
+    // When both resident slots are held by active/waiting sessions, eviction is
+    // refused and a 3rd create/fork/load returns Busy.
+    rt.submit(&s1.meta.id, submit_req("wait 1")).await.unwrap();
+    rt.submit(&s2.meta.id, submit_req("wait 2")).await.unwrap();
+    for sid in [&s1.meta.id, &s2.meta.id] {
+        for _ in 0..100 {
+            if !rt.snapshot(sid).await.unwrap().pending.approvals.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     assert!(matches!(
-        rt2.load_session(&missing).await,
-        Err(RuntimeError::NotFound(_)) | Err(RuntimeError::Storage(_))
-    ));
-    let first = rt2.load_session(&ids2[0]).await.unwrap();
-    assert_eq!(first.id, ids2[0]);
-    assert!(matches!(
-        rt2.load_session(&ids2[1]).await,
+        rt.create_session(CreateSessionRequest::default()).await,
         Err(RuntimeError::Busy(_))
     ));
-    rt2.shutdown().await;
+    assert!(matches!(
+        rt.fork_session(&s1.meta.id).await,
+        Err(RuntimeError::Busy(_))
+    ));
+    assert!(matches!(
+        rt.load_session(&s3.meta.id).await,
+        Err(RuntimeError::Busy(_))
+    ));
+
+    // Deleting one active session releases its slot.
+    rt.delete_session(&s1.meta.id).await.unwrap();
+    let loaded3 = rt.load_session(&s3.meta.id).await.unwrap();
+    assert_eq!(loaded3.id, s3.meta.id);
+    rt.shutdown().await;
 }
 
 #[tokio::test]

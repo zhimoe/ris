@@ -195,14 +195,62 @@ impl EventSubscription {
 
 impl EventHub {
     pub fn new() -> Self {
+        Self::with_initial(0, Vec::new())
+    }
+
+    /// Hydrate an event hub from persisted sequence state and recent events
+    /// after a process restart or actor reload.
+    pub fn with_initial(initial_seq: u64, initial_backlog: Vec<AgentEvent>) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
+        let mut next_seq = initial_seq;
+        let mut backlog = VecDeque::new();
+        for ev in initial_backlog {
+            if ev.seq > next_seq {
+                next_seq = ev.seq;
+            }
+            backlog.push_back(ev);
+            while backlog.len() > BACKLOG_CAP {
+                backlog.pop_front();
+            }
+        }
         Self {
-            inner: Arc::new(StdMutex::new(HubInner {
-                next_seq: 0,
-                backlog: VecDeque::new(),
-            })),
+            inner: Arc::new(StdMutex::new(HubInner { next_seq, backlog })),
             tx,
         }
+    }
+
+    /// Allocate the next sequence number and construct an event without
+    /// publishing it yet (used for commit-before-broadcast durable writes).
+    pub fn allocate(
+        &self,
+        session_id: &SessionId,
+        turn_id: Option<TurnId>,
+        mut payload: EventPayload,
+    ) -> AgentEvent {
+        crate::redact::redact_event_payload(&mut payload);
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_seq += 1;
+        AgentEvent {
+            seq: inner.next_seq,
+            session_id: session_id.clone(),
+            turn_id,
+            timestamp: now_ms(),
+            payload,
+        }
+    }
+
+    /// Publish a previously allocated event after durable storage commit.
+    pub fn publish_allocated(&self, ev: AgentEvent) -> AgentEvent {
+        let mut inner = self.inner.lock().unwrap();
+        if ev.seq > inner.next_seq {
+            inner.next_seq = ev.seq;
+        }
+        inner.backlog.push_back(ev.clone());
+        while inner.backlog.len() > BACKLOG_CAP {
+            inner.backlog.pop_front();
+        }
+        let _ = self.tx.send(ev.clone());
+        ev
     }
 
     /// Sequence assignment, backlog insertion and broadcast happen in one
@@ -242,14 +290,16 @@ impl EventHub {
             .map(|e| e.seq)
             .unwrap_or(inner.next_seq + 1);
         let after = after_seq.unwrap_or(0);
-        let gap = after_seq.is_some() && after < oldest.saturating_sub(1) && oldest > 1;
+        let last_seq = inner.next_seq;
+        let behind_gap = after_seq.is_some() && after < oldest.saturating_sub(1) && oldest > 1;
+        let ahead_gap = after_seq.is_some() && after > last_seq;
+        let gap = behind_gap || ahead_gap;
         let replay: Vec<AgentEvent> = inner
             .backlog
             .iter()
             .filter(|e| e.seq > after)
             .cloned()
             .collect();
-        let last_seq = inner.next_seq;
         drop(inner);
         EventSubscription {
             inner: self.inner.clone(),
@@ -305,6 +355,12 @@ pub struct LiveState {
     pub grants: HashSet<String>,
     /// Deferred tool names discovered in this session.
     pub discovered_tools: HashSet<String>,
+    /// Durable runtime state fields synchronized with `runtime.json`.
+    pub generation: u64,
+    pub idempotency: HashMap<String, IdempotencyRecord>,
+    pub runs: Vec<RunRecord>,
+    pub interactions: Vec<PersistedInteraction>,
+    pub last_activity_ms: i64,
 }
 
 pub struct SharedSession {
@@ -332,6 +388,142 @@ pub struct SharedSession {
 impl SharedSession {
     pub fn session_id(&self) -> SessionId {
         self.state.lock().unwrap().meta.id.clone()
+    }
+
+    pub fn touch_activity(&self) {
+        self.state.lock().unwrap().last_activity_ms = now_ms();
+    }
+
+    pub fn last_activity_ms(&self) -> i64 {
+        self.state.lock().unwrap().last_activity_ms
+    }
+
+    /// True when the session has no active turn, no pending approvals/questions,
+    /// and no queued inputs, making it safe to evict from resident memory.
+    pub fn is_idle(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        !st.running
+            && st.pending_approvals.is_empty()
+            && st.pending_questions.is_empty()
+            && st.queue.followups.is_empty()
+            && st.queue.steering.is_empty()
+    }
+
+    pub fn snapshot_runtime_state(&self) -> SessionRuntimeState {
+        let st = self.state.lock().unwrap();
+        SessionRuntimeState {
+            generation: st.generation,
+            last_seq: self.hub.last_seq(),
+            idempotency: st.idempotency.clone(),
+            runs: st.runs.clone(),
+            queue: st.queue.clone(),
+            interactions: st.interactions.clone(),
+        }
+    }
+
+    pub async fn persist_runtime_state(&self) -> Result<(), RuntimeError> {
+        let _guard = self.persist.lock().await;
+        if let Some(err) = self.persist_failure() {
+            return Err(RuntimeError::Internal(format!(
+                "session persistence failed earlier: {err}"
+            )));
+        }
+        let sid = self.session_id();
+        let rt = self.snapshot_runtime_state();
+        if let Err(e) = self.inner.store.save_runtime_state(&sid, &rt).await {
+            self.record_persist_failure(format!("failed to persist runtime state: {e}"));
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Persist a durable event and the current runtime state before broadcasting.
+    pub async fn emit_durable(
+        &self,
+        turn_id: Option<TurnId>,
+        payload: EventPayload,
+    ) -> Result<AgentEvent, RuntimeError> {
+        let _guard = self.persist.lock().await;
+        if let Some(err) = self.persist_failure() {
+            return Err(RuntimeError::Internal(format!(
+                "session persistence failed earlier: {err}"
+            )));
+        }
+        let sid = self.session_id();
+        let ev = self.hub.allocate(&sid, turn_id.clone(), payload);
+        let mut rt = self.snapshot_runtime_state();
+        rt.last_seq = rt.last_seq.max(ev.seq);
+        if let Err(e) = self
+            .inner
+            .store
+            .commit_submission(&sid, &rt, std::slice::from_ref(&ev))
+            .await
+        {
+            self.record_persist_failure(format!("failed to persist durable event: {e}"));
+            return Err(e.into());
+        }
+        let published = self.hub.publish_allocated(ev);
+        if let Some(hook) = &self.inner.host.event_hook {
+            hook(&published);
+        }
+        self.inner
+            .audit
+            .record_event(&sid, turn_id.as_ref(), &published.payload);
+        Ok(published)
+    }
+
+    pub fn record_run_status(&self, turn_id: &TurnId, status: RunStatus, error: Option<String>) {
+        let now = now_ms();
+        let mut st = self.state.lock().unwrap();
+        if let Some(run) = st.runs.iter_mut().find(|r| &r.turn_id == turn_id) {
+            run.status = status;
+            run.updated_at = now;
+            if error.is_some() {
+                run.error = error;
+            }
+            if status.is_terminal() {
+                run.completed_at = Some(now);
+            }
+        }
+    }
+
+    pub fn record_tool_intent_start(
+        &self,
+        turn_id: &TurnId,
+        call_id: CallId,
+        tool: &str,
+        args_digest: String,
+        side_effecting: bool,
+    ) {
+        let now = now_ms();
+        let mut st = self.state.lock().unwrap();
+        if let Some(run) = st.runs.iter_mut().find(|r| &r.turn_id == turn_id) {
+            run.pending_tool_intents.push(ToolIntent {
+                call_id,
+                tool: tool.to_string(),
+                args_digest,
+                side_effecting,
+                started_at: now,
+                completed_at: None,
+            });
+            run.updated_at = now;
+        }
+    }
+
+    pub fn record_tool_intent_finish(&self, turn_id: &TurnId, call_id: &CallId) {
+        let now = now_ms();
+        let mut st = self.state.lock().unwrap();
+        if let Some(run) = st.runs.iter_mut().find(|r| &r.turn_id == turn_id) {
+            if let Some(intent) = run
+                .pending_tool_intents
+                .iter_mut()
+                .rev()
+                .find(|i| &i.call_id == call_id)
+            {
+                intent.completed_at = Some(now);
+            }
+            run.updated_at = now;
+        }
     }
 
     pub fn discovered_tools(&self) -> HashSet<String> {
@@ -401,6 +593,9 @@ impl SharedSession {
     pub fn emit(&self, turn_id: Option<TurnId>, payload: EventPayload) -> AgentEvent {
         let sid = self.session_id();
         let ev = self.hub.emit(&sid, turn_id.clone(), payload);
+        if let Some(hook) = &self.inner.host.event_hook {
+            hook(&ev);
+        }
         self.inner
             .audit
             .record_event(&sid, turn_id.as_ref(), &ev.payload);
@@ -553,10 +748,16 @@ impl SharedSession {
                         st.items.push(item.clone());
                     }
                 }
-                self.emit(
+                let ev = self.emit(
                     item.turn_id.clone(),
                     EventPayload::ItemCompleted { item: item.clone() },
                 );
+                let rt = self.snapshot_runtime_state();
+                let _ = self
+                    .inner
+                    .store
+                    .commit_submission(&sid, &rt, std::slice::from_ref(&ev))
+                    .await;
             }
             Err(e) => {
                 item.status = ItemStatus::Failed;
@@ -569,10 +770,16 @@ impl SharedSession {
                     },
                 );
                 self.record_persist_failure(format!("failed to save transcript to disk: {e}"));
-                self.emit(
+                let ev = self.emit(
                     item.turn_id.clone(),
                     EventPayload::ItemCompleted { item: item.clone() },
                 );
+                let rt = self.snapshot_runtime_state();
+                let _ = self
+                    .inner
+                    .store
+                    .commit_submission(&sid, &rt, std::slice::from_ref(&ev))
+                    .await;
             }
         }
         item
@@ -646,10 +853,16 @@ impl SharedSession {
                         st.items.push(item.clone());
                     }
                 }
-                self.emit(
+                let ev = self.emit(
                     item.turn_id.clone(),
                     EventPayload::ItemCompleted { item: item.clone() },
                 );
+                let rt = self.snapshot_runtime_state();
+                let _ = self
+                    .inner
+                    .store
+                    .commit_submission(&sid, &rt, std::slice::from_ref(&ev))
+                    .await;
             }
             Err(e) => {
                 item.status = ItemStatus::Failed;
@@ -662,10 +875,16 @@ impl SharedSession {
                     },
                 );
                 self.record_persist_failure(format!("failed to save compaction checkpoint: {e}"));
-                self.emit(
+                let ev = self.emit(
                     item.turn_id.clone(),
                     EventPayload::ItemCompleted { item: item.clone() },
                 );
+                let rt = self.snapshot_runtime_state();
+                let _ = self
+                    .inner
+                    .store
+                    .commit_submission(&sid, &rt, std::slice::from_ref(&ev))
+                    .await;
             }
         }
         item
@@ -712,16 +931,29 @@ impl SharedSession {
     // ---- queues ----------------------------------------------------------
 
     pub fn push_followup(&self, text: String, images: Vec<InputImage>) -> QueuedInput {
+        self.push_queue_item(text, images, false, None)
+    }
+
+    pub fn push_queue_item(
+        &self,
+        text: String,
+        images: Vec<InputImage>,
+        durable: bool,
+        idempotency_key: Option<String>,
+    ) -> QueuedInput {
         let input = QueuedInput {
             id: QueueId::new().0,
             text,
             images,
             created_at: now_ms(),
+            durable,
+            idempotency_key,
         };
         let queue = {
             let mut st = self.state.lock().unwrap();
             st.queue.followups.push(input.clone());
             st.queue.revision += 1;
+            st.last_activity_ms = now_ms();
             st.queue.clone()
         };
         self.emit(None, EventPayload::QueueUpdated { queue });
@@ -733,17 +965,29 @@ impl SharedSession {
         steering: &Arc<StdMutex<VecDeque<QueuedInput>>>,
         text: String,
     ) -> QueuedInput {
+        self.push_steer_with_key(steering, text, None)
+    }
+
+    pub fn push_steer_with_key(
+        &self,
+        steering: &Arc<StdMutex<VecDeque<QueuedInput>>>,
+        text: String,
+        idempotency_key: Option<String>,
+    ) -> QueuedInput {
         let input = QueuedInput {
             id: QueueId::new().0,
             text,
             images: vec![],
             created_at: now_ms(),
+            durable: false,
+            idempotency_key,
         };
         steering.lock().unwrap().push_back(input.clone());
         let queue = {
             let mut st = self.state.lock().unwrap();
             st.queue.steering.push(input.clone());
             st.queue.revision += 1;
+            st.last_activity_ms = now_ms();
             st.queue.clone()
         };
         self.emit(
@@ -781,17 +1025,172 @@ impl SharedSession {
     }
 
     pub fn pop_followup(&self) -> Option<QueuedInput> {
-        let queue = {
+        self.pop_next_queued(false)
+    }
+
+    /// Pop the next queued input. When `only_durable` is true, only durable
+    /// (`SubmitMode::Enqueue`) items are eligible (used after Cancelled/Failed
+    /// turns or crash recovery so standard follow-ups are not silently consumed).
+    pub fn pop_next_queued(&self, only_durable: bool) -> Option<QueuedInput> {
+        let popped = {
             let mut st = self.state.lock().unwrap();
-            if st.queue.followups.is_empty() {
-                return None;
-            }
-            let q = st.queue.followups.remove(0);
+            let pos = if only_durable {
+                st.queue.followups.iter().position(|q| q.durable)
+            } else if !st.queue.followups.is_empty() {
+                Some(0)
+            } else {
+                None
+            };
+            let idx = pos?;
+            let q = st.queue.followups.remove(idx);
             st.queue.revision += 1;
+            st.last_activity_ms = now_ms();
             (q, st.queue.clone())
         };
-        self.emit(None, EventPayload::QueueUpdated { queue: queue.1 });
-        Some(queue.0)
+        self.emit(None, EventPayload::QueueUpdated { queue: popped.1 });
+        Some(popped.0)
+    }
+
+    pub fn edit_queued(
+        &self,
+        queue_id: &str,
+        text: String,
+        expected_revision: Option<u64>,
+        steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
+    ) -> Result<QueueState, RuntimeError> {
+        if text.trim().is_empty() {
+            return Err(RuntimeError::InvalidInput(
+                "queued message text cannot be empty".into(),
+            ));
+        }
+        let queue = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(exp) = expected_revision
+                && st.queue.revision != exp
+            {
+                return Err(RuntimeError::Conflict(format!(
+                    "queue revision mismatch: expected {exp}, actual {}",
+                    st.queue.revision
+                )));
+            }
+            let mut found = false;
+            for item in &mut st.queue.followups {
+                if item.id == queue_id {
+                    item.text = text.clone();
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                for item in &mut st.queue.steering {
+                    if item.id == queue_id {
+                        item.text = text.clone();
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return Err(RuntimeError::NotFound(format!("queue item {queue_id}")));
+            }
+            if let Some(s) = steering {
+                let mut q = s.lock().unwrap();
+                for item in q.iter_mut() {
+                    if item.id == queue_id {
+                        item.text = text.clone();
+                        break;
+                    }
+                }
+            }
+            st.queue.revision += 1;
+            st.last_activity_ms = now_ms();
+            st.queue.clone()
+        };
+        self.emit(
+            None,
+            EventPayload::QueueUpdated {
+                queue: queue.clone(),
+            },
+        );
+        Ok(queue)
+    }
+
+    pub fn remove_queued_checked(
+        &self,
+        queue_id: &str,
+        expected_revision: Option<u64>,
+        steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
+    ) -> Result<QueueState, RuntimeError> {
+        let queue = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(exp) = expected_revision
+                && st.queue.revision != exp
+            {
+                return Err(RuntimeError::Conflict(format!(
+                    "queue revision mismatch: expected {exp}, actual {}",
+                    st.queue.revision
+                )));
+            }
+            let b1 = st.queue.steering.len();
+            let b2 = st.queue.followups.len();
+            st.queue.steering.retain(|x| x.id != queue_id);
+            st.queue.followups.retain(|x| x.id != queue_id);
+            let mut removed = st.queue.steering.len() != b1 || st.queue.followups.len() != b2;
+            if let Some(s) = steering {
+                let mut q = s.lock().unwrap();
+                let before = q.len();
+                q.retain(|x| x.id != queue_id);
+                if q.len() != before {
+                    removed = true;
+                }
+            }
+            if !removed {
+                return Err(RuntimeError::NotFound(format!("queue item {queue_id}")));
+            }
+            st.queue.revision += 1;
+            st.last_activity_ms = now_ms();
+            st.queue.clone()
+        };
+        self.emit(
+            None,
+            EventPayload::QueueUpdated {
+                queue: queue.clone(),
+            },
+        );
+        Ok(queue)
+    }
+
+    pub fn clear_queue(
+        &self,
+        expected_revision: Option<u64>,
+        steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
+    ) -> Result<QueueState, RuntimeError> {
+        let queue = {
+            let mut st = self.state.lock().unwrap();
+            if let Some(exp) = expected_revision
+                && st.queue.revision != exp
+            {
+                return Err(RuntimeError::Conflict(format!(
+                    "queue revision mismatch: expected {exp}, actual {}",
+                    st.queue.revision
+                )));
+            }
+            if let Some(s) = steering {
+                s.lock().unwrap().clear();
+            }
+            st.queue.steering.clear();
+            st.queue.followups.clear();
+            st.queue.revision += 1;
+            st.last_activity_ms = now_ms();
+            st.queue.clone()
+        };
+        self.emit(
+            None,
+            EventPayload::QueueUpdated {
+                queue: queue.clone(),
+            },
+        );
+        Ok(queue)
     }
 
     pub fn remove_queued(
@@ -799,31 +1198,7 @@ impl SharedSession {
         queue_id: &str,
         steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
     ) -> bool {
-        let mut removed = false;
-        if let Some(s) = steering {
-            let mut q = s.lock().unwrap();
-            let before = q.len();
-            q.retain(|x| x.id != queue_id);
-            removed = q.len() != before;
-        }
-        let queue = {
-            let mut st = self.state.lock().unwrap();
-            let b1 = st.queue.steering.len();
-            let b2 = st.queue.followups.len();
-            st.queue.steering.retain(|x| x.id != queue_id);
-            st.queue.followups.retain(|x| x.id != queue_id);
-            if st.queue.steering.len() != b1 || st.queue.followups.len() != b2 {
-                removed = true;
-            }
-            if removed {
-                st.queue.revision += 1;
-            }
-            st.queue.clone()
-        };
-        if removed {
-            self.emit(None, EventPayload::QueueUpdated { queue });
-        }
-        removed
+        self.remove_queued_checked(queue_id, None, steering).is_ok()
     }
 
     /// Convert unconsumed steering items into follow-ups at the front of the queue.
@@ -886,9 +1261,14 @@ impl ApprovalBroker {
         if self.auto_deny {
             return ApprovalOutcome::Choice(ApprovalChoice::Deny);
         }
+        let args_digest = ris_store::sha256_hex(
+            serde_json::to_string(&arguments)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         let req = ApprovalRequest {
             request_id: RequestId::new(),
-            call_id,
+            call_id: call_id.clone(),
             tool: tool.to_string(),
             arguments,
             summary,
@@ -901,16 +1281,40 @@ impl ApprovalBroker {
             .unwrap()
             .insert(req.request_id.clone(), tx);
         self.shared.issue_approval(&req.request_id);
+        let now = now_ms();
+        let policy_ver = self.shared.policy_version();
+        let sid = self.shared.session_id();
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_approvals.push(req.clone());
+            st.interactions.push(PersistedInteraction {
+                request_id: req.request_id.clone(),
+                session_id: sid,
+                turn_id: self.turn_id.clone(),
+                call_id: Some(call_id),
+                tool: Some(tool.to_string()),
+                args_digest: Some(args_digest),
+                policy_version: policy_ver,
+                kind: InteractionKind::Approval,
+                status: InteractionStatus::Pending,
+                created_at: now,
+                resolved_at: None,
+            });
+            if let Some(run) = st.runs.iter_mut().find(|r| r.turn_id == self.turn_id) {
+                run.status = RunStatus::Waiting;
+                run.updated_at = now;
+            }
+            st.last_activity_ms = now;
         }
-        self.shared.emit(
-            Some(self.turn_id.clone()),
-            EventPayload::ApprovalRequested {
-                request: req.clone(),
-            },
-        );
+        let _ = self
+            .shared
+            .emit_durable(
+                Some(self.turn_id.clone()),
+                EventPayload::ApprovalRequested {
+                    request: req.clone(),
+                },
+            )
+            .await;
         match rx.await {
             Ok(choice) => ApprovalOutcome::Choice(choice),
             Err(_) => ApprovalOutcome::Cancelled,
@@ -935,9 +1339,28 @@ impl ApprovalBroker {
                 RuntimeError::NotFound(format!("approval request {request_id}"))
             });
         };
+        let now = now_ms();
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_approvals.retain(|r| &r.request_id != request_id);
+            if let Some(inter) = st
+                .interactions
+                .iter_mut()
+                .rev()
+                .find(|i| &i.request_id == request_id)
+            {
+                inter.status = InteractionStatus::Resolved;
+                inter.resolved_at = Some(now);
+            }
+            if st.pending_approvals.is_empty()
+                && st.pending_questions.is_empty()
+                && let Some(run) = st.runs.iter_mut().find(|r| r.turn_id == self.turn_id)
+                && run.status == RunStatus::Waiting
+            {
+                run.status = RunStatus::Running;
+                run.updated_at = now;
+            }
+            st.last_activity_ms = now;
         }
         self.shared.emit(
             Some(self.turn_id.clone()),
@@ -957,11 +1380,18 @@ impl ApprovalBroker {
         if drained.is_empty() {
             return;
         }
+        let now = now_ms();
         {
             let mut st = self.shared.state.lock().unwrap();
             let ids: HashSet<&RequestId> = drained.iter().map(|(id, _)| id).collect();
             st.pending_approvals
                 .retain(|r| !ids.contains(&r.request_id));
+            for inter in &mut st.interactions {
+                if ids.contains(&inter.request_id) && inter.status == InteractionStatus::Pending {
+                    inter.status = InteractionStatus::Cancelled;
+                    inter.resolved_at = Some(now);
+                }
+            }
         }
         for (id, tx) in drained {
             self.shared.emit(
@@ -1011,14 +1441,38 @@ impl QuestionBroker {
             .unwrap()
             .insert(req.request_id.clone(), tx);
         self.shared.issue_question(&req.request_id);
+        let now = now_ms();
+        let policy_ver = self.shared.policy_version();
+        let sid = self.shared.session_id();
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_questions.push(req.clone());
+            st.interactions.push(PersistedInteraction {
+                request_id: req.request_id.clone(),
+                session_id: sid,
+                turn_id: self.turn_id.clone(),
+                call_id: None,
+                tool: Some("ask_user".to_string()),
+                args_digest: None,
+                policy_version: policy_ver,
+                kind: InteractionKind::Question,
+                status: InteractionStatus::Pending,
+                created_at: now,
+                resolved_at: None,
+            });
+            if let Some(run) = st.runs.iter_mut().find(|r| r.turn_id == self.turn_id) {
+                run.status = RunStatus::Waiting;
+                run.updated_at = now;
+            }
+            st.last_activity_ms = now;
         }
-        self.shared.emit(
-            Some(self.turn_id.clone()),
-            EventPayload::QuestionRequested { request: req },
-        );
+        let _ = self
+            .shared
+            .emit_durable(
+                Some(self.turn_id.clone()),
+                EventPayload::QuestionRequested { request: req },
+            )
+            .await;
         rx.await.ok()
     }
 
@@ -1033,9 +1487,28 @@ impl QuestionBroker {
                 RuntimeError::NotFound(format!("question request {request_id}"))
             });
         };
+        let now = now_ms();
         {
             let mut st = self.shared.state.lock().unwrap();
             st.pending_questions.retain(|r| &r.request_id != request_id);
+            if let Some(inter) = st
+                .interactions
+                .iter_mut()
+                .rev()
+                .find(|i| &i.request_id == request_id)
+            {
+                inter.status = InteractionStatus::Resolved;
+                inter.resolved_at = Some(now);
+            }
+            if st.pending_approvals.is_empty()
+                && st.pending_questions.is_empty()
+                && let Some(run) = st.runs.iter_mut().find(|r| r.turn_id == self.turn_id)
+                && run.status == RunStatus::Waiting
+            {
+                run.status = RunStatus::Running;
+                run.updated_at = now;
+            }
+            st.last_activity_ms = now;
         }
         self.shared.emit(
             Some(self.turn_id.clone()),
@@ -1055,11 +1528,18 @@ impl QuestionBroker {
         if drained.is_empty() {
             return;
         }
+        let now = now_ms();
         {
             let mut st = self.shared.state.lock().unwrap();
             let ids: HashSet<&RequestId> = drained.iter().map(|(id, _)| id).collect();
             st.pending_questions
                 .retain(|r| !ids.contains(&r.request_id));
+            for inter in &mut st.interactions {
+                if ids.contains(&inter.request_id) && inter.status == InteractionStatus::Pending {
+                    inter.status = InteractionStatus::Cancelled;
+                    inter.resolved_at = Some(now);
+                }
+            }
         }
         for (id, tx) in drained {
             self.shared.emit(

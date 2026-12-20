@@ -148,6 +148,14 @@ impl RisClient {
         self.get_json("/healthz").await
     }
 
+    pub async fn ready(&self) -> Result<serde_json::Value, ClientError> {
+        self.get_json("/readyz").await
+    }
+
+    pub async fn diagnostics(&self) -> Result<RuntimeDiagnostics, ClientError> {
+        self.get_json("/v1/diagnostics").await
+    }
+
     pub async fn models(&self) -> Result<ModelsResponse, ClientError> {
         self.get_json("/v1/models").await
     }
@@ -274,6 +282,153 @@ impl RisClient {
         .await
     }
 
+    pub async fn edit_queued(
+        &self,
+        id: &SessionId,
+        queue_id: &str,
+        text: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<QueueState, ClientError> {
+        self.send_json(
+            Method::PATCH,
+            &format!("/v1/sessions/{id}/queue/{queue_id}"),
+            &QueueEditRequest {
+                text: text.to_string(),
+                expected_revision,
+            },
+        )
+        .await
+    }
+
+    pub async fn clear_queue(
+        &self,
+        id: &SessionId,
+        expected_revision: Option<u64>,
+    ) -> Result<QueueState, ClientError> {
+        let path = match expected_revision {
+            Some(rev) => format!("/v1/sessions/{id}/queue?expected_revision={rev}"),
+            None => format!("/v1/sessions/{id}/queue"),
+        };
+        let resp = self
+            .builder(Method::DELETE, &path)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let text = Self::check(resp).await?;
+        serde_json::from_str(&text).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
+    }
+
+    pub async fn runs(&self, id: &SessionId) -> Result<Vec<RunRecord>, ClientError> {
+        let resp: RunsResponse = self.get_json(&format!("/v1/sessions/{id}/runs")).await?;
+        Ok(resp.runs)
+    }
+
+    pub async fn retry_run(
+        &self,
+        id: &SessionId,
+        turn_id: &TurnId,
+        confirm_side_effects: bool,
+    ) -> Result<SubmitOutcome, ClientError> {
+        self.send_json(
+            Method::POST,
+            &format!("/v1/sessions/{id}/runs/{turn_id}/retry"),
+            &RetryRunRequest {
+                confirm_side_effects,
+            },
+        )
+        .await
+    }
+
+    pub async fn list_artifacts(&self, id: &SessionId) -> Result<ArtifactsResponse, ClientError> {
+        self.get_json(&format!("/v1/sessions/{id}/artifacts")).await
+    }
+
+    pub async fn upload_artifact(
+        &self,
+        id: &SessionId,
+        name: &str,
+        kind: ArtifactKind,
+        content_type: &str,
+        data: Vec<u8>,
+    ) -> Result<ArtifactRecord, ClientError> {
+        let encoded_name = percent_encode_query(name);
+        let path = format!(
+            "/v1/sessions/{id}/artifacts?name={encoded_name}&kind={}",
+            kind.as_str()
+        );
+        let resp = self
+            .builder(Method::POST, &path)
+            .header("content-type", content_type)
+            .timeout(Duration::from_secs(120))
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let text = Self::check(resp).await?;
+        serde_json::from_str(&text).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
+    }
+
+    pub async fn publish_artifact(
+        &self,
+        id: &SessionId,
+        req: &PublishArtifactRequest,
+    ) -> Result<ArtifactRecord, ClientError> {
+        self.send_json(
+            Method::POST,
+            &format!("/v1/sessions/{id}/artifacts/publish"),
+            req,
+        )
+        .await
+    }
+
+    pub async fn download_artifact(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<Vec<u8>, ClientError> {
+        let path = format!("/v1/sessions/{id}/artifacts/{artifact_id}/content");
+        let resp = self
+            .builder(Method::GET, &path)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        if !resp.status().is_success() {
+            let _ = Self::check(resp).await?;
+            return Err(ClientError::Transport("download failed".into()));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| ClientError::Transport(e.to_string()))
+    }
+
+    pub async fn delete_artifact(
+        &self,
+        id: &SessionId,
+        artifact_id: &str,
+    ) -> Result<(), ClientError> {
+        self.send_unit::<()>(
+            Method::DELETE,
+            &format!("/v1/sessions/{id}/artifacts/{artifact_id}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn cleanup_artifacts(
+        &self,
+        id: &SessionId,
+    ) -> Result<ArtifactCleanupReport, ClientError> {
+        self.send_json(
+            Method::POST,
+            &format!("/v1/sessions/{id}/artifacts/cleanup"),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
     /// Open the session SSE stream after `after_seq`. The stream yields every
     /// replayed and live event, then ends on EOF/error. A server-side resync
     /// signal becomes a synthetic `ResyncRequired` event (seq 0) so the UI can
@@ -347,6 +502,19 @@ impl RisClient {
         );
         Ok(Box::pin(stream))
     }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

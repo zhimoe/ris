@@ -156,6 +156,8 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
     let instructions = assemble_instructions(&shared.instructions, 32 * 1024);
     let catalog = shared.skills.catalog_prompt();
     let workspace = std::path::PathBuf::from(&meta.cwd);
+    let mut combined_extra = shared.inner.host.extra_instructions.clone();
+    combined_extra.extend(extra.iter().cloned());
     let ctx = PromptContext {
         workspace: &workspace,
         cwd: &workspace,
@@ -163,7 +165,9 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
         instructions: &instructions,
         skills_catalog: &catalog,
         git_branch: shared.git_branch.as_deref(),
-        extra_sections: extra,
+        extra_sections: &combined_extra,
+        identity_override: shared.inner.host.system_prompt_override.as_deref(),
+        include_workspace_env: shared.inner.host.include_workspace_env,
     };
     assemble_system_prompt(&ctx)
 }
@@ -1844,8 +1848,30 @@ async fn execute_tool_batch(
         drop(mode_guard);
 
         let ctx = make_tool_context(shared, control, &plan.item.id, plan.call.id.clone());
+        let side_effecting = matches!(
+            tool.permission(&plan.call.arguments).effect,
+            ToolEffect::Exec | ToolEffect::Network | ToolEffect::External
+        );
+        if side_effecting {
+            let args_digest = ris_store::sha256_hex(
+                serde_json::to_string(&plan.call.arguments)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            shared.record_tool_intent_start(
+                &control.turn_id,
+                plan.call.id.clone(),
+                &plan.call.name,
+                args_digest,
+                true,
+            );
+            let _ = shared.persist_runtime_state().await;
+        }
         let started = Instant::now();
         let res = tool.execute(plan.call.arguments.clone(), &ctx).await;
+        if side_effecting {
+            shared.record_tool_intent_finish(&control.turn_id, &plan.call.id);
+        }
         let duration_ms = started.elapsed().as_millis() as u64;
         let name = plan.call.name.clone();
         let args = plan.call.arguments.clone();
@@ -1980,6 +2006,11 @@ pub async fn run_subagent(
         context_from_provider: false,
         grants: Default::default(),
         discovered_tools: parent.state.lock().unwrap().discovered_tools.clone(),
+        generation: 1,
+        idempotency: Default::default(),
+        runs: Vec::new(),
+        interactions: Vec::new(),
+        last_activity_ms: now_ms(),
     };
     let child = Arc::new(SharedSession {
         inner: parent.inner.clone(),

@@ -17,4 +17,6 @@ pub mod tools;
 pub mod turn;
 
 pub use config::{CliOverrides, ConfigError, RuntimeConfig, RuntimePaths};
-pub use runtime::{AgentRuntime, RuntimeError, SessionHandle};
+pub use runtime::{
+    AgentRuntime, EventHook, HostOptions, RuntimeBuilder, RuntimeError, SessionHandle,
+};
