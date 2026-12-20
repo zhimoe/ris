@@ -8,6 +8,7 @@ use futures::StreamExt;
 use ris_protocol::{ContentBlock, Message, ModelRequest, StopReason, StreamEvent, ToolSpec};
 use ris_provider::ModelProvider;
 use ris_provider::anthropic::{AnthropicConfig, AnthropicProvider};
+use ris_provider::gemini::{GeminiConfig, GeminiProvider};
 use ris_provider::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -224,4 +225,92 @@ async fn openai_chat_over_http_streams_reasoning_tool_calls_and_normalized_usage
     assert_eq!(body["messages"][0]["content"], "You are a test agent.");
     assert_eq!(body["messages"][1]["content"], "hello");
     assert_eq!(body["tools"][0]["function"]["name"], "read");
+}
+
+async fn gemini_handler(
+    State(cap): State<Capture>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    cap.requests.lock().unwrap().push((headers, body));
+    let chunks = [
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"plan ","thought":true}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello Gemini!"},{"functionCall":{"name":"read","args":{"path":"c.txt"}},"thoughtSignature":"sig_gem"}]}}]}"#,
+        r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":12,"thoughtsTokenCount":4,"cachedContentTokenCount":30}}"#,
+    ];
+    let mut body = String::new();
+    for c in chunks {
+        body.push_str("data: ");
+        body.push_str(c);
+        body.push_str("\n\n");
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn gemini_over_http_streams_thoughts_text_tools_and_headers() {
+    let cap = Capture::default();
+    let app = Router::new()
+        .route("/v1beta/models/{model_action}", post(gemini_handler))
+        .with_state(cap.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = GeminiConfig::new("gm-test-key");
+    cfg.base_url = format!("http://{addr}/v1beta");
+    let provider = GeminiProvider::new("gemini", cfg);
+    let mut stream = provider.stream(req("gemini-2.5-pro")).await.unwrap();
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut sig = None;
+    let mut tool = None;
+    let mut usage = None;
+    let mut stop = None;
+    while let Some(ev) = stream.next().await {
+        match ev.unwrap() {
+            StreamEvent::TextDelta { text: t } => text.push_str(&t),
+            StreamEvent::ThinkingDelta { text: t } => thinking.push_str(&t),
+            StreamEvent::ThinkingCompleted { signature, .. } => sig = signature,
+            StreamEvent::ToolCallCompleted {
+                id,
+                name,
+                arguments,
+                ..
+            } => tool = Some((id, name, arguments)),
+            StreamEvent::Usage { usage: u } => usage = Some(u),
+            StreamEvent::Finished { stop_reason } => stop = Some(stop_reason),
+            _ => {}
+        }
+    }
+    assert_eq!(thinking, "plan ");
+    assert_eq!(text, "Hello Gemini!");
+    assert_eq!(sig.as_deref(), Some("sig_gem"));
+    let (_id, name, args) = tool.unwrap();
+    assert_eq!(name, "read");
+    assert_eq!(args["path"], "c.txt");
+    assert_eq!(stop, Some(StopReason::ToolUse));
+    let u = usage.unwrap();
+    assert_eq!(u.input_tokens, 50);
+    assert_eq!(u.cache_read_tokens, 30);
+    assert_eq!(u.output_tokens, 16);
+
+    let captured = cap.requests.lock().unwrap().clone();
+    let (headers, body) = &captured[0];
+    assert_eq!(
+        headers.get("x-goog-api-key").unwrap().to_str().unwrap(),
+        "gm-test-key"
+    );
+    assert_eq!(
+        body["systemInstruction"]["parts"][0]["text"],
+        "You are a test agent."
+    );
+    assert_eq!(body["contents"][0]["parts"][0]["text"], "hello");
+    assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "read");
 }

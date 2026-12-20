@@ -854,3 +854,106 @@ fn m5_final_json_schema_rename_search_and_serve_ready_json() {
         "serve must exit cleanly on stdin EOF: {status}"
     );
 }
+
+#[test]
+fn login_and_logout_configure_providers_and_auth_store() {
+    use std::io::Write;
+    let ws = tempfile::tempdir().unwrap();
+    let cfg_dir = ws.path().join("cfg");
+    let cfg_path = cfg_dir.join("config.toml");
+    let cfg_s = cfg_path.display().to_string();
+    let auth_path = cfg_dir.join("auth.json");
+
+    // 1. Interactive `ris login` with defaults selects DeepSeek.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .env("RIS_HOME", ws.path().join("home"))
+        .args(["login", "--config", &cfg_s])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        // Enter (default DeepSeek) -> Enter (default base_url) -> key -> Enter (default model) -> Enter (set default = Y)
+        writeln!(stdin).unwrap();
+        writeln!(stdin).unwrap();
+        writeln!(stdin, "sk-deepseek-test-123456").unwrap();
+        writeln!(stdin).unwrap();
+        writeln!(stdin).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Saved provider `deepseek`"), "{stdout}");
+    assert!(stdout.contains("sk-d…3456"), "{stdout}");
+    assert!(
+        !stdout.contains("sk-deepseek-test-123456"),
+        "secret must be masked"
+    );
+    assert!(cfg_path.is_file());
+    assert!(auth_path.is_file());
+    let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(cfg_text.contains("provider = \"deepseek\""), "{cfg_text}");
+    assert!(
+        !cfg_text.contains("sk-deepseek-test-123456"),
+        "key must not be written to config.toml"
+    );
+
+    // 2. Non-interactive `ris login` for Google Gemini and custom Other provider (Anthropic format).
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "login",
+            "gemini",
+            "--config",
+            &cfg_s,
+            "--api-key",
+            "AIzaTestGeminiKey123456",
+            "--model",
+            "gemini-2.5-flash",
+            "--no-default",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Saved provider `gemini`"), "{out}");
+
+    let (code, out, err) = run(
+        ws.path(),
+        &[
+            "login",
+            "my-claude-proxy",
+            "--config",
+            &cfg_s,
+            "--format",
+            "anthropic",
+            "--base-url",
+            "https://proxy.example.com",
+            "--api-key",
+            "sk-ant-proxy-999999",
+            "--model",
+            "claude-sonnet-5-5",
+            "--no-default",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Saved provider `my-claude-proxy`"), "{out}");
+    assert!(out.contains("format:   anthropic"), "{out}");
+
+    // 3. `ris login --list` shows configured providers and auth.json status.
+    let (code, out, err) = run(ws.path(), &["login", "--list", "--config", &cfg_s]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Default: deepseek/deepseek-chat"), "{out}");
+    assert!(out.contains("gemini"), "{out}");
+    assert!(out.contains("my-claude-proxy"), "{out}");
+
+    // 4. `ris logout gemini` removes stored credential from auth.json.
+    let (code, out, err) = run(ws.path(), &["logout", "gemini", "--config", &cfg_s]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("Removed stored API key for `gemini`"), "{out}");
+}

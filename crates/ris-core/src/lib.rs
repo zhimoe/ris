@@ -2,6 +2,7 @@
 //! per-session actor runtime that powers the CLI, TUI and HTTP server.
 
 pub mod audit;
+pub mod auth;
 pub mod compaction;
 pub mod config;
 pub mod context;

@@ -175,6 +175,14 @@ impl ModelChoice {
 }
 
 #[derive(Clone, Debug)]
+pub struct ProviderChoice {
+    pub id: String,
+    pub kind: String,
+    pub default_model: String,
+    pub model_count: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct RewindChoice {
     pub entry_id: EntryId,
     pub label: String,
@@ -239,6 +247,7 @@ pub enum Overlay {
     Question(QuestionModal),
     Palette(PaletteState),
     Sessions(PickerState<SessionSummary>),
+    Providers(PickerState<ProviderChoice>),
     Models(PickerState<ModelChoice>),
     Modes(PickerState<PermissionMode>),
     Rewind(PickerState<RewindChoice>),
@@ -298,6 +307,7 @@ pub struct App {
     pub verbose_tools: bool,
     pub show_thinking: bool,
     pub sidebar: bool,
+    pub providers: Vec<ProviderModels>,
     pub models: Vec<ModelChoice>,
     pub sessions: Vec<SessionSummary>,
     pub scroll: ScrollState,
@@ -340,6 +350,7 @@ impl App {
             }
         }
         let model_choices = flatten_models(&models);
+        let providers = models.providers;
         let mut app = Self {
             session: SessionView::from_snapshot_placeholder(),
             input: crate::editor::EditorState::new(),
@@ -352,6 +363,7 @@ impl App {
             verbose_tools: false,
             show_thinking: false,
             sidebar: options.sidebar,
+            providers,
             models: model_choices,
             sessions: Vec::new(),
             scroll: ScrollState::default(),
@@ -891,6 +903,77 @@ impl App {
                 )));
                 self.emit(TuiAction::ListSessions);
             }
+            "providers" | "provider" => {
+                let trimmed = args.trim();
+                if trimmed.is_empty() {
+                    let items = provider_picker_items(&self.providers);
+                    let mut picker = PickerState::new(
+                        "Providers",
+                        items,
+                        "No providers configured (run `ris login`)",
+                    );
+                    if let Some(idx) = picker
+                        .items
+                        .iter()
+                        .position(|(_, p)| p.id == self.session.meta.provider)
+                    {
+                        picker.selected = idx;
+                    }
+                    self.overlay = Some(Overlay::Providers(picker));
+                    self.emit(TuiAction::ListModels);
+                } else {
+                    let mut parts = trimmed.split_whitespace();
+                    let first = parts.next().unwrap_or("");
+                    let rest_model = parts.next();
+                    let (raw_prov, explicit_model) = if let Some((p, m)) = first.split_once('/') {
+                        (p, Some(m))
+                    } else {
+                        (first, rest_model)
+                    };
+                    let prov_entry = self.find_provider(raw_prov).cloned();
+                    match prov_entry {
+                        Some(p) => {
+                            let model = explicit_model
+                                .filter(|m| !m.is_empty())
+                                .map(String::from)
+                                .or_else(|| p.models.first().map(|m| m.id.clone()));
+                            match model {
+                                Some(model_id) => {
+                                    self.emit(TuiAction::SetModel {
+                                        session_id,
+                                        provider: p.id.clone(),
+                                        model: model_id.clone(),
+                                    });
+                                    self.toast(
+                                        NoticeLevel::Info,
+                                        format!("Switching to {}/{model_id}", p.id),
+                                    );
+                                }
+                                None => self.toast(
+                                    NoticeLevel::Error,
+                                    format!(
+                                        "Provider `{}` has no default model. Use `/provider {} <model>`.",
+                                        p.id, p.id
+                                    ),
+                                ),
+                            }
+                        }
+                        None => {
+                            let avail: Vec<&str> =
+                                self.providers.iter().map(|p| p.id.as_str()).collect();
+                            let suffix = if avail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" (available: {})", avail.join(", "))
+                            };
+                            self.toast(
+                                NoticeLevel::Error,
+                                format!("Unknown provider `{raw_prov}`{suffix}. Use /provider to pick one."),
+                            );
+                        }
+                    }
+                }
+            }
             "models" | "model" => {
                 if args.trim().is_empty() {
                     let items: Vec<(String, ModelChoice)> = self
@@ -908,18 +991,27 @@ impl App {
                             )
                         })
                         .collect();
-                    self.overlay = Some(Overlay::Models(PickerState::new(
-                        "Models",
-                        items,
-                        "No models configured",
-                    )));
+                    let mut picker = PickerState::new("Models", items, "No models configured");
+                    if let Some(idx) = picker.items.iter().position(|(_, m)| {
+                        m.provider == self.session.meta.provider
+                            && m.model.id == self.session.meta.model
+                    }) {
+                        picker.selected = idx;
+                    }
+                    self.overlay = Some(Overlay::Models(picker));
                     self.emit(TuiAction::ListModels);
                 } else {
                     let wanted = args.trim();
                     let found = self
                         .models
                         .iter()
-                        .find(|m| m.label() == wanted || m.model.id == wanted)
+                        .find(|m| m.label() == wanted)
+                        .or_else(|| {
+                            self.models.iter().find(|m| {
+                                m.provider == self.session.meta.provider && m.model.id == wanted
+                            })
+                        })
+                        .or_else(|| self.models.iter().find(|m| m.model.id == wanted))
                         .cloned();
                     match found {
                         Some(choice) => {
@@ -933,10 +1025,46 @@ impl App {
                                 format!("Switching to {}", choice.label()),
                             );
                         }
-                        None => self.toast(
-                            NoticeLevel::Error,
-                            format!("Unknown model `{wanted}`. Use /model to pick one."),
-                        ),
+                        None => {
+                            // Allow custom model IDs for configured network providers
+                            // (`/model <provider>/<model>` or `/model <custom-id>`).
+                            if let Some((raw_p, raw_m)) = wanted.split_once('/')
+                                && !raw_m.trim().is_empty()
+                                && let Some(p) = self.find_provider(raw_p).cloned()
+                                && p.kind != "mock"
+                            {
+                                let model_id = raw_m.trim().to_string();
+                                self.emit(TuiAction::SetModel {
+                                    session_id,
+                                    provider: p.id.clone(),
+                                    model: model_id.clone(),
+                                });
+                                self.toast(
+                                    NoticeLevel::Info,
+                                    format!("Switching to {}/{model_id}", p.id),
+                                );
+                            } else if !wanted.contains('/')
+                                && let Some(cur) =
+                                    self.find_provider(&self.session.meta.provider).cloned()
+                                && cur.kind != "mock"
+                            {
+                                let model_id = wanted.to_string();
+                                self.emit(TuiAction::SetModel {
+                                    session_id,
+                                    provider: cur.id.clone(),
+                                    model: model_id.clone(),
+                                });
+                                self.toast(
+                                    NoticeLevel::Info,
+                                    format!("Switching to {}/{model_id}", cur.id),
+                                );
+                            } else {
+                                self.toast(
+                                    NoticeLevel::Error,
+                                    format!("Unknown model `{wanted}`. Use /model to pick one."),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1328,6 +1456,27 @@ impl App {
                     self.overlay = Some(Overlay::Sessions(p))
                 }
             },
+            Overlay::Providers(mut p) => match list_nav(&mut p, key) {
+                ListNav::Cancel => {}
+                ListNav::Enter => {
+                    if let Some(choice) = p.current().cloned() {
+                        if !choice.default_model.is_empty() {
+                            self.emit(TuiAction::SetModel {
+                                session_id: self.session_id(),
+                                provider: choice.id.clone(),
+                                model: choice.default_model.clone(),
+                            });
+                            self.toast(
+                                NoticeLevel::Info,
+                                format!("Switching to {}/{}", choice.id, choice.default_model),
+                            );
+                        }
+                    } else {
+                        self.overlay = Some(Overlay::Providers(p));
+                    }
+                }
+                _ => self.overlay = Some(Overlay::Providers(p)),
+            },
             Overlay::Models(mut p) => match list_nav(&mut p, key) {
                 ListNav::Cancel => {}
                 ListNav::Enter => {
@@ -1445,6 +1594,11 @@ impl App {
                 return;
             }
             Some(Overlay::Sessions(p)) => {
+                p.query.push_str(&preview_text(text, 200));
+                p.refilter();
+                return;
+            }
+            Some(Overlay::Providers(p)) => {
                 p.query.push_str(&preview_text(text, 200));
                 p.refilter();
                 return;
@@ -1844,6 +1998,10 @@ impl App {
             ActionResult::Models(res) => match res {
                 Ok(resp) => {
                     self.models = flatten_models(&resp);
+                    self.providers = resp.providers;
+                    if let Some(Overlay::Providers(p)) = &mut self.overlay {
+                        p.set_items(provider_picker_items(&self.providers));
+                    }
                     if let Some(Overlay::Models(p)) = &mut self.overlay {
                         let items: Vec<(String, ModelChoice)> = self
                             .models
@@ -1873,6 +2031,18 @@ impl App {
             }
         }
         self.dirty = true;
+    }
+
+    fn find_provider(&self, raw: &str) -> Option<&ProviderModels> {
+        let trimmed = raw.trim();
+        let norm = match trimmed.to_ascii_lowercase().as_str() {
+            "google" | "google-gemini" | "google_gemini" => "gemini",
+            "claude" => "anthropic",
+            _ => trimmed,
+        };
+        self.providers
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.id.eq_ignore_ascii_case(norm))
     }
 
     fn restore_pending_submit(&mut self) {
@@ -1979,6 +2149,22 @@ impl SessionView {
             last_seq: 0,
         }
     }
+}
+
+fn provider_picker_items(providers: &[ProviderModels]) -> Vec<(String, ProviderChoice)> {
+    providers
+        .iter()
+        .map(|p| {
+            let default_model = p.models.first().map(|m| m.id.clone()).unwrap_or_default();
+            let choice = ProviderChoice {
+                id: p.id.clone(),
+                kind: p.kind.clone(),
+                default_model: default_model.clone(),
+                model_count: p.models.len(),
+            };
+            (format!("{} {} {}", p.id, p.kind, default_model), choice)
+        })
+        .collect()
 }
 
 fn flatten_models(resp: &ModelsResponse) -> Vec<ModelChoice> {

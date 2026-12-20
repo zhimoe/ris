@@ -1645,7 +1645,8 @@ fn render_overlay(frame: &mut Frame, app: &App, overlay: &Overlay, area: Rect) {
         Overlay::Question(m) => render_question(frame, m, area),
         Overlay::Palette(p) => render_palette(frame, p, area),
         Overlay::Sessions(p) => render_sessions(frame, app, p, area),
-        Overlay::Models(p) => render_models(frame, p, area),
+        Overlay::Providers(p) => render_providers(frame, app, p, area),
+        Overlay::Models(p) => render_models(frame, app, p, area),
         Overlay::Modes(p) => render_modes(frame, p, area),
         Overlay::Rewind(p) => render_rewind(frame, p, area),
         Overlay::Queue(m) => render_queue_modal(frame, m, area),
@@ -2085,7 +2086,52 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
     );
 }
 
-fn render_models(frame: &mut Frame, p: &PickerState<ModelChoice>, area: Rect) {
+fn render_providers(frame: &mut Frame, app: &App, p: &PickerState<ProviderChoice>, area: Rect) {
+    let width = area.width.saturating_sub(8).clamp(48, 80);
+    let height = area.height.saturating_sub(6).clamp(9, 20);
+    let Some((_outer, inner)) = modal_shell(frame, area, width, height, &p.title, Theme::ACCENT)
+    else {
+        return;
+    };
+    let w = inner.width as usize;
+    let mut lines = picker_lines(p, inner.height as usize, |prov, sel, _| {
+        let mut spans = vec![
+            Span::raw(if sel { "▸ " } else { "  " }),
+            Span::styled(format!("{:<14}", prov.id), Style::new().fg(Theme::TEXT)),
+            Span::styled(format!(" [{}]", prov.kind), Theme::faint()),
+            Span::styled(
+                if prov.default_model.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", prov.default_model)
+                },
+                Theme::muted(),
+            ),
+            Span::styled(
+                format!(
+                    "  ({} model{})",
+                    prov.model_count,
+                    if prov.model_count == 1 { "" } else { "s" }
+                ),
+                Theme::faint(),
+            ),
+        ];
+        if prov.id == app.session.meta.provider {
+            spans.push(Span::styled("  ● active", Style::new().fg(Theme::GREEN)));
+        }
+        select_row(spans, sel, w)
+    });
+    lines.push(picker_footer(
+        "Type to filter · ↑↓ select · Enter switch provider · Esc close",
+        w,
+    ));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines)).style(Theme::panel()),
+        inner,
+    );
+}
+
+fn render_models(frame: &mut Frame, app: &App, p: &PickerState<ModelChoice>, area: Rect) {
     let width = area.width.saturating_sub(8).clamp(46, 78);
     let height = area.height.saturating_sub(6).clamp(9, 20);
     let Some((_outer, inner)) = modal_shell(frame, area, width, height, &p.title, Theme::ACCENT)
@@ -2094,7 +2140,7 @@ fn render_models(frame: &mut Frame, p: &PickerState<ModelChoice>, area: Rect) {
     };
     let w = inner.width as usize;
     let mut lines = picker_lines(p, inner.height as usize, |m, sel, _| {
-        let spans = vec![
+        let mut spans = vec![
             Span::raw(if sel { "▸ " } else { "  " }),
             Span::styled(m.provider.clone(), Style::new().fg(Theme::MUTED)),
             Span::styled("/", Theme::faint()),
@@ -2112,6 +2158,9 @@ fn render_models(frame: &mut Frame, p: &PickerState<ModelChoice>, area: Rect) {
                 Theme::muted(),
             ),
         ];
+        if m.provider == app.session.meta.provider && m.model.id == app.session.meta.model {
+            spans.push(Span::styled("  ● active", Style::new().fg(Theme::GREEN)));
+        }
         select_row(spans, sel, w)
     });
     lines.push(picker_footer(

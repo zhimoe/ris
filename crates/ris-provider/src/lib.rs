@@ -1,14 +1,17 @@
 //! Model providers: a normalized streaming contract plus Anthropic, OpenAI
-//! Chat Completions (and compatible endpoints) and a scriptable mock.
+//! Chat Completions (and compatible endpoints), Google Gemini API, and a
+//! scriptable mock.
 
 pub mod anthropic;
 pub mod error;
+pub mod gemini;
 pub mod mock;
 pub mod openai_chat;
 pub mod sse;
 
 pub use anthropic::{AnthropicAuth, AnthropicConfig, AnthropicProvider};
 pub use error::ProviderError;
+pub use gemini::{GeminiConfig, GeminiProvider};
 pub use mock::{MockProvider, ScriptItem, ScriptedTurn};
 pub use openai_chat::{MaxTokensField, OpenAiChatConfig, OpenAiChatProvider};
 pub use sse::{SseDecoder, SseFrame};

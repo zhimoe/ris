@@ -22,8 +22,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         description: "Browse and switch sessions",
     },
     SlashCommand {
+        name: "provider",
+        args: "[name] [model]",
+        description: "Switch the active provider (and optional model)",
+    },
+    SlashCommand {
         name: "model",
-        args: "[provider/model]",
+        args: "[provider/model | model]",
         description: "Switch the active model",
     },
     SlashCommand {

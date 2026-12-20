@@ -1,4 +1,5 @@
 mod local_host;
+mod login;
 mod misc;
 mod remote_host;
 mod run_cmd;
@@ -85,6 +86,10 @@ enum Commands {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
+    /// Configure a model provider (base URL, API key, model ID, message format).
+    Login(LoginArgs),
+    /// Remove a stored provider API key from auth.json.
+    Logout(LogoutArgs),
     /// List configured providers and models.
     Models,
     /// Inspect MCP servers.
@@ -246,6 +251,32 @@ enum SkillsCmd {
 }
 
 #[derive(clap::Args, Debug)]
+struct LoginArgs {
+    /// Optional provider id (deepseek, openai, gemini, anthropic, openrouter, or custom).
+    #[arg(value_name = "PROVIDER")]
+    target: Option<String>,
+    /// Message format / wire protocol for custom providers (openai_chat, anthropic, gemini).
+    #[arg(long, value_name = "FORMAT")]
+    format: Option<String>,
+    /// Read the API key from stdin (avoids putting secrets in shell history).
+    #[arg(long)]
+    api_key_stdin: bool,
+    /// Save provider settings without making it the default model.
+    #[arg(long)]
+    no_default: bool,
+    /// List configured providers and stored credential status.
+    #[arg(long)]
+    list: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct LogoutArgs {
+    /// Provider id to remove from auth.json (prompts if omitted).
+    #[arg(value_name = "PROVIDER")]
+    provider: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
 struct InitArgs {
     #[arg(long)]
     force: bool,
@@ -288,6 +319,32 @@ async fn run(mut cli: Cli) -> i32 {
                 Ok(cfg) => cmd_audit(cfg, cmd),
                 Err(e) => fail(e),
             },
+            Commands::Login(args) => {
+                let cfg = load_cfg(&cli).ok();
+                let provider = args.target.or_else(|| cli.provider.clone());
+                let opts = login::LoginOptions {
+                    provider,
+                    format: args.format,
+                    base_url: cli.base_url.clone(),
+                    api_key: cli.api_key.clone(),
+                    api_key_stdin: args.api_key_stdin,
+                    model: cli.model.clone(),
+                    no_default: args.no_default,
+                    list: args.list,
+                    config_file: cli.config.clone(),
+                };
+                match login::run_login(cfg.as_ref(), opts) {
+                    Ok(()) => 0,
+                    Err(e) => fail(e),
+                }
+            }
+            Commands::Logout(args) => {
+                let provider = args.provider.or_else(|| cli.provider.clone());
+                match login::run_logout(provider.as_deref(), cli.config.as_deref()) {
+                    Ok(()) => 0,
+                    Err(e) => fail(e),
+                }
+            }
             Commands::Models => match load_cfg(&cli) {
                 Ok(cfg) => {
                     misc::models_list(&cfg);
@@ -384,7 +441,7 @@ fn load_cfg(cli: &Cli) -> Result<RuntimeConfig, String> {
 }
 
 fn provider_hint() -> &'static str {
-    "hint: set the provider API key, configure `.ris/config.toml`, or try the offline demo:\n      ris --provider mock --model mock-demo\n      ris run --provider mock --model mock-demo --yolo \"demo\""
+    "hint: run `ris login` to configure a provider and API key, or try the offline demo:\n      ris --provider mock --model mock-demo\n      ris run --provider mock --model mock-demo --yolo \"demo\""
 }
 
 async fn cmd_tui(cli: Cli) -> i32 {

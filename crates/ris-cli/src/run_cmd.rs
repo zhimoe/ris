@@ -90,7 +90,7 @@ pub(crate) async fn run_local(
         Err(e) => {
             eprintln!("ris: {e}");
             eprintln!(
-                "hint: set the provider API key, configure `.ris/config.toml`, or try the offline demo: ris run --provider mock --model mock-demo --yolo \"demo\""
+                "hint: run `ris login` to configure a provider and API key, or try the offline demo: ris run --provider mock --model mock-demo --yolo \"demo\""
             );
             return 1;
         }

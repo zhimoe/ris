@@ -519,6 +519,59 @@ fn slash_commands_palette_pickers_and_input_modes() {
             .any(|a| matches!(a, TuiAction::Rewind { entry_id, .. } if entry_id.0 == "item_user1"))
     );
 
+    // /provider picker lists providers and switches on Enter; `/provider <id> <model>`
+    // and `/model <provider>/<custom-model>` switch directly.
+    let (mut prov_app, mut pt, mut pc) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+    prov_app.handle_result(ris_tui::ActionResult::Models(Ok(ModelsResponse {
+        providers: vec![
+            ProviderModels {
+                id: "deepseek".into(),
+                kind: "openai_chat".into(),
+                models: vec![ModelInfo::simple("deepseek-chat", 128_000)],
+            },
+            ProviderModels {
+                id: "gemini".into(),
+                kind: "gemini".into(),
+                models: vec![ModelInfo::simple("gemini-2.5-pro", 1_048_576)],
+            },
+        ],
+        default_provider: Some("deepseek".into()),
+        default_model: Some("deepseek-chat".into()),
+    })));
+    prov_app.run_command("provider", "");
+    assert!(matches!(prov_app.overlay, Some(Overlay::Providers(_))));
+    let text = render(&mut prov_app, &mut pt, &mut pc);
+    assert!(text.contains("Providers"), "{text}");
+    assert!(text.contains("deepseek"), "{text}");
+    assert!(text.contains("gemini"), "{text}");
+    // Select second provider (gemini) and press Enter.
+    prov_app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    prov_app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = prov_app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SetModel { provider, model, .. }
+            if provider == "gemini" && model == "gemini-2.5-pro"
+    )));
+
+    // Direct `/provider deepseek deepseek-reasoner`
+    prov_app.run_command("provider", "deepseek deepseek-reasoner");
+    let actions = prov_app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SetModel { provider, model, .. }
+            if provider == "deepseek" && model == "deepseek-reasoner"
+    )));
+
+    // Direct `/model gemini/gemini-3-flash-preview` (custom model id on network provider)
+    prov_app.run_command("model", "gemini/gemini-3-flash-preview");
+    let actions = prov_app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SetModel { provider, model, .. }
+            if provider == "gemini" && model == "gemini-3-flash-preview"
+    )));
+
     // Fork emits Fork when idle.
     rw.run_command("fork", "");
     assert!(
