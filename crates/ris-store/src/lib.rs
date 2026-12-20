@@ -369,6 +369,17 @@ mod tests {
         // Rewind to a: b and c remain stored but are not on the active path.
         let p = active_path(&entries, Some(&a.id));
         assert_eq!(p.len(), 1);
+
+        // A cyclic parent chain terminates without looping infinitely.
+        let mut cyc_a = user_entry(None, "cyc_a");
+        let cyc_b = user_entry(Some(cyc_a.id.clone()), "cyc_b");
+        cyc_a.parent_id = Some(cyc_b.id.clone());
+        let cyc_entries = vec![cyc_a.clone(), cyc_b.clone()];
+        let p = active_path(&cyc_entries, Some(&cyc_b.id));
+        assert_eq!(
+            p.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+            vec![cyc_a.id, cyc_b.id]
+        );
     }
 
     #[tokio::test]

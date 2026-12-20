@@ -1835,10 +1835,17 @@ async fn execute_tool_batch(
             continue;
         }
 
+        // Release `mode_gate` before executing the tool so `SetMode` (which runs
+        // on the actor loop) cannot deadlock against interactive tools like
+        // `ask_user` or block actor commands behind long-running shell calls.
+        // The tool was already authorized under the pre-change mode; any
+        // subsequent tool in this batch or turn will re-acquire `mode_gate` and
+        // observe the updated mode and policy_version.
+        drop(mode_guard);
+
         let ctx = make_tool_context(shared, control, &plan.item.id, plan.call.id.clone());
         let started = Instant::now();
         let res = tool.execute(plan.call.arguments.clone(), &ctx).await;
-        drop(mode_guard);
         let duration_ms = started.elapsed().as_millis() as u64;
         let name = plan.call.name.clone();
         let args = plan.call.arguments.clone();

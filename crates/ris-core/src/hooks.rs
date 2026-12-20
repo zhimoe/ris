@@ -464,7 +464,7 @@ mod tests {
         let engine = HookEngine::new(
             vec![
                 cfg("stop", None, "echo 'not done yet' >&2; exit 2", 2000),
-                cfg("post_tool_use", None, "sleep 1", 100),
+                cfg("post_tool_use", None, "sleep 10", 100),
             ],
             ws.path(),
         );

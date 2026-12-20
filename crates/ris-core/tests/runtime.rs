@@ -2304,3 +2304,65 @@ async fn switching_to_plan_during_inference_blocks_the_resulting_tool_call() {
             if output.as_deref().unwrap_or("").contains("plan_boundary")
     ));
 }
+
+#[tokio::test]
+async fn switching_to_plan_during_ask_user_does_not_deadlock_and_blocks_subsequent_edits() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("ask_user", json!({"question": "Proceed?"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::new()
+            .with_tool("write", json!({"path": "after_ask.txt", "content": "nope"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+    ];
+    let (rt, _mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::AcceptEdits).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("ask then write")).await.unwrap();
+
+    // Wait until ask_user emits QuestionRequested.
+    let qreq = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = sub.recv().await.expect("subscription closed");
+            if let EventPayload::QuestionRequested { request: req } = ev.payload {
+                break req;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for question");
+
+    // Switching mode while ask_user is awaiting an answer must not deadlock
+    // the actor loop, and answering the question must still succeed.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        rt.set_mode(&sid, PermissionMode::Plan),
+    )
+    .await
+    .expect("set_mode deadlocked while ask_user was pending")
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        rt.answer_question(&sid, qreq.request_id, "yes".into()),
+    )
+    .await
+    .expect("answer_question timed out after set_mode")
+    .unwrap();
+
+    let (_events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    assert!(!ws.path().join("after_ask.txt").exists());
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let calls = tool_calls(&snap);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].status, ItemStatus::Completed);
+    assert_eq!(calls[1].status, ItemStatus::Denied);
+    assert!(matches!(
+        &calls[1].kind,
+        ItemKind::ToolCall { output, .. }
+            if output.as_deref().unwrap_or("").contains("plan_boundary")
+    ));
+}

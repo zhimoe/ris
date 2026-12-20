@@ -88,6 +88,26 @@ fn write_trust_store(data_dir: &Path, map: &BTreeMap<String, String>) -> Result<
     Ok(())
 }
 
+fn trust_project_bytes(
+    data_dir: &Path,
+    workspace: &Path,
+    bytes: &[u8],
+) -> Result<String, ConfigError> {
+    let digest = ris_store::sha256_hex(bytes);
+    let key = canonical_workspace_key(workspace);
+    let mut map = read_trust_store(data_dir);
+    map.insert(key, digest.clone());
+    write_trust_store(data_dir, &map)?;
+    Ok(digest)
+}
+
+fn is_project_trusted_bytes(data_dir: &Path, workspace: &Path, bytes: &[u8]) -> bool {
+    let digest = ris_store::sha256_hex(bytes);
+    let key = canonical_workspace_key(workspace);
+    let map = read_trust_store(data_dir);
+    map.get(&key).is_some_and(|stored| stored == &digest)
+}
+
 /// Record trust for `workspace`'s `.ris/config.toml` bound to its current
 /// canonical path and SHA-256 digest.
 pub fn trust_project(
@@ -95,12 +115,9 @@ pub fn trust_project(
     workspace: &Path,
     project_file: &Path,
 ) -> Result<String, ConfigError> {
-    let digest = project_config_digest(project_file)?;
-    let key = canonical_workspace_key(workspace);
-    let mut map = read_trust_store(data_dir);
-    map.insert(key, digest.clone());
-    write_trust_store(data_dir, &map)?;
-    Ok(digest)
+    let bytes = std::fs::read(project_file)
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", project_file.display())))?;
+    trust_project_bytes(data_dir, workspace, &bytes)
 }
 
 /// Remove any recorded trust for `workspace`.
@@ -116,12 +133,10 @@ pub fn untrust_project(data_dir: &Path, workspace: &Path) -> Result<(), ConfigEr
 /// Check whether `workspace`'s `project_file` is currently trusted and matches
 /// the recorded SHA-256 digest.
 pub fn is_project_trusted(data_dir: &Path, workspace: &Path, project_file: &Path) -> bool {
-    let Ok(digest) = project_config_digest(project_file) else {
+    let Ok(bytes) = std::fs::read(project_file) else {
         return false;
     };
-    let key = canonical_workspace_key(workspace);
-    let map = read_trust_store(data_dir);
-    map.get(&key).is_some_and(|stored| stored == &digest)
+    is_project_trusted_bytes(data_dir, workspace, &bytes)
 }
 
 #[derive(Clone, Debug)]
@@ -575,15 +590,18 @@ impl RuntimeConfig {
         let mut project_trusted = false;
         let mut config_warnings = Vec::new();
         if project_file.is_file() {
-            let text = std::fs::read_to_string(&project_file)
+            let raw = std::fs::read(&project_file)
                 .map_err(|e| ConfigError::Io(format!("{}: {e}", project_file.display())))?;
+            let text = String::from_utf8(raw.clone()).map_err(|e| {
+                ConfigError::Parse(format!("{}: invalid UTF-8: {e}", project_file.display()))
+            })?;
             let mut parsed: FileConfig = toml::from_str(&text)
                 .map_err(|e| ConfigError::Parse(format!("{}: {e}", project_file.display())))?;
             if overrides.trust_project {
-                trust_project(&paths.data_dir, &workspace, &project_file)?;
+                trust_project_bytes(&paths.data_dir, &workspace, &raw)?;
                 project_trusted = true;
             } else {
-                project_trusted = is_project_trusted(&paths.data_dir, &workspace, &project_file);
+                project_trusted = is_project_trusted_bytes(&paths.data_dir, &workspace, &raw);
             }
             if !project_trusted {
                 if !parsed.hooks.is_empty() {

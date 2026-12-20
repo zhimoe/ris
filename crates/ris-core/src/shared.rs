@@ -151,9 +151,18 @@ impl EventSubscription {
                             self.pending.push_back(ev);
                             continue;
                         }
+                        let oldest = {
+                            let inner = self.inner.lock().unwrap();
+                            inner
+                                .backlog
+                                .front()
+                                .map(|e| e.seq)
+                                .unwrap_or(inner.next_seq + 1)
+                        };
                         self.cursor = self.cursor.max(ev.seq);
+                        self.oldest_seq = oldest;
                         self.gap = true;
-                        return Some(self.resync_event(self.oldest_seq));
+                        return Some(self.resync_event(oldest));
                     }
                     self.cursor = ev.seq;
                     return Some(ev);
