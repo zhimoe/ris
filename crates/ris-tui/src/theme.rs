@@ -60,10 +60,10 @@ impl Theme {
 
     pub fn mode_label(mode: PermissionMode) -> &'static str {
         match mode {
-            PermissionMode::Plan => "PLAN",
-            PermissionMode::Default => "DEFAULT",
-            PermissionMode::AcceptEdits => "ACCEPT EDITS",
-            PermissionMode::Yolo => "YOLO",
+            PermissionMode::Plan => "plan",
+            PermissionMode::Default => "default",
+            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::Yolo => "yolo",
         }
     }
 

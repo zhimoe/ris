@@ -163,7 +163,7 @@
 
 **布局**
 ```
-┌ header: ✦ ris │ session title │ cwd  branch │ mode badge │ provider:model │ ctx bar ┐
+┌ header: ✦ ris │ session title                                                    ┐
 │ transcript (composer 渲染, 左侧 2 col gutter, 右侧可选 sidebar 30 col)               │
 │   ▌ You                                                                    │
 │   ✦ Ris                                                                  │
@@ -179,9 +179,11 @@
 │ │ Ask Ris…                                                              │ │
 │ ╰─────────────────────────────────────────────────────────────────────────╯ │
 │ Enter send · Tab queue · Ctrl+P commands · Ctrl+O details · F1 help        │
+│ ● default · model · ~/project (main)          ctx 12% · ↑12k ↓3.4k tok │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
-- 宽 ≥ 104 列时显示右侧 sidebar（`Ctrl+B` 开关）：Session（id、cwd、branch）、Context 用量条、Plan 完整清单、Queue 列表、Modified files（来自 FileChanges/工具展示）。窄屏自动隐藏，信息在 header / strip 中降级显示。
+- 底部统一 statusline（与 mote/jig 同构）：左侧 `● mode · model[:effort] · cwd (branch)`，右侧 `ctx N% · ↑in ↓out tok`（不显示成本），窄屏按 hint→用量→分支/长 cwd 顺序降级；header 只保留品牌与 session 标题。
+- 宽 ≥ 104 列时显示右侧 sidebar（`Ctrl+B` 开关）：Session（id、cwd、branch）、Context 用量条、Plan 完整清单、Queue 列表、Modified files（来自 FileChanges/工具展示）。窄屏自动隐藏，信息在 statusline / strip 中降级显示。
 - 空会话显示欢迎卡：品牌、cwd、模型、三个入门提示。
 
 **消息与工具单元**

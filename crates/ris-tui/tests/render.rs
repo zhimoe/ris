@@ -216,8 +216,14 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
     let text = render(&mut app, &mut terminal, &mut cache);
     assert!(text.contains("RIS"), "{text}");
     assert!(text.contains("Fix the parser"), "{text}");
-    assert!(text.contains("DEFAULT"), "{text}");
-    assert!(text.contains("anthropic/claude-opus-5-5"), "{text}");
+    assert!(
+        text.contains("● default · claude-opus-5-5 · /tmp/project (main)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ctx 12% · ↑12k ↓3.4k tok"),
+        "status line telemetry: {text}"
+    );
     assert!(text.contains("You"), "{text}");
     assert!(text.contains("Fix the parser in src/parser.rs"), "{text}");
     assert!(text.contains("Ris"), "{text}");
@@ -722,4 +728,32 @@ fn streaming_items_and_running_states_render_without_panics() {
     assert!(!app.running);
     let text = render(&mut app, &mut terminal, &mut cache);
     assert!(text.contains("Enter send"), "{text}");
+}
+
+#[test]
+fn statusline_degrades_without_overflow() {
+    for width in [124u16, 90, 70, 60, 40, 30] {
+        let (mut app, mut terminal, mut cache) =
+            harness(snapshot_with(vec![], vec![], false), width, 24);
+        let text = render(&mut app, &mut terminal, &mut cache);
+        for line in text.lines() {
+            assert!(
+                line.chars().count() <= width as usize,
+                "width {width}: line overflow: {line}"
+            );
+        }
+        assert!(text.contains("● default"), "width {width}: {text}");
+        assert!(text.contains("claude-opus-5-5"), "width {width}: {text}");
+        if width >= 60 {
+            assert!(text.contains("ctx 12%"), "width {width}: {text}");
+        }
+        let footer = text
+            .lines()
+            .find(|line| line.contains("● default"))
+            .unwrap_or("");
+        assert!(
+            !footer.contains('$'),
+            "width {width}: cost must not appear in statusline: {footer}"
+        );
+    }
 }

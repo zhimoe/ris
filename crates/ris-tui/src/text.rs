@@ -353,6 +353,20 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
+/// Compact token count shared with mote/jig status lines:
+/// one decimal below 10k, integer k below 1M, one decimal M above.
+pub fn format_tokens_compact(n: u64) -> String {
+    if n < 1_000 {
+        format!("{n}")
+    } else if n < 10_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else if n < 1_000_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
 pub fn relative_time(ts_ms: i64, now_ms: i64) -> String {
     let diff = (now_ms - ts_ms).max(0) / 1000;
     if diff < 60 {
@@ -444,6 +458,10 @@ mod tests {
     #[test]
     fn formatters() {
         assert_eq!(format_tokens(1500), "1.5k");
+        assert_eq!(format_tokens_compact(999), "999");
+        assert_eq!(format_tokens_compact(3_400), "3.4k");
+        assert_eq!(format_tokens_compact(12_000), "12k");
+        assert_eq!(format_tokens_compact(1_200_000), "1.2M");
         assert_eq!(format_duration(1234), "1.2s");
         assert_eq!(format_duration(65_000), "1m05s");
         assert_eq!(progress_bar(50, 4), "██░░");

@@ -136,7 +136,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
     };
     let sugg_h = suggestions.len().min(6) as u16;
     let hint_h = 1u16;
-    let dock_h = activity_h + queue_h + todo_h + sugg_h + input_block_h + hint_h;
+    let status_h = 1u16;
+    let dock_h = activity_h + queue_h + todo_h + sugg_h + input_block_h + hint_h + status_h;
     let body_h = area.height.saturating_sub(1 + dock_h).max(1);
     let body_rect = Rect {
         x: 0,
@@ -245,6 +246,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
         height: hint_h,
     };
     render_hint(frame, app, hint_rect);
+    y += hint_h;
+    let status_rect = Rect {
+        x: dock_x,
+        y,
+        width: transcript_w,
+        height: status_h,
+    };
+    render_statusline(frame, app, status_rect);
 
     // ---- Toast ----
     if let Some(toast) = &app.toast {
@@ -272,40 +281,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
 
 fn render_header(frame: &mut Frame, app: &App, rect: Rect) {
     let bg = Style::new().bg(Theme::SURFACE);
-    let mode = app.session.meta.mode;
-    let ctx = &app.session.context;
-    let pct = ctx.percent();
-    let ctx_color = if pct >= 85 {
-        Theme::RED
-    } else if pct >= 65 {
-        Theme::AMBER
-    } else {
-        Theme::GREEN
-    };
-
-    // Right side: mode, model, context meter.
-    let mut right: Vec<Span<'static>> = Vec::new();
-    right.push(Span::styled(
-        format!(" {} ", Theme::mode_label(mode)),
-        bg.fg(Theme::mode_color(mode)).add_modifier(Modifier::BOLD),
-    ));
-    right.push(Span::styled(" ", bg));
-    let model_str = format!("{}/{}", app.session.meta.provider, app.session.meta.model);
-    right.push(Span::styled(
-        truncate_width(&model_str, 28),
-        bg.fg(Theme::MUTED),
-    ));
-    right.push(Span::styled("  ", bg));
-    right.push(Span::styled(format!("ctx {pct}% "), bg.fg(ctx_color)));
-    right.push(Span::styled(progress_bar(pct, 5), bg.fg(ctx_color)));
-    right.push(Span::styled(" ", bg));
-    let right_w = spans_width(&right);
-    let right_start = rect.x + rect.width.saturating_sub(right_w as u16 + 1);
-
-    // Left side: brand, title, cwd, branch.
-    let title = session_title(app);
-    let cwd = display_cwd(&app.session.meta.cwd);
-    let left_budget = rect.width.saturating_sub(right_w as u16 + 2) as usize;
     let mut left: Vec<Span<'static>> = Vec::new();
     left.push(Span::styled(
         " ✦ ",
@@ -315,32 +290,15 @@ fn render_header(frame: &mut Frame, app: &App, rect: Rect) {
         "RIS",
         bg.fg(Theme::TEXT).add_modifier(Modifier::BOLD),
     ));
-    left.push(Span::styled("  ", bg));
-    let fixed = spans_width(&left);
-    let room = left_budget.saturating_sub(fixed);
-    let title_max = room.min(34);
-    let title_t = truncate_width(&title, title_max.max(6));
-    left.push(Span::styled(title_t.clone(), bg.fg(Theme::TEXT)));
-    let mut used = fixed + text_width(&title_t);
-    let sep = "  ·  ";
-    if used + sep.len() + 8 <= left_budget {
-        left.push(Span::styled(sep, bg.fg(Theme::FAINT)));
-        used += sep.len();
-        let branch_suffix = app
-            .session
-            .git_branch
-            .as_ref()
-            .map(|b| format!("  ⎇ {b}"))
-            .unwrap_or_default();
-        let branch_w = text_width(&branch_suffix);
-        let cwd_room = left_budget.saturating_sub(used + branch_w + 1);
-        if cwd_room > 4 {
-            let cwd_t = truncate_width(&cwd, cwd_room);
-            left.push(Span::styled(cwd_t, bg.fg(Theme::MUTED)));
-        }
-        if !branch_suffix.is_empty() && used + branch_w + 6 <= left_budget {
-            left.push(Span::styled(branch_suffix, bg.fg(Theme::CYAN)));
-        }
+    let title = session_title(app);
+    let fixed = spans_width(&left) + 2;
+    let room = (rect.width as usize).saturating_sub(fixed);
+    if room > 1 {
+        left.push(Span::styled("  ", bg));
+        left.push(Span::styled(
+            truncate_width(&title, room),
+            bg.fg(Theme::TEXT),
+        ));
     }
     frame.render_widget(
         Paragraph::new(Line::from(left))
@@ -348,15 +306,6 @@ fn render_header(frame: &mut Frame, app: &App, rect: Rect) {
             .alignment(Alignment::Left),
         rect,
     );
-    let right_rect = Rect {
-        x: right_start,
-        y: rect.y,
-        width: rect
-            .width
-            .saturating_sub(right_start.saturating_sub(rect.x)),
-        height: 1,
-    };
-    frame.render_widget(Paragraph::new(Line::from(right)).style(bg), right_rect);
 }
 
 fn session_title(app: &App) -> String {
@@ -1030,9 +979,9 @@ fn render_sidebar(frame: &mut Frame, app: &App, rect: Rect) {
     lines.push(section("CONTEXT"));
     let ctx = &app.session.context;
     let pct = ctx.percent();
-    let color = if pct >= 85 {
+    let color = if pct >= 90 {
         Theme::RED
-    } else if pct >= 65 {
+    } else if pct >= 70 {
         Theme::AMBER
     } else {
         Theme::GREEN
@@ -1458,6 +1407,156 @@ fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
     )))
     .alignment(Alignment::Left);
     frame.render_widget(p, rect);
+}
+
+// ---------------------------------------------------------------------------
+// Unified status line (shared contract with mote and jig)
+//   ● <mode> · <model>[:<effort>] · <cwd> (<branch>)   ctx N% · ↑in ↓out tok
+// ---------------------------------------------------------------------------
+
+const STATUS_CWD_FULL: usize = 28;
+const STATUS_CWD_SHORT: usize = 16;
+
+fn shorten_cwd(cwd: &str, max_width: usize) -> String {
+    let display = display_cwd(cwd);
+    if text_width(&display) <= max_width {
+        return display;
+    }
+    let parts: Vec<&str> = display
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() >= 2 {
+        let two = format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if text_width(&two) <= max_width {
+            return two;
+        }
+    }
+    if let Some(last) = parts.last() {
+        let tail = format!("…/{last}");
+        if text_width(&tail) <= max_width {
+            return tail;
+        }
+    }
+    truncate_width(&display, max_width)
+}
+
+fn status_sep() -> Span<'static> {
+    Span::styled(" · ", Style::new().fg(Theme::FAINT))
+}
+
+fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(
+        format!("● {}", Theme::mode_label(app.session.meta.mode)),
+        Theme::mode_style(app.session.meta.mode),
+    )];
+    if !app.session.meta.model.is_empty() {
+        spans.push(status_sep());
+        spans.push(Span::styled(
+            app.session.meta.model.clone(),
+            Style::new().fg(Theme::TEXT),
+        ));
+    }
+    if let Some(max_w) = cwd_width {
+        let cwd = shorten_cwd(&app.session.meta.cwd, max_w);
+        if !cwd.is_empty() {
+            spans.push(status_sep());
+            spans.push(Span::styled(cwd, Style::new().fg(Theme::MUTED)));
+            if with_branch
+                && let Some(branch) = app.session.git_branch.as_deref().filter(|b| !b.is_empty())
+            {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    format!("({branch})"),
+                    Style::new().fg(Theme::CYAN),
+                ));
+            }
+        }
+    }
+    spans
+}
+
+fn status_stats(app: &App, full: bool) -> Vec<Span<'static>> {
+    let ctx = &app.session.context;
+    let ctx_span = if ctx.context_window > 0 {
+        let pct = ctx.percent();
+        let color = if pct >= 90 {
+            Theme::RED
+        } else if pct >= 70 {
+            Theme::AMBER
+        } else {
+            Theme::MUTED
+        };
+        Some(Span::styled(format!("ctx {pct}%"), Style::new().fg(color)))
+    } else {
+        None
+    };
+    let usage = &app.session.meta.usage;
+    let tok_span = if usage.input_tokens > 0 || usage.output_tokens > 0 {
+        Some(Span::styled(
+            format!(
+                "↑{} ↓{} tok",
+                format_tokens_compact(usage.input_tokens),
+                format_tokens_compact(usage.output_tokens)
+            ),
+            Style::new().fg(Theme::MUTED),
+        ))
+    } else {
+        None
+    };
+    if !full {
+        return ctx_span.or(tok_span).into_iter().collect();
+    }
+    let mut spans = Vec::new();
+    for span in [ctx_span, tok_span].into_iter().flatten() {
+        if !spans.is_empty() {
+            spans.push(status_sep());
+        }
+        spans.push(span);
+    }
+    spans
+}
+
+fn compose_status(
+    left: &[Span<'static>],
+    stats: &[Span<'static>],
+    width: usize,
+) -> Option<Vec<Span<'static>>> {
+    let lw = spans_width(left);
+    if stats.is_empty() {
+        return (lw <= width).then(|| left.to_vec());
+    }
+    let rw = spans_width(stats);
+    if lw + 2 + rw > width {
+        return None;
+    }
+    let mut out = left.to_vec();
+    out.push(Span::raw(" ".repeat(width - lw - rw)));
+    out.extend(stats.iter().cloned());
+    Some(out)
+}
+
+fn render_statusline(frame: &mut Frame, app: &App, rect: Rect) {
+    if rect.width == 0 {
+        return;
+    }
+    let width = rect.width as usize;
+    let left_full = status_left(app, Some(STATUS_CWD_FULL), true);
+    let left_compact = status_left(app, Some(STATUS_CWD_SHORT), false);
+    let left_min = status_left(app, None, false);
+    let stats_full = status_stats(app, true);
+    let stats_short = status_stats(app, false);
+    let candidates = [
+        (&left_full, &stats_full),
+        (&left_compact, &stats_full),
+        (&left_min, &stats_full),
+        (&left_min, &stats_short),
+    ];
+    let line = candidates
+        .into_iter()
+        .find_map(|(left, stats)| compose_status(left, stats, width))
+        .unwrap_or_else(|| truncate_spans(left_min.clone(), width));
+    frame.render_widget(Paragraph::new(Line::from(line)).style(Theme::base()), rect);
 }
 
 fn render_toast(frame: &mut Frame, toast: &Toast, rect: Rect) {
