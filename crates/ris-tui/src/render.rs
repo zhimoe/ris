@@ -2051,7 +2051,7 @@ fn render_toast(frame: &mut Frame, toast: &Toast, rect: Rect) {
         width: w,
         height: 1,
     };
-    frame.render_widget(Clear, crect);
+    clear_overlay_area(frame, crect);
     let line = Line::from(vec![
         Span::styled(
             format!(" {icon} "),
@@ -2087,6 +2087,25 @@ fn center_rect(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+/// Clear an overlay rectangle and neutralize any double-width glyph straddling
+/// its left edge (`rect.x - 1`) so ratatui's buffer diff does not skip the
+/// overlay's left border cell (`rect.x`).
+fn clear_overlay_area(frame: &mut Frame, rect: Rect) {
+    if rect.x > 0 {
+        let buf = frame.buffer_mut();
+        let left_x = rect.x - 1;
+        let max_y = rect.y.saturating_add(rect.height);
+        for y in rect.y..max_y {
+            if let Some(cell) = buf.cell_mut((left_x, y))
+                && text_width(cell.symbol()) > 1
+            {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+    frame.render_widget(Clear, rect);
+}
+
 fn modal_shell(
     frame: &mut Frame,
     area: Rect,
@@ -2099,7 +2118,7 @@ fn modal_shell(
     if outer.width < 8 || outer.height < 4 {
         return None;
     }
-    frame.render_widget(Clear, outer);
+    clear_overlay_area(frame, outer);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)

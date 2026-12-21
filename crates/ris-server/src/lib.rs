@@ -292,7 +292,7 @@ async fn get_diagnostics(State(state): State<Arc<ServerState>>) -> Json<RuntimeD
 async fn get_models(State(state): State<Arc<ServerState>>) -> Json<ModelsResponse> {
     let cfg = state.runtime.config();
     Json(ModelsResponse {
-        providers: state.runtime.model_catalog(),
+        providers: state.runtime.model_catalog_live().await,
         default_provider: Some(cfg.model.provider.clone()),
         default_model: Some(cfg.model.name.clone()),
     })

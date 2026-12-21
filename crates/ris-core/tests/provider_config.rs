@@ -13,6 +13,7 @@ fn connection() -> ProviderConfigUpdate {
         default_model: "second".into(),
         models: vec!["first".into(), "second".into()],
         api_key_env: None,
+        effort: None,
         set_default: true,
     }
 }

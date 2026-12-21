@@ -13,7 +13,7 @@ pub(super) fn command() -> Command {
     let root = Cli::command()
         .styles(style)
         .mut_args(|arg| match arg.get_id().as_str() {
-            "model" | "api_key" | "base_url" => arg.help_heading("Model"),
+            "model" | "effort" | "api_key" | "base_url" => arg.help_heading("Model"),
             "mode" | "yolo" | "sandbox" | "trust_project" => arg.help_heading("Permissions"),
             "cwd" | "config" | "data_dir" => arg.help_heading("Workspace"),
             "continue_" | "resume" => arg.help_heading("Sessions"),
@@ -69,7 +69,7 @@ fn scope(cmd: Command, globals: &[Arg]) -> Command {
         let visible = match name {
             "run" => true,
             "serve" | "doctor" => !matches!(flag, "continue_" | "resume"),
-            "login" => matches!(flag, "config" | "api_key" | "base_url" | "model"),
+            "login" => matches!(flag, "config" | "api_key" | "base_url" | "model" | "effort"),
             "auth" | "status" | "logout" | "default" => flag == "config",
             "init" => flag == "cwd",
             "models" => matches!(flag, "config" | "cwd" | "model" | "base_url" | "verbose"),
@@ -85,6 +85,9 @@ fn scope(cmd: Command, globals: &[Arg]) -> Command {
                 "api_key" => inherited.help("Save a key (prefer --api-key-stdin)"),
                 "base_url" => inherited.help("Set the provider endpoint"),
                 "model" => inherited.help("Set this provider's default model ID"),
+                "effort" => {
+                    inherited.help("Set thinking effort (off, low, medium, high, xhigh, max)")
+                }
                 _ => inherited,
             };
         }

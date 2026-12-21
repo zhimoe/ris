@@ -220,6 +220,88 @@ impl ModelProvider for AnthropicProvider {
         self.cfg.models.clone()
     }
 
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        let url = if base.ends_with("/v1") {
+            format!("{base}/models?limit=1000")
+        } else {
+            format!("{base}/v1/models?limit=1000")
+        };
+        let mut req = self
+            .client
+            .get(url)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("accept", "application/json");
+        req = match self.cfg.auth {
+            AnthropicAuth::ApiKey => req.header("x-api-key", &self.cfg.api_key),
+            AnthropicAuth::Bearer => {
+                req.header("authorization", format!("Bearer {}", self.cfg.api_key))
+            }
+        };
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                &text,
+                retry_after,
+            ));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
+        let data = body
+            .get("data")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ProviderError::Other("missing `data` array in /v1/models".into()))?;
+        let mut out = Vec::new();
+        for item in data {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if id.trim().is_empty() {
+                continue;
+            }
+            let display_name = item
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let mut info = self
+                .cfg
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .unwrap_or_else(|| ModelInfo {
+                    id: id.to_string(),
+                    display_name: None,
+                    context_window: 200_000,
+                    max_output_tokens: 64_000,
+                    input_cost_per_mtok: 0.0,
+                    output_cost_per_mtok: 0.0,
+                    cache_read_cost_per_mtok: None,
+                    supports_reasoning: true,
+                });
+            if let Some(dn) = display_name {
+                info.display_name = Some(dn);
+            }
+            out.push(info);
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
         let body = build_body(&self.cfg, &request);
         let mut req = self

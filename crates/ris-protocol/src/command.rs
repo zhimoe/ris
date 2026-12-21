@@ -21,7 +21,7 @@ impl PermissionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             PermissionMode::Plan => "plan",
-            PermissionMode::Default => "default",
+            PermissionMode::Default => "auto",
             PermissionMode::AcceptEdits => "accept-edits",
             PermissionMode::Yolo => "yolo",
         }
@@ -37,13 +37,12 @@ impl PermissionMode {
         }
     }
 
-    /// Next mode when cycling with Shift+Tab.
+    /// Next mode when cycling with Shift+Tab (auto ↔ yolo).
     pub fn next(self) -> Self {
         match self {
-            PermissionMode::Default => PermissionMode::AcceptEdits,
-            PermissionMode::AcceptEdits => PermissionMode::Plan,
-            PermissionMode::Plan => PermissionMode::Yolo,
+            PermissionMode::Default => PermissionMode::Yolo,
             PermissionMode::Yolo => PermissionMode::Default,
+            PermissionMode::Plan | PermissionMode::AcceptEdits => PermissionMode::Default,
         }
     }
 }
@@ -320,6 +319,27 @@ pub struct TurnCompletedInfo {
     /// Time spent executing tool batches.
     #[serde(default)]
     pub tool_ms: u64,
+    /// Time until the first streamed model token (text or reasoning).
+    #[serde(default)]
+    pub time_to_first_token_ms: u64,
+    /// Time until the first tool call started.
+    #[serde(default)]
+    pub time_to_first_tool_ms: u64,
+    /// Time until the first non-error tool result completed.
+    #[serde(default)]
+    pub time_to_first_useful_result_ms: u64,
+    /// Cumulative time spent waiting on user approval prompts.
+    #[serde(default)]
+    pub approval_wait_ms: u64,
+    /// Number of model inference rounds in this turn.
+    #[serde(default)]
+    pub model_rounds: u32,
+    /// Number of tool calls executed in this turn.
+    #[serde(default)]
+    pub tool_calls: u32,
+    /// Prompt tokens served from provider cache.
+    #[serde(default)]
+    pub cache_hit_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

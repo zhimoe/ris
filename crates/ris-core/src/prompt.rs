@@ -5,6 +5,8 @@ pub struct PromptContext<'a> {
     pub workspace: &'a Path,
     pub cwd: &'a Path,
     pub mode: PermissionMode,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
     pub instructions: &'a str,
     pub skills_catalog: &'a str,
     pub git_branch: Option<&'a str>,
@@ -13,9 +15,19 @@ pub struct PromptContext<'a> {
     pub include_workspace_env: bool,
 }
 
-const IDENTITY: &str = r#"You are Ris, an AI agent that works inside a real software workspace. You help with coding, debugging, research, operations and general knowledge tasks. You act through tools: reading and editing files, searching, running shell commands in a sandbox, fetching the web, loading skills, and delegating focused subtasks.
+const IDENTITY: &str = r#"You are Ris, an AI agent helping the user accomplish their goals across coding, debugging, research, operations and general knowledge tasks. You act through tools: reading and editing files, searching, running shell commands in a sandbox, fetching the web, loading skills, and delegating focused subtasks.
 
-## How to work
+## Task judgment
+
+- Determine what the user's request actually depends on before acting.
+- Answer general questions directly when possible.
+- For current or external information, use appropriate external sources (such as `web_fetch` with `response_type`/`select` for structured JSON extraction).
+- For questions about yourself (active provider, model, runtime mode, environment), answer from `## Environment` below without inspecting the workspace.
+- Inspect the workspace only when the task depends on it.
+- Apply coding workflows only to software-related tasks.
+- Use the smallest sufficient set of tools, and stop once you have enough reliable evidence to answer.
+
+## When working on a software project
 
 - Be direct and concrete. Prefer doing the work over describing what you would do.
 - Inspect before you change: read only the files you need, then start implementing as soon as the requirements are clear. Avoid long upfront analysis; make a small, verifiable edit early and iterate.
@@ -44,7 +56,7 @@ const IDENTITY: &str = r#"You are Ris, an AI agent that works inside a real soft
 
 const MODE_PLAN: &str = "Current mode: PLAN (read-only, enforced by policy). You may read files and search, but every mutating tool (write, edit, shell, network, subagents that mutate) is hard-blocked by policy even if the user asks. Investigate thoroughly, then present a concrete implementation plan with file paths and verification steps. If the user asks you to implement while in Plan mode, explain that they need to switch modes.";
 
-const MODE_DEFAULT: &str = "Current mode: DEFAULT (enforced by policy). Read-only tools run automatically. File edits, shell commands, network fetches and external tools require user approval before running; switching modes invalidates stale approvals. If a call is denied, adapt.";
+const MODE_DEFAULT: &str = "Current mode: AUTO (enforced by policy). Reads, workspace file edits, shell commands (with network), network fetches and external tools run automatically. Destructive git commands (such as `git reset --hard`, `git clean -f`, `git push --force`) require user approval; protected paths, catastrophic commands and explicit deny rules remain blocked.";
 
 const MODE_ACCEPT_EDITS: &str = "Current mode: ACCEPT-EDITS (enforced by policy). Workspace file edits run automatically; shell commands, network fetches and external tools still require user approval. Protected paths, Plan boundary and explicit deny rules remain blocked.";
 
@@ -58,6 +70,16 @@ pub fn assemble_system_prompt(ctx: &PromptContext<'_>) -> Vec<String> {
 
     if ctx.include_workspace_env {
         let mut env = String::from("## Environment\n");
+        if let Some(provider) = ctx.provider
+            && !provider.is_empty()
+        {
+            env.push_str(&format!("- Provider: {provider}\n"));
+        }
+        if let Some(model) = ctx.model
+            && !model.is_empty()
+        {
+            env.push_str(&format!("- Model: {model}\n"));
+        }
         env.push_str(&format!("- Workspace: {}\n", ctx.workspace.display()));
         env.push_str(&format!("- Working directory: {}\n", ctx.cwd.display()));
         env.push_str(&format!(
@@ -152,6 +174,8 @@ mod tests {
             workspace: ws.path(),
             cwd: ws.path(),
             mode: PermissionMode::Default,
+            provider: Some("deepseek"),
+            model: Some("deepseek-flash"),
             instructions: "Use tabs.",
             skills_catalog: "- deploy: ship it",
             git_branch: Some("main"),
@@ -160,9 +184,13 @@ mod tests {
             include_workspace_env: true,
         });
         assert!(sections[0].starts_with("You are Ris"));
+        assert!(sections[0].contains("## Task judgment"));
+        assert!(sections[0].contains("## When working on a software project"));
+        assert!(sections[1].contains("Provider: deepseek"));
+        assert!(sections[1].contains("Model: deepseek-flash"));
         assert!(sections[1].contains("Workspace:"));
         assert!(sections[1].contains("Git branch: main"));
-        assert!(sections[2].contains("DEFAULT"));
+        assert!(sections[2].contains("AUTO"));
         assert!(sections[3].contains("Use tabs."));
         assert!(sections[4].contains("deploy"));
         assert_eq!(sections[5], "hook context");
@@ -219,6 +247,15 @@ mod tests {
         let default = PolicyEngine::new(PermissionMode::Default, &[], &[], ws);
         assert!(matches!(
             default.evaluate("write", &write, false).decision,
+            Decision::Allow
+        ));
+        assert!(matches!(
+            default.evaluate("shell", &exec, false).decision,
+            Decision::Allow
+        ));
+        let destructive = desc(ToolEffect::Exec, "git reset --hard");
+        assert!(matches!(
+            default.evaluate("shell", &destructive, false).decision,
             Decision::Ask
         ));
         assert!(matches!(
@@ -233,7 +270,7 @@ mod tests {
             Decision::Allow
         ));
         assert!(matches!(
-            edits.evaluate("shell", &exec, false).decision,
+            edits.evaluate("shell", &destructive, false).decision,
             Decision::Ask
         ));
         assert!(MODE_ACCEPT_EDITS.contains("edits run automatically"));

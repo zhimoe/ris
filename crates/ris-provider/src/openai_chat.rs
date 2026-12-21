@@ -88,6 +88,34 @@ impl OpenAiChatProvider {
             format!("{base}/chat/completions")
         }
     }
+
+    fn models_endpoint(&self) -> String {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+        format!("{base}/models")
+    }
+}
+
+fn is_non_chat_openai_model(id: &str) -> bool {
+    let m = id.to_ascii_lowercase();
+    m.starts_with("whisper")
+        || m.starts_with("tts-")
+        || m.starts_with("dall-e")
+        || m.starts_with("text-embedding")
+        || m.starts_with("omni-moderation")
+        || m.starts_with("text-moderation")
+        || m.starts_with("babbage")
+        || m.starts_with("davinci")
+        || m.starts_with("sora")
+        || m.starts_with("gpt-image")
+        || m.starts_with("chatgpt-image")
+        || m.starts_with("gpt-audio")
+        || m.starts_with("gpt-realtime")
+        || m.contains("embedding")
+        || m.contains("-transcribe")
+        || m.contains("-tts")
+        || m.contains("-realtime")
+        || m.contains("-audio")
 }
 
 #[async_trait]
@@ -102,6 +130,75 @@ impl ModelProvider for OpenAiChatProvider {
 
     fn models(&self) -> Vec<ModelInfo> {
         self.cfg.models.clone()
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let mut req = self
+            .client
+            .get(self.models_endpoint())
+            .header("accept", "application/json");
+        if let Some(key) = &self.cfg.api_key
+            && !key.is_empty()
+        {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        for (k, v) in &self.cfg.extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                &text,
+                retry_after,
+            ));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
+        let data = body
+            .get("data")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ProviderError::Other("missing `data` array in /models".into()))?;
+        let is_openai = self.cfg.base_url.contains("api.openai.com");
+        let default_ctx = self
+            .cfg
+            .models
+            .first()
+            .map(|m| m.context_window)
+            .unwrap_or(128_000);
+        let mut out = Vec::new();
+        for item in data {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if id.trim().is_empty() || (is_openai && is_non_chat_openai_model(id)) {
+                continue;
+            }
+            if let Some(existing) = self.cfg.models.iter().find(|m| m.id == id) {
+                out.push(existing.clone());
+            } else {
+                let mut info = ModelInfo::simple(id, default_ctx);
+                info.supports_reasoning = is_openai_reasoning_model(id)
+                    || is_deepseek_thinking_model(id)
+                    || id.to_ascii_lowercase().contains("reasoner");
+                out.push(info);
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {

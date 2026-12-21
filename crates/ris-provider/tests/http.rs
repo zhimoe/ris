@@ -314,3 +314,88 @@ async fn gemini_over_http_streams_thoughts_text_tools_and_headers() {
     assert_eq!(body["contents"][0]["parts"][0]["text"], "hello");
     assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "read");
 }
+
+#[tokio::test]
+async fn fetch_models_calls_provider_models_endpoints() {
+    use axum::routing::get;
+
+    let app = Router::new()
+        .route(
+            "/openai/v1/models",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        {"id": "gpt-6"},
+                        {"id": "gpt-5-mini"},
+                        {"id": "deepseek-reasoner"}
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/gemini/v1beta/models",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "models": [
+                        {
+                            "name": "models/gemini-4-pro",
+                            "displayName": "Gemini 4 Pro",
+                            "inputTokenLimit": 2000000,
+                            "outputTokenLimit": 65536,
+                            "supportedGenerationMethods": ["generateContent"],
+                            "thinking": true
+                        },
+                        {
+                            "name": "models/text-embedding-004",
+                            "supportedGenerationMethods": ["embedContent"]
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/anthropic/v1/models",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "data": [
+                        {"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"},
+                        {"id": "claude-new-model", "display_name": "Claude New"}
+                    ]
+                }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let openai = OpenAiChatProvider::new(
+        "openai",
+        OpenAiChatConfig::new(
+            format!("http://{addr}/openai/v1"),
+            Some("sk-test".into()),
+            vec![],
+        ),
+    );
+    let oa_models = openai.fetch_models().await.unwrap();
+    let oa_ids: Vec<&str> = oa_models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(oa_ids, vec!["deepseek-reasoner", "gpt-5-mini", "gpt-6"]);
+    assert!(oa_models[0].supports_reasoning);
+
+    let mut gcfg = GeminiConfig::new("gm-key");
+    gcfg.base_url = format!("http://{addr}/gemini/v1beta");
+    let gemini = GeminiProvider::new("gemini", gcfg);
+    let g_models = gemini.fetch_models().await.unwrap();
+    assert_eq!(g_models.len(), 1);
+    assert_eq!(g_models[0].id, "gemini-4-pro");
+    assert_eq!(g_models[0].context_window, 2_000_000);
+    assert_eq!(g_models[0].display_name.as_deref(), Some("Gemini 4 Pro"));
+
+    let mut acfg = AnthropicConfig::new("ant-key");
+    acfg.base_url = format!("http://{addr}/anthropic");
+    let anthropic = AnthropicProvider::new("anthropic", acfg);
+    let a_models = anthropic.fetch_models().await.unwrap();
+    let a_ids: Vec<&str> = a_models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(a_ids, vec!["claude-new-model", "claude-sonnet-5-5"]);
+}

@@ -34,6 +34,11 @@ pub trait ModelProvider: Send + Sync {
     fn model_info(&self, model: &str) -> Option<ModelInfo> {
         self.models().into_iter().find(|m| m.id == model)
     }
+    /// Fetch the live model list from the provider's `/models` API.
+    /// Providers without a remote discovery endpoint return their static list.
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(self.models())
+    }
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError>;
 }
 
@@ -94,6 +99,30 @@ impl ProviderRegistry {
                 models: p.models(),
             })
             .collect()
+    }
+
+    /// Fetch live model catalogs from each registered provider's `/models` API
+    /// concurrently, falling back to the static catalog on timeout or error.
+    pub async fn catalog_live(&self) -> Vec<ProviderModels> {
+        let timeout = std::time::Duration::from_secs(6);
+        let providers: Vec<Arc<dyn ModelProvider>> = self
+            .order
+            .iter()
+            .filter_map(|id| self.providers.get(id).cloned())
+            .collect();
+        let futs = providers.into_iter().map(|p| async move {
+            let models = match tokio::time::timeout(timeout, p.fetch_models()).await {
+                Ok(Ok(list)) if !list.is_empty() => list,
+                _ => p.models(),
+            };
+            ProviderModels {
+                default_model: None,
+                id: p.id().to_string(),
+                kind: p.kind().to_string(),
+                models,
+            }
+        });
+        futures::future::join_all(futs).await
     }
 }
 

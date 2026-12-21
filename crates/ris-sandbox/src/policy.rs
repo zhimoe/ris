@@ -45,7 +45,7 @@ impl SandboxPolicy {
     pub fn workspace_write(workspace: impl Into<PathBuf>) -> Self {
         Self {
             mode: SandboxMode::WorkspaceWrite,
-            network: false,
+            network: true,
             workspace: workspace.into(),
             extra_writable: Vec::new(),
         }

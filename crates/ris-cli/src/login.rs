@@ -154,6 +154,18 @@ pub(crate) fn wizard(
     if model.trim().is_empty() {
         return Err("empty model ID".into());
     }
+    let effort = match cli.effort.as_deref().map(str::trim) {
+        Some(e) if !e.is_empty() => Some(e.to_ascii_lowercase()),
+        _ if tty && ris_core::catalog::preset(&id).is_none() => {
+            let ans = ask(
+                "Thinking effort (low/medium/high/xhigh/max/off, Enter for default)",
+                false,
+            )?;
+            let trimmed = ans.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+        }
+        _ => None,
+    };
     let local = kind == ProviderKind::OpenAiChat && is_local(&base_url);
     let changed = existing.is_none_or(|p| p.base_url != base_url || p.kind != kind);
     let can_keep = !changed && existing.is_some_and(|p| p.available());
@@ -180,7 +192,7 @@ pub(crate) fn wizard(
         );
     }
 
-    let edit = changed || existing.is_some_and(|p| p.default_model != model);
+    let edit = changed || effort.is_some() || existing.is_some_and(|p| p.default_model != model);
     let update = ProviderConfigUpdate {
         id: id.clone(),
         kind,
@@ -188,6 +200,7 @@ pub(crate) fn wizard(
         default_model: model.clone(),
         models: Vec::new(),
         api_key_env: None,
+        effort: effort.clone(),
         set_default: args.set_default,
     };
     let set_default = persist_connection(
@@ -207,6 +220,9 @@ pub(crate) fn wizard(
         {
             writeln!(out, "  {} overrides the saved key", p.api_key_source).ok();
         }
+    }
+    if let Some(eff) = &effort {
+        writeln!(out, "  effort:   {eff}").ok();
     }
     if set_default {
         writeln!(out, "  default:  {id}/{model}").ok();
@@ -285,7 +301,12 @@ pub(crate) fn model_default(cli: &Cli, selection: Option<&str>, json: bool) -> R
     Ok(())
 }
 
-pub(crate) fn models(cli: &Cli, target: Option<&str>, all: bool, json: bool) -> Result<(), String> {
+pub(crate) async fn models(
+    cli: &Cli,
+    target: Option<&str>,
+    all: bool,
+    json: bool,
+) -> Result<(), String> {
     let mut cfg = super::load_cfg(cli)?;
     let filter = target.map(|id| canonical(&cfg, id));
     cfg.provider_order.retain(|id| match &filter {
@@ -294,6 +315,16 @@ pub(crate) fn models(cli: &Cli, target: Option<&str>, all: bool, json: bool) -> 
     });
     if cfg.provider_order.is_empty() {
         return Err("unknown provider".into());
+    }
+    if let Ok(registry) = cfg.build_providers() {
+        let live = registry.catalog_live().await;
+        for pm in live {
+            if let Some(p) = cfg.providers.get_mut(&pm.id)
+                && !pm.models.is_empty()
+            {
+                p.models = pm.models;
+            }
+        }
     }
     if json {
         let rows: Vec<_> = cfg

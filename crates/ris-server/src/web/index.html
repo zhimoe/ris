@@ -947,7 +947,7 @@
       } catch (e) { toast(e.message, "error"); btns.querySelectorAll("button").forEach(b => b.disabled = false); }
     };
     const b1 = el("button", "btn green", "Allow once"); b1.onclick = () => act("allow_once");
-    const b2 = el("button", "btn", "Allow for session (this exact call)"); b2.onclick = () => act("allow_session");
+    const b2 = el("button", "btn", "Allow for session (same scope)"); b2.onclick = () => act("allow_session");
     const b3 = el("button", "btn danger", "Deny"); b3.onclick = () => act("deny");
     btns.appendChild(b1); btns.appendChild(b2); btns.appendChild(b3); m.appendChild(btns);
     return m;

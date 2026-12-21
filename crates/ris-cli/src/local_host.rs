@@ -150,7 +150,7 @@ impl TuiHost for LocalHost {
     async fn list_models(&self) -> Result<ModelsResponse, String> {
         let cfg = self.runtime.config();
         Ok(ModelsResponse {
-            providers: self.runtime.model_catalog(),
+            providers: self.runtime.model_catalog_live().await,
             default_provider: Some(cfg.model.provider.clone()),
             default_model: Some(cfg.model.name.clone()),
         })

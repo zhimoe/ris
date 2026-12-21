@@ -193,7 +193,10 @@ async fn message_sse_approval_flow_and_busy_conflict() {
     let ws = tempfile::tempdir().unwrap();
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo hello-web > web.txt"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo hello-web > web.txt || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("Done via the web API."),
     ];
@@ -230,7 +233,7 @@ async fn message_sse_approval_flow_and_busy_conflict() {
         match &ev.payload {
             EventPayload::ApprovalRequested { request } => {
                 assert_eq!(request.tool, "shell");
-                assert_eq!(request.provenance.stage, "mode_default");
+                assert_eq!(request.provenance.stage, "destructive_command");
                 let request_id = request.request_id.clone();
                 let busy = client
                     .submit(

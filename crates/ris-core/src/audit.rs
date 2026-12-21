@@ -300,8 +300,17 @@ impl AuditLog {
             EventPayload::TurnCompleted(info) => {
                 let status = format!("{:?}", info.status).to_lowercase();
                 let timing = format!(
-                    "duration_ms={} model_ms={} tool_ms={}",
-                    info.duration_ms, info.model_ms, info.tool_ms
+                    "duration_ms={} model_ms={} tool_ms={} ttft_ms={} ttftool_ms={} ttfur_ms={} approval_wait_ms={} rounds={} tool_calls={} cache_hit={}",
+                    info.duration_ms,
+                    info.model_ms,
+                    info.tool_ms,
+                    info.time_to_first_token_ms,
+                    info.time_to_first_tool_ms,
+                    info.time_to_first_useful_result_ms,
+                    info.approval_wait_ms,
+                    info.model_rounds,
+                    info.tool_calls,
+                    info.cache_hit_tokens,
                 );
                 let detail = match info.error.as_deref() {
                     Some(err) => format!("{timing}; error={err}"),

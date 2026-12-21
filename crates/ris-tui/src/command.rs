@@ -31,6 +31,18 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         group: "Sessions",
+        name: "clear",
+        args: "",
+        description: "Clear conversation and start a new session",
+    },
+    SlashCommand {
+        group: "Sessions",
+        name: "resume",
+        args: "[session]",
+        description: "Resume a previous session",
+    },
+    SlashCommand {
+        group: "Sessions",
         name: "sessions",
         args: "",
         description: "Browse and switch sessions",
@@ -45,7 +57,7 @@ pub const COMMANDS: &[SlashCommand] = &[
         group: "Controls",
         name: "mode",
         args: "[mode]",
-        description: "Set default, accept-edits, plan or yolo",
+        description: "Set auto or yolo mode",
     },
     SlashCommand {
         group: "Controls",

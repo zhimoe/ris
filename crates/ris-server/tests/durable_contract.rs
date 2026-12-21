@@ -200,7 +200,7 @@ async fn m0_crash_preserves_queue_and_invalidates_stale_approval() {
         &data,
         vec![
             ScriptedTurn::new()
-                .with_tool("shell", json!({"command": "echo hi"}))
+                .with_tool("shell", json!({"command": "echo hi || git reset --hard"}))
                 .with_stop(StopReason::ToolUse),
             ScriptedTurn::text("after shell"),
         ],
@@ -528,7 +528,10 @@ async fn m1_durable_enqueue_survives_cancel_and_queue_revision_control() {
         &data,
         vec![
             ScriptedTurn::new()
-                .with_tool("shell", json!({"command": "echo first"}))
+                .with_tool(
+                    "shell",
+                    json!({"command": "echo first || git reset --hard"}),
+                )
                 .with_stop(StopReason::ToolUse),
             ScriptedTurn::text("ran after cancel"),
         ],

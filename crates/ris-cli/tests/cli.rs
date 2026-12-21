@@ -82,13 +82,15 @@ fn run_mock_demo_is_honest_when_denied_and_writes_when_yolo() {
     let data = ws.path().join("data");
     let data_s = data.display().to_string();
     let cfg = isolate(ws.path());
-    // Headless default mode denies approvals.
+    // Headless plan mode blocks writes honestly.
     let (code, out, err) = run(
         ws.path(),
         &[
             "run",
             "-m",
             "mock/mock-demo",
+            "--mode",
+            "plan",
             "--data-dir",
             &data_s,
             "--config",
@@ -101,7 +103,6 @@ fn run_mock_demo_is_honest_when_denied_and_writes_when_yolo() {
         out.contains("could not finish because a tool call was denied"),
         "{out}"
     );
-    assert!(err.contains("[approval]"), "{err}");
     assert!(
         !ws.path().join("ris-demo/hello.txt").exists(),
         "denied write must not create the file"
@@ -348,7 +349,10 @@ fn init_doctor_skills_and_serve_guard() {
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Ris doctor"), "{out}");
     assert!(out.contains("sandbox: backend="), "{out}");
-    assert!(out.contains("providers ready: mock"), "{out}");
+    assert!(
+        out.contains("providers ready:") && out.contains("mock"),
+        "{out}"
+    );
 
     // Skills discovery and argument expansion.
     let skill_dir = ws.path().join(".ris/skills/deploy");
@@ -988,8 +992,8 @@ api_key_env = "PROJECT_TOKEN"
         serde_json::from_str::<Value>(&status).unwrap()[0]["stored"],
         true
     );
-    let (_, out, _) = invoke(&["models", "default", "openrouter/anthropic/example"]);
-    assert_eq!(out.trim(), "openrouter/anthropic/example");
+    let (_, out, _) = invoke(&["models", "default", "openai/org/example"]);
+    assert_eq!(out.trim(), "openai/org/example");
     assert_eq!(invoke(&["models", "default"]).1, out);
     let (code, out, err) = invoke(&["models", "gemini", "--json"]);
     assert_eq!(code, 0, "{err}");

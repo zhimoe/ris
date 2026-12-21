@@ -49,29 +49,6 @@ pub const PRESETS: &[ProviderPreset] = &[
         default_model: "claude-opus-5-5",
         models: &[],
     },
-    ProviderPreset {
-        id: "openrouter",
-        label: "OpenRouter (OpenAI-compatible)",
-        kind: ProviderKind::OpenAiChat,
-        base_url: "https://openrouter.ai/api/v1",
-        api_key_env: Some("OPENROUTER_API_KEY"),
-        default_model: "anthropic/claude-sonnet-4",
-        models: &[
-            "anthropic/claude-sonnet-4",
-            "openai/gpt-5",
-            "google/gemini-2.5-pro",
-            "deepseek/deepseek-chat",
-        ],
-    },
-    ProviderPreset {
-        id: "ollama",
-        label: "Ollama / Local OpenAI-compatible",
-        kind: ProviderKind::OpenAiChat,
-        base_url: "http://localhost:11434/v1",
-        api_key_env: None,
-        default_model: "qwen3:32b",
-        models: &["qwen3:32b", "llama3.3"],
-    },
 ];
 
 pub fn preset(id: &str) -> Option<&'static ProviderPreset> {

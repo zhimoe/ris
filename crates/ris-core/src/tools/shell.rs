@@ -150,8 +150,15 @@ impl Tool for ShellTool {
             }
         }
         let is_error = exit != Some(0) || output.timed_out;
-        if let Some(hint) = recovery_hint(output.timed_out, exit, timeout_ms, info.enforced, &full)
-        {
+        let sandbox_network = ctx.sandbox.policy().network;
+        if let Some(hint) = recovery_hint(
+            output.timed_out,
+            exit,
+            timeout_ms,
+            info.enforced,
+            sandbox_network,
+            &full,
+        ) {
             content.push_str(&format!("\n[hint] {hint}"));
         }
         let presentation = ToolPresentation::new(ToolKind::Exec, "Shell")
@@ -181,6 +188,7 @@ fn recovery_hint(
     exit: Option<i32>,
     timeout_ms: u64,
     sandbox_enforced: bool,
+    sandbox_network: bool,
     output: &str,
 ) -> Option<String> {
     if timed_out {
@@ -202,10 +210,35 @@ fn recovery_hint(
     }
     if exit != Some(0)
         && sandbox_enforced
+        && !sandbox_network
+        && (matches!(exit, Some(6 | 7))
+            || output.contains("Operation not permitted")
+            || output.contains("Could not resolve host")
+            || output.contains("Network is unreachable")
+            || output.contains("nodename nor servname"))
+    {
+        return Some(
+            "Outbound network access is disabled in the shell sandbox. Use the authorized `web_fetch` tool instead of shell networking (curl/python urllib)."
+                .to_string(),
+        );
+    }
+    if exit != Some(0)
+        && sandbox_enforced
         && (output.contains("Operation not permitted") || output.contains("Read-only file system"))
     {
         return Some(
             "The sandbox denied a filesystem write. Write outputs inside the workspace, TMPDIR, or configure [sandbox].extra_writable."
+                .to_string(),
+        );
+    }
+    if exit != Some(0)
+        && (output.contains("HTTP/1.1 401")
+            || output.contains("HTTP/1.1 403")
+            || output.contains("HTTP/2 401")
+            || output.contains("HTTP/2 403"))
+    {
+        return Some(
+            "Endpoint returned HTTP 401/403 (unauthorized/forbidden). Try another legitimate public source instead of retrying the same URL."
                 .to_string(),
         );
     }
@@ -322,5 +355,23 @@ mod tests {
         assert!(out.output.is_error);
         assert!(out.output.content.contains("[hint]"));
         assert!(out.output.content.contains("127"));
+    }
+
+    #[test]
+    fn recovery_hint_explains_sandbox_network_disabled_and_403() {
+        let net_hint = recovery_hint(
+            false,
+            Some(7),
+            10_000,
+            true,
+            false,
+            "curl: (7) Failed to connect",
+        )
+        .unwrap();
+        assert!(net_hint.contains("web_fetch"), "{net_hint}");
+
+        let auth_hint =
+            recovery_hint(false, Some(22), 10_000, true, true, "HTTP/2 403 Forbidden").unwrap();
+        assert!(auth_hint.contains("401/403"), "{auth_hint}");
     }
 }

@@ -31,7 +31,10 @@ struct Cli {
     /// Use MODEL or PROVIDER/MODEL.
     #[arg(short = 'm', long, global = true)]
     model: Option<String>,
-    /// Choose default, accept-edits, plan or yolo.
+    /// Thinking effort: off, low, medium, high, xhigh or max.
+    #[arg(long, global = true, value_name = "EFFORT")]
+    effort: Option<String>,
+    /// Choose auto or yolo (also accepts plan).
     #[arg(long, global = true, value_name = "MODE")]
     mode: Option<String>,
     /// Bypass approvals while retaining hard blocks.
@@ -392,7 +395,7 @@ async fn run(mut cli: Cli) -> i32 {
                     Some(ModelCmd::Default { selection }) => {
                         login::model_default(&cli, selection.as_deref(), json)
                     }
-                    None => login::models(&cli, target.as_deref(), all, json),
+                    None => login::models(&cli, target.as_deref(), all, json).await,
                 };
                 match result {
                     Ok(()) => 0,
@@ -467,6 +470,7 @@ fn load_cfg_at(cli: &Cli, cwd: &Path) -> Result<RuntimeConfig, String> {
     let overrides = CliOverrides {
         provider: None,
         model: cli.model.clone(),
+        effort: cli.effort.clone(),
         api_key: cli.api_key.clone(),
         base_url: cli.base_url.clone(),
         mode: parse_mode(cli)?,

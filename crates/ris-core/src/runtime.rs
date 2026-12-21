@@ -292,6 +292,23 @@ impl LiveProviders {
         catalog
     }
 
+    async fn catalog_live(&self) -> Vec<ProviderModels> {
+        let (registry, defaults) = {
+            let state = self.0.read().unwrap();
+            let defaults: HashMap<String, String> = state
+                .defaults
+                .iter()
+                .map(|(k, v)| (k.clone(), v.default_model.clone()))
+                .collect();
+            (state.registry.clone(), defaults)
+        };
+        let mut catalog = registry.catalog_live().await;
+        for p in &mut catalog {
+            p.default_model = defaults.get(&p.id).cloned();
+        }
+        catalog
+    }
+
     fn default_model(&self, id: &str) -> Option<String> {
         self.0
             .read()
@@ -804,6 +821,10 @@ impl AgentRuntime {
 
     pub fn model_catalog(&self) -> Vec<ProviderModels> {
         self.inner.providers.catalog()
+    }
+
+    pub async fn model_catalog_live(&self) -> Vec<ProviderModels> {
+        self.inner.providers.catalog_live().await
     }
 
     pub fn mcp(&self) -> &Arc<McpManager> {
@@ -1817,6 +1838,13 @@ async fn start_durable_turn(
                     duration_ms: 0,
                     model_ms: 0,
                     tool_ms: 0,
+                    time_to_first_token_ms: 0,
+                    time_to_first_tool_ms: 0,
+                    time_to_first_useful_result_ms: 0,
+                    approval_wait_ms: 0,
+                    model_rounds: 0,
+                    tool_calls: 0,
+                    cache_hit_tokens: 0,
                 };
             }
             p = slots.acquire_owned() => match p {
@@ -1997,6 +2025,13 @@ async fn finish_turn(
         duration_ms: report.duration_ms,
         model_ms: report.model_ms,
         tool_ms: report.tool_ms,
+        time_to_first_token_ms: report.time_to_first_token_ms,
+        time_to_first_tool_ms: report.time_to_first_tool_ms,
+        time_to_first_useful_result_ms: report.time_to_first_useful_result_ms,
+        approval_wait_ms: report.approval_wait_ms,
+        model_rounds: report.model_rounds,
+        tool_calls: report.tool_calls,
+        cache_hit_tokens: report.cache_hit_tokens,
     });
     if shared
         .emit_durable(Some(at.turn_id.clone()), completed_payload.clone())

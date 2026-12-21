@@ -37,7 +37,10 @@ async fn m4_mote_compat_auth_permissions_busy_reject_and_durable_enqueue() {
     ));
     mock.push_turns(vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo first"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo first || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("durable enqueue ran"),
     ]);

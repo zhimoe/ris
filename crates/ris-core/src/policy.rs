@@ -201,11 +201,25 @@ impl PolicyEngine {
                 Some("matched an explicit deny rule"),
             );
         }
-        // 5. Explicit allow rules.
+        // 5. Destructive shell commands (e.g. git reset --hard, force-push) ask
+        // in auto mode unless granted in session. Yolo bypasses this prompt.
+        if desc.effect == ToolEffect::Exec
+            && self.mode != PermissionMode::Yolo
+            && !session_granted
+            && let Some(reason) = destructive_command_reason(&desc.summary)
+        {
+            return PolicyDecision::new(
+                Decision::Ask,
+                "destructive_command",
+                Some("destructive_command"),
+                Some(reason),
+            );
+        }
+        // 6. Explicit allow rules.
         if let Some(rule) = self.allow.iter().find(|r| r.matches(tool, Some(target))) {
             return PolicyDecision::new(Decision::Allow, "allow_rule", Some(&rule.raw), None);
         }
-        // 6. Session grant for this exact call.
+        // 7. Session grant for this exact call.
         if session_granted {
             return PolicyDecision::new(
                 Decision::Allow,
@@ -214,41 +228,37 @@ impl PolicyEngine {
                 None,
             );
         }
-        // 7. Mode defaults.
+        // 8. Mode defaults: auto and yolo both allow ordinary workspace writes,
+        // shell commands, network fetches and external tools automatically.
         let (decision, detail) = match desc.effect {
             ToolEffect::ReadOnly => (Decision::Allow, "read-only tools are allowed"),
             ToolEffect::WorkspaceWrite => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
-                PermissionMode::Default => (Decision::Ask, "workspace writes ask in default mode"),
-                PermissionMode::AcceptEdits => (
-                    Decision::Allow,
-                    "workspace edits are accepted in accept-edits mode",
-                ),
+                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                    (Decision::Allow, "workspace edits are allowed in auto mode")
+                }
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
             },
             ToolEffect::Exec => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
-                _ => (
-                    Decision::Ask,
-                    "shell execution requires approval in this mode",
-                ),
+                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                    (Decision::Allow, "shell execution is allowed in auto mode")
+                }
             },
             ToolEffect::Network => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
-                _ => (
-                    Decision::Ask,
-                    "network access requires approval in this mode",
-                ),
+                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                    (Decision::Allow, "network access is allowed in auto mode")
+                }
             },
             ToolEffect::External => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
-                _ => (
-                    Decision::Ask,
-                    "external tools require approval in this mode",
-                ),
+                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                    (Decision::Allow, "external tools are allowed in auto mode")
+                }
             },
         };
         PolicyDecision::new(
@@ -462,11 +472,192 @@ pub fn dangerous_command_reason(command: &str) -> Option<&'static str> {
     None
 }
 
-/// Stable signature of an exact tool call, used for `AllowSession`.
+/// Detect destructive shell commands (e.g. `git reset --hard`, `git clean -f`,
+/// `git push --force`, `git checkout -- .`) that require confirmation in `auto`
+/// mode but are bypassed in `yolo` mode.
+pub fn destructive_command_reason(command: &str) -> Option<&'static str> {
+    let lower = command.to_ascii_lowercase();
+    for seg in lower.split([';', '&', '|', '\n']) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let Some(git_pos) = tokens
+            .iter()
+            .position(|t| *t == "git" || t.ends_with("/git"))
+        else {
+            continue;
+        };
+        // Skip global git flags like `-C <dir>` or `-c <k=v>` to find the subcommand.
+        let mut i = git_pos + 1;
+        while i < tokens.len() {
+            let t = tokens[i];
+            if matches!(t, "-c" | "-C" | "--git-dir" | "--work-tree") {
+                i += 2;
+            } else if t.starts_with('-') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let Some(&sub) = tokens.get(i) else {
+            continue;
+        };
+        let rest = &tokens[i + 1..];
+        match sub {
+            "reset" if rest.contains(&"--hard") => {
+                return Some("destructive git reset --hard requires approval in auto mode");
+            }
+            "clean"
+                if rest.iter().any(|t| {
+                    *t == "--force"
+                        || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
+                }) =>
+            {
+                return Some("destructive git clean -f requires approval in auto mode");
+            }
+            "push"
+                if rest.iter().any(|t| {
+                    matches!(*t, "-f" | "--force" | "--force-with-lease")
+                        || t.starts_with("--force-with-lease=")
+                }) =>
+            {
+                return Some("destructive git push --force requires approval in auto mode");
+            }
+            "checkout" if rest.windows(2).any(|w| w == ["--", "."]) => {
+                return Some("destructive git checkout -- . requires approval in auto mode");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Stable signature of an exact tool call.
 pub fn call_signature(tool: &str, args: &Value) -> String {
     let canonical = serde_json::to_string(args).unwrap_or_else(|_| "null".into());
     let input = format!("{tool}\n{canonical}");
     ris_store::sha256_hex(input.as_bytes())
+}
+
+/// Scoped session-grant key used for `AllowSession`.
+///
+/// Instead of binding a session grant to every exact argument byte (so changing
+/// `limit=10` to `limit=5` or `max_chars` re-prompts), grants are scoped to the
+/// resource and operation boundary the user understands while keeping risky or
+/// credentialed operations exact:
+/// - Public HTTPS read-only network fetches (`web_fetch`): scoped to the HTTPS origin.
+/// - Workspace file reads/writes: scoped to the tool + target parent directory.
+/// - Shell commands: high-risk/destructive or chained commands stay exact; simple
+///   commands scope to program (+ git/cargo subcommand).
+/// - External/MCP tools: scoped to server + tool name.
+pub fn session_grant_key(tool: &str, args: &Value, desc: &PermissionDescriptor) -> String {
+    match desc.effect {
+        ToolEffect::Network => {
+            if let Some(origin) = public_https_origin(args) {
+                return format!("net_origin:{tool}:{origin}");
+            }
+            call_signature(tool, args)
+        }
+        ToolEffect::ReadOnly => {
+            if let Some(dir) = target_scope_dir(desc.target.as_deref()) {
+                return format!("read:{tool}:{dir}");
+            }
+            format!("read:{tool}")
+        }
+        ToolEffect::WorkspaceWrite => {
+            if let Some(dir) = target_scope_dir(desc.target.as_deref()) {
+                return format!("write:{tool}:{dir}");
+            }
+            call_signature(tool, args)
+        }
+        ToolEffect::Exec => {
+            let cmd = desc.summary.trim();
+            if dangerous_command_reason(cmd).is_some()
+                || destructive_command_reason(cmd).is_some()
+                || has_shell_metacharacters(cmd)
+            {
+                return call_signature(tool, args);
+            }
+            if let Some(prefix) = safe_shell_scope(cmd) {
+                return format!("exec:{prefix}");
+            }
+            call_signature(tool, args)
+        }
+        ToolEffect::External => {
+            format!("ext:{tool}")
+        }
+    }
+}
+
+fn public_https_origin(args: &Value) -> Option<String> {
+    // Reject non-GET/HEAD methods or custom headers/auth from origin-wide reuse.
+    if let Some(method) = args.get("method").and_then(|v| v.as_str())
+        && !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+    {
+        return None;
+    }
+    if args.get("headers").is_some()
+        || args.get("authorization").is_some()
+        || args.get("cookie").is_some()
+        || args.get("cookies").is_some()
+    {
+        return None;
+    }
+    let raw_url = args.get("url").and_then(|v| v.as_str())?.trim();
+    let parsed = url::Url::parse(raw_url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    match parsed.port() {
+        Some(port) => Some(format!("https://{host}:{port}")),
+        None => Some(format!("https://{host}")),
+    }
+}
+
+fn target_scope_dir(target: Option<&str>) -> Option<String> {
+    let raw = target?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = Path::new(raw);
+    let parent = p.parent().unwrap_or(Path::new("."));
+    let s = parent.to_string_lossy().replace('\\', "/");
+    if s.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(s)
+    }
+}
+
+fn has_shell_metacharacters(cmd: &str) -> bool {
+    cmd.contains(';')
+        || cmd.contains('&')
+        || cmd.contains('|')
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+        || cmd.contains('\n')
+}
+
+fn safe_shell_scope(cmd: &str) -> Option<String> {
+    let mut tokens = cmd.split_whitespace();
+    let prog = tokens.next()?;
+    let bin = prog.rsplit('/').next().unwrap_or(prog);
+    if bin.is_empty() {
+        return None;
+    }
+    if matches!(
+        bin,
+        "git" | "cargo" | "npm" | "pnpm" | "yarn" | "go" | "zig" | "docker"
+    ) && let Some(sub) = tokens.next()
+        && !sub.starts_with('-')
+    {
+        return Some(format!("{bin} {sub}"));
+    }
+    Some(bin.to_string())
 }
 
 #[cfg(test)]
@@ -503,29 +694,32 @@ mod tests {
             Decision::Deny
         ));
 
-        let default = PolicyEngine::new(PermissionMode::Default, &[], &[], ws.path());
+        let auto = PolicyEngine::new(PermissionMode::Default, &[], &[], ws.path());
         assert!(matches!(
-            default.evaluate("write", &write, false).decision,
-            Decision::Ask
-        ));
-        assert!(matches!(
-            default.evaluate("shell", &exec, false).decision,
-            Decision::Ask
-        ));
-
-        let edits = PolicyEngine::new(PermissionMode::AcceptEdits, &[], &[], ws.path());
-        assert!(matches!(
-            edits.evaluate("write", &write, false).decision,
+            auto.evaluate("write", &write, false).decision,
             Decision::Allow
         ));
         assert!(matches!(
-            edits.evaluate("shell", &exec, false).decision,
+            auto.evaluate("shell", &exec, false).decision,
+            Decision::Allow
+        ));
+        let destructive = desc(ToolEffect::Exec, "git reset --hard");
+        assert!(matches!(
+            auto.evaluate("shell", &destructive, false).decision,
             Decision::Ask
+        ));
+        assert!(matches!(
+            auto.evaluate("shell", &destructive, true).decision,
+            Decision::Allow
         ));
 
         let yolo = PolicyEngine::new(PermissionMode::Yolo, &[], &[], ws.path());
         assert!(matches!(
             yolo.evaluate("shell", &exec, false).decision,
+            Decision::Allow
+        ));
+        assert!(matches!(
+            yolo.evaluate("shell", &destructive, false).decision,
             Decision::Allow
         ));
     }
@@ -663,5 +857,62 @@ mod tests {
         let c = call_signature("shell", &serde_json::json!({"command":"echo bye"}));
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn session_grant_key_scopes_https_origin_and_keeps_risky_calls_exact() {
+        let net_desc = desc(
+            ToolEffect::Network,
+            "https://api.zhihu.com/topstory/hot-lists/total?limit=10",
+        );
+        let k1 = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"url": "https://api.zhihu.com/topstory/hot-lists/total?limit=10", "max_chars": 6000}),
+            &net_desc,
+        );
+        let k2 = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"url": "https://api.zhihu.com/topstory/hot-lists/total?limit=5", "max_chars": 20000}),
+            &net_desc,
+        );
+        let k_other_origin = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"url": "https://example.com/api"}),
+            &desc(ToolEffect::Network, "https://example.com/api"),
+        );
+        let k_auth = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"url": "https://api.zhihu.com/me", "headers": {"Authorization": "Bearer x"}}),
+            &net_desc,
+        );
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k_other_origin);
+        assert_ne!(k1, k_auth);
+
+        // Destructive shell commands keep exact call scope.
+        let d1 = session_grant_key(
+            "shell",
+            &serde_json::json!({"command": "git reset --hard HEAD~1"}),
+            &desc(ToolEffect::Exec, "git reset --hard HEAD~1"),
+        );
+        let d2 = session_grant_key(
+            "shell",
+            &serde_json::json!({"command": "git reset --hard HEAD~2"}),
+            &desc(ToolEffect::Exec, "git reset --hard HEAD~2"),
+        );
+        assert_ne!(d1, d2);
+
+        // Simple non-destructive shell commands share program+subcommand scope.
+        let s1 = session_grant_key(
+            "shell",
+            &serde_json::json!({"command": "cargo test -p ris-core"}),
+            &desc(ToolEffect::Exec, "cargo test -p ris-core"),
+        );
+        let s2 = session_grant_key(
+            "shell",
+            &serde_json::json!({"command": "cargo test -p ris-tui"}),
+            &desc(ToolEffect::Exec, "cargo test -p ris-tui"),
+        );
+        assert_eq!(s1, s2);
     }
 }

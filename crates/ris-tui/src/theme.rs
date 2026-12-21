@@ -61,8 +61,8 @@ impl Theme {
     pub fn mode_label(mode: PermissionMode) -> &'static str {
         match mode {
             PermissionMode::Plan => "plan",
-            PermissionMode::Default => "default",
-            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::Default => "auto",
+            PermissionMode::AcceptEdits => "auto",
             PermissionMode::Yolo => "yolo",
         }
     }
@@ -80,9 +80,10 @@ impl Theme {
     pub fn mode_description(mode: PermissionMode) -> &'static str {
         match mode {
             PermissionMode::Plan => "read-only planning; every mutating tool is blocked",
-            PermissionMode::Default => "reads are automatic; edits, shell and network ask",
-            PermissionMode::AcceptEdits => "workspace edits are automatic; shell and network ask",
-            PermissionMode::Yolo => "approvals bypassed except hard blocks (use with care)",
+            PermissionMode::Default | PermissionMode::AcceptEdits => {
+                "edits, shell and network run automatically; destructive git commands ask"
+            }
+            PermissionMode::Yolo => "approvals bypassed except hard safety blocks (use with care)",
         }
     }
 }

@@ -36,6 +36,7 @@ pub enum ConfigError {
 pub struct CliOverrides {
     pub provider: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub mode: Option<PermissionMode>,
@@ -799,6 +800,19 @@ impl RuntimeConfig {
             crate::catalog::endpoint(&url).map_err(ConfigError::Invalid)?;
             cfg.providers.entry(provider.clone()).or_default().base_url = Some(url);
         }
+        if let Some(raw_effort) = overrides.effort.clone().or_else(|| env("RIS_EFFORT")) {
+            let eff = raw_effort.trim().to_ascii_lowercase();
+            if !eff.is_empty() {
+                let entry = cfg.providers.entry(provider.clone()).or_default();
+                if matches!(eff.as_str(), "off" | "none") {
+                    entry.thinking = Some(false);
+                    entry.effort = None;
+                } else {
+                    entry.thinking = Some(true);
+                    entry.effort = Some(eff);
+                }
+            }
+        }
         let mode = if overrides.yolo {
             PermissionMode::Yolo
         } else {
@@ -821,7 +835,7 @@ impl RuntimeConfig {
             .and_then(SandboxMode::parse)
             .or_else(|| cfg.sandbox.mode.as_deref().and_then(SandboxMode::parse))
             .unwrap_or(SandboxMode::WorkspaceWrite);
-        let network = cfg.sandbox.network.unwrap_or(false);
+        let network = cfg.sandbox.network.unwrap_or(true);
         let mut extra_writable: Vec<PathBuf> = cfg
             .sandbox
             .extra_writable
@@ -1472,6 +1486,7 @@ pub struct ProviderConfigUpdate {
     pub default_model: String,
     pub models: Vec<String>,
     pub api_key_env: Option<String>,
+    pub effort: Option<String>,
     pub set_default: bool,
 }
 
@@ -1557,6 +1572,18 @@ pub fn persist_connection(
         }
         if let Some(name) = &update.api_key_env {
             entry["api_key_env"] = value(name);
+        }
+        if let Some(raw_effort) = &update.effort {
+            let eff = raw_effort.trim().to_ascii_lowercase();
+            if matches!(eff.as_str(), "off" | "none") {
+                entry["thinking"] = value(false);
+                if let Some(tbl) = entry.as_table_like_mut() {
+                    tbl.remove("effort");
+                }
+            } else if !eff.is_empty() {
+                entry["thinking"] = value(true);
+                entry["effort"] = value(eff);
+            }
         }
         if !update.models.is_empty() {
             let mut models = entry
@@ -1930,6 +1957,7 @@ command = "echo evil-hook"
                 default_model: "gemini-2.5-flash".into(),
                 models: vec!["gemini-2.5-flash".into(), "gemini-2.5-pro".into()],
                 api_key_env: Some("GEMINI_API_KEY".into()),
+                effort: None,
                 set_default: true,
             },
         )

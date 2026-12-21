@@ -3,7 +3,7 @@
 
 use crate::compaction::compact_session;
 use crate::context::build_messages;
-use crate::policy::{Decision, call_signature};
+use crate::policy::{Decision, call_signature, session_grant_key};
 use crate::prompt::{PromptContext, assemble_system_prompt};
 use crate::shared::*;
 use crate::tools::{
@@ -37,6 +37,13 @@ pub struct TurnReport {
     pub duration_ms: u64,
     pub model_ms: u64,
     pub tool_ms: u64,
+    pub time_to_first_token_ms: u64,
+    pub time_to_first_tool_ms: u64,
+    pub time_to_first_useful_result_ms: u64,
+    pub approval_wait_ms: u64,
+    pub model_rounds: u32,
+    pub tool_calls: u32,
+    pub cache_hit_tokens: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -44,6 +51,12 @@ struct TurnTiming {
     started: Instant,
     model: Duration,
     tool: Duration,
+    approval_wait: Duration,
+    first_token_ms: u64,
+    first_tool_ms: u64,
+    first_useful_result_ms: u64,
+    model_rounds: u32,
+    tool_calls: u32,
 }
 
 impl TurnTiming {
@@ -52,15 +65,40 @@ impl TurnTiming {
             started: Instant::now(),
             model: Duration::ZERO,
             tool: Duration::ZERO,
+            approval_wait: Duration::ZERO,
+            first_token_ms: 0,
+            first_tool_ms: 0,
+            first_useful_result_ms: 0,
+            model_rounds: 0,
+            tool_calls: 0,
         }
     }
 
     fn add_model(&mut self, elapsed: Duration) {
         self.model += elapsed;
+        self.model_rounds += 1;
     }
 
     fn add_tool(&mut self, elapsed: Duration) {
         self.tool += elapsed;
+    }
+
+    fn note_first_token(&mut self) {
+        if self.first_token_ms == 0 {
+            self.first_token_ms = self.started.elapsed().as_millis().max(1) as u64;
+        }
+    }
+
+    fn note_first_tool(&mut self) {
+        if self.first_tool_ms == 0 {
+            self.first_tool_ms = self.started.elapsed().as_millis().max(1) as u64;
+        }
+    }
+
+    fn note_first_useful_result(&mut self) {
+        if self.first_useful_result_ms == 0 {
+            self.first_useful_result_ms = self.started.elapsed().as_millis().max(1) as u64;
+        }
     }
 
     fn snapshot(&self) -> (u64, u64, u64) {
@@ -84,6 +122,13 @@ impl TurnReport {
             duration_ms: 0,
             model_ms: 0,
             tool_ms: 0,
+            time_to_first_token_ms: 0,
+            time_to_first_tool_ms: 0,
+            time_to_first_useful_result_ms: 0,
+            approval_wait_ms: 0,
+            model_rounds: 0,
+            tool_calls: 0,
+            cache_hit_tokens: 0,
         }
     }
 }
@@ -108,6 +153,7 @@ fn build_report(
     let mut ctx = st.context.clone();
     ctx.cost_usd = st.meta.cost_usd + cost_usd;
     let (duration_ms, model_ms, tool_ms) = timing.snapshot();
+    let cache_hit_tokens = usage.cache_read_tokens;
     TurnReport {
         status,
         usage,
@@ -118,6 +164,13 @@ fn build_report(
         duration_ms,
         model_ms,
         tool_ms,
+        time_to_first_token_ms: timing.first_token_ms,
+        time_to_first_tool_ms: timing.first_tool_ms,
+        time_to_first_useful_result_ms: timing.first_useful_result_ms,
+        approval_wait_ms: timing.approval_wait.as_millis() as u64,
+        model_rounds: timing.model_rounds,
+        tool_calls: timing.tool_calls,
+        cache_hit_tokens,
     }
 }
 
@@ -162,6 +215,8 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
         workspace: &workspace,
         cwd: &workspace,
         mode: meta.mode,
+        provider: Some(&meta.provider),
+        model: Some(&meta.model),
         instructions: &instructions,
         skills_catalog: &catalog,
         git_branch: shared.git_branch.as_deref(),
@@ -459,7 +514,7 @@ async fn run_turn_inner(
         ));
 
         let infer_started = Instant::now();
-        let outcome = infer_step(&shared, &control, &request).await;
+        let outcome = infer_step(&shared, &control, &request, &mut timing).await;
         timing.add_model(infer_started.elapsed());
         pending_continuation = None;
 
@@ -648,9 +703,15 @@ async fn run_turn_inner(
                 "running {} tool call(s)",
                 outcome.tool_calls.len()
             ));
+            timing.note_first_tool();
+            timing.tool_calls += outcome.tool_calls.len() as u32;
             let tool_started = Instant::now();
             let batch = execute_tool_batch(&shared, &control, outcome.tool_calls).await;
             timing.add_tool(tool_started.elapsed());
+            timing.approval_wait += batch.approval_wait;
+            if batch.had_useful_result {
+                timing.note_first_useful_result();
+            }
             extra_sections.extend(batch.hook_contexts);
             step_no += 1;
             if let Some(err) = shared.persist_failure() {
@@ -803,6 +864,7 @@ async fn infer_step(
     shared: &Arc<SharedSession>,
     control: &TurnControl,
     request: &ModelRequest,
+    timing: &mut TurnTiming,
 ) -> InferenceOutcome {
     let turn_id = control.turn_id.clone();
     let mut attempt = 0u32;
@@ -943,6 +1005,7 @@ async fn infer_step(
                         if t.is_empty() {
                             continue;
                         }
+                        timing.note_first_token();
                         if text_item.is_none() {
                             let item = Item::new(
                                 ItemKind::AgentMessage {
@@ -1111,6 +1174,8 @@ impl TurnControl {
 struct ToolBatchResult {
     cancelled: bool,
     hook_contexts: Vec<String>,
+    approval_wait: Duration,
+    had_useful_result: bool,
 }
 
 struct CallPlan {
@@ -1120,6 +1185,7 @@ struct CallPlan {
     descriptor: Option<PermissionDescriptor>,
     pre_error: Option<(String, ItemStatus)>,
     sig: String,
+    grant_key: String,
 }
 
 struct RuntimeToolHost {
@@ -1459,6 +1525,7 @@ async fn execute_tool_batch(
             tool,
             descriptor: None,
             pre_error: None,
+            grant_key: sig.clone(),
             sig,
             call,
             item,
@@ -1531,11 +1598,11 @@ async fn execute_tool_batch(
         }
         let tool = plan.tool.clone().unwrap();
         let descriptor = tool.permission(&plan.call.arguments);
-        let decision = shared.current_policy().evaluate(
-            &plan.call.name,
-            &descriptor,
-            shared.has_grant(&plan.sig),
-        );
+        plan.grant_key = session_grant_key(&plan.call.name, &plan.call.arguments, &descriptor);
+        let granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
+        let decision = shared
+            .current_policy()
+            .evaluate(&plan.call.name, &descriptor, granted);
         plan.descriptor = Some(descriptor);
         if matches!(decision.decision, Decision::Deny) {
             plan.pre_error = Some((policy_denied_message(&decision), ItemStatus::Denied));
@@ -1552,19 +1619,21 @@ async fn execute_tool_batch(
             let Some(desc) = &p.descriptor else {
                 return false;
             };
-            if !desc.effect.is_read_only() || !tool.concurrency_safe(&p.call.arguments) {
+            if (!desc.effect.is_read_only() && desc.effect != ToolEffect::Network)
+                || !tool.concurrency_safe(&p.call.arguments)
+            {
                 return false;
             }
-            let decision =
-                shared
-                    .current_policy()
-                    .evaluate(&p.call.name, desc, shared.has_grant(&p.sig));
+            let granted = shared.has_grant(&p.grant_key) || shared.has_grant(&p.sig);
+            let decision = shared
+                .current_policy()
+                .evaluate(&p.call.name, desc, granted);
             matches!(decision.decision, Decision::Allow)
         });
 
     if parallel_ok && shared.persist_failure().is_none() {
-        // All calls are read-only and policy-allowed: execute concurrently, then
-        // finalize and persist strictly in call order.
+        // All calls are concurrency-safe (read-only or allowed network) and
+        // policy-allowed: execute concurrently, then finalize strictly in call order.
         let futs = plans.iter().map(|p| {
             let tool = p.tool.clone().unwrap();
             let args = p.call.arguments.clone();
@@ -1577,6 +1646,7 @@ async fn execute_tool_batch(
         });
         let results = futures::future::join_all(futs).await;
         let cancelled_now = control.cancel.is_cancelled();
+        let mut had_useful_result = false;
         for (plan, (res, duration_ms)) in plans.into_iter().zip(results) {
             let name = plan.call.name.clone();
             let args = plan.call.arguments.clone();
@@ -1595,6 +1665,7 @@ async fn execute_tool_batch(
                         let st = if out.output.is_error {
                             ItemStatus::Failed
                         } else {
+                            had_useful_result = true;
                             ItemStatus::Completed
                         };
                         (st, out)
@@ -1631,11 +1702,15 @@ async fn execute_tool_batch(
         return ToolBatchResult {
             cancelled: cancelled_now,
             hook_contexts,
+            approval_wait: Duration::ZERO,
+            had_useful_result,
         };
     }
 
     // Sequential path (approvals, writes, shell, or any mixed batch).
     let mut batch_cancelled = false;
+    let mut approval_wait = Duration::ZERO;
+    let mut had_useful_result = false;
     for mut plan in plans {
         if batch_cancelled || control.cancel.is_cancelled() {
             batch_cancelled = true;
@@ -1685,11 +1760,10 @@ async fn execute_tool_batch(
         let descriptor = plan.descriptor.clone().unwrap();
         // Evaluate against the live mode at each step; session grants added
         // earlier in this batch are honored.
-        let decision = shared.current_policy().evaluate(
-            &plan.call.name,
-            &descriptor,
-            shared.has_grant(&plan.sig),
-        );
+        let granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
+        let decision = shared
+            .current_policy()
+            .evaluate(&plan.call.name, &descriptor, granted);
         let mut approved_version: Option<u64> = None;
         match decision.decision {
             Decision::Deny => {
@@ -1709,6 +1783,7 @@ async fn execute_tool_batch(
             }
             Decision::Ask => {
                 let version_before = shared.policy_version();
+                let wait_started = Instant::now();
                 let outcome = control
                     .approvals
                     .request(
@@ -1720,12 +1795,13 @@ async fn execute_tool_batch(
                         decision.provenance.clone(),
                     )
                     .await;
+                approval_wait += wait_started.elapsed();
                 match outcome {
                     ApprovalOutcome::Choice(ApprovalChoice::AllowOnce) => {
                         approved_version = Some(version_before);
                     }
                     ApprovalOutcome::Choice(ApprovalChoice::AllowSession) => {
-                        shared.add_grant(plan.sig.clone());
+                        shared.add_grant(plan.grant_key.clone());
                         approved_version = Some(version_before);
                     }
                     ApprovalOutcome::Choice(ApprovalChoice::Deny) => {
@@ -1779,11 +1855,10 @@ async fn execute_tool_batch(
             .await;
             continue;
         }
-        let live = shared.current_policy().evaluate(
-            &plan.call.name,
-            &descriptor,
-            shared.has_grant(&plan.sig),
-        );
+        let live_granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
+        let live = shared
+            .current_policy()
+            .evaluate(&plan.call.name, &descriptor, live_granted);
         match live.decision {
             Decision::Deny => {
                 let msg = policy_denied_message(&live);
@@ -1880,6 +1955,7 @@ async fn execute_tool_batch(
                 let st = if out.output.is_error {
                     ItemStatus::Failed
                 } else {
+                    had_useful_result = true;
                     ItemStatus::Completed
                 };
                 (st, out)
@@ -1922,6 +1998,8 @@ async fn execute_tool_batch(
     ToolBatchResult {
         cancelled: batch_cancelled,
         hook_contexts,
+        approval_wait,
+        had_useful_result,
     }
 }
 

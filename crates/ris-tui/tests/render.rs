@@ -213,7 +213,7 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         "sidebar should default off: {text}"
     );
     assert!(
-        text.contains("● default · claude-opus-5-5 · /tmp/project (main)"),
+        text.contains("● auto · claude-opus-5-5 · /tmp/project (main)"),
         "{text}"
     );
     assert!(
@@ -601,13 +601,13 @@ fn slash_commands_palette_pickers_and_input_modes() {
     let actions = running.take_actions();
     assert!(actions.iter().any(|a| matches!(a, TuiAction::Submit { req, .. } if req.text == "queue me" && req.mode == SubmitMode::StartOrQueue)));
 
-    // Shift+Tab cycles the mode.
+    // Shift+Tab cycles the mode (auto <-> yolo).
     let (mut modal, _t2, _c2) = harness(snapshot_with(vec![], vec![], false), 100, 30);
     modal.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT));
     assert!(modal.take_actions().iter().any(|a| matches!(
         a,
         TuiAction::SetMode {
-            mode: PermissionMode::AcceptEdits,
+            mode: PermissionMode::Yolo,
             ..
         }
     )));
@@ -689,16 +689,15 @@ fn slash_commands_palette_pickers_and_input_modes() {
             .any(|a| matches!(a, TuiAction::Fork { .. }))
     );
 
-    // /mode picker selects Plan.
+    // /mode picker selects Yolo (auto -> yolo).
     let (mut md, _t3, _c3) = harness(snapshot_with(vec![], vec![], false), 100, 30);
     md.run_command("mode", "");
-    md.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     md.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
     md.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
     assert!(md.take_actions().iter().any(|a| matches!(
         a,
         TuiAction::SetMode {
-            mode: PermissionMode::Plan,
+            mode: PermissionMode::Yolo,
             ..
         }
     )));
@@ -886,6 +885,13 @@ fn streaming_items_and_running_states_render_without_panics() {
         duration_ms: 0,
         model_ms: 0,
         tool_ms: 0,
+        time_to_first_token_ms: 0,
+        time_to_first_tool_ms: 0,
+        time_to_first_useful_result_ms: 0,
+        approval_wait_ms: 0,
+        model_rounds: 0,
+        tool_calls: 0,
+        cache_hit_tokens: 0,
     })));
     assert!(!app.running);
     let text = render(&mut app, &mut terminal, &mut cache);
@@ -904,14 +910,14 @@ fn statusline_degrades_without_overflow() {
                 "width {width}: line overflow: {line}"
             );
         }
-        assert!(text.contains("● default"), "width {width}: {text}");
+        assert!(text.contains("● auto"), "width {width}: {text}");
         assert!(text.contains("claude-opus-5-5"), "width {width}: {text}");
         if width >= 60 {
             assert!(text.contains("ctx 12%"), "width {width}: {text}");
         }
         let footer = text
             .lines()
-            .find(|line| line.contains("● default"))
+            .find(|line| line.contains("● auto"))
             .unwrap_or("");
         assert!(
             !footer.contains('$'),
@@ -1033,4 +1039,93 @@ fn remote_views_do_not_offer_local_connection_actions() {
     app.run_command("model", "");
     let text = render(&mut app, &mut terminal, &mut cache);
     assert!(!text.contains("Ctrl+D") && !text.contains("Ctrl+N"));
+}
+
+#[test]
+fn help_modal_left_border_is_continuous_over_cjk_transcript() {
+    let mut items = Vec::new();
+    for i in 0..8 {
+        let mut msg = Item::new(
+            ItemKind::AgentMessage {
+                text: format!(
+                    "这是一段很长的中文测试内容用于覆盖弹窗左侧边界验证宽字符不会截断边框第{i}行"
+                ),
+            },
+            None,
+        );
+        msg.id = ItemId::from(format!("cjk_{i}"));
+        msg.status = ItemStatus::Completed;
+        items.push(msg);
+    }
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(items, vec![], false), 100, 28);
+    app.run_command("help", "");
+    let _ = render(&mut app, &mut terminal, &mut cache);
+    let buf = terminal.backend().buffer();
+
+    // Locate the top-left corner `╭` of the Help modal.
+    let mut corner = None;
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            if buf[(x, y)].symbol() == "╭" {
+                // Verify this is the Help modal (title contains "Help").
+                let row: String = (x..buf.area.width)
+                    .map(|cx| buf[(cx, y)].symbol())
+                    .collect();
+                if row.contains("Help") {
+                    corner = Some((x, y));
+                    break;
+                }
+            }
+        }
+        if corner.is_some() {
+            break;
+        }
+    }
+    let (mx, my) = corner.expect("expected Help modal top-left corner");
+    assert!(mx > 0, "modal should be centered away from x=0");
+
+    let mut bottom_y = my;
+    for y in (my + 1)..buf.area.height {
+        let sym = buf[(mx, y)].symbol();
+        if sym == "╰" {
+            bottom_y = y;
+            break;
+        }
+        assert_eq!(sym, "│", "broken left border at ({mx}, {y}): {sym:?}");
+        let left_sym = buf[(mx - 1, y)].symbol();
+        assert!(
+            ris_tui::text::text_width(left_sym) <= 1,
+            "wide glyph {left_sym:?} at ({}, {y}) would eat left border",
+            mx - 1
+        );
+    }
+    assert!(bottom_y > my + 2, "expected multi-row Help modal");
+}
+
+#[test]
+fn clear_and_resume_slash_commands_work() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 26);
+    let _ = app.take_actions();
+
+    app.run_command("clear", "");
+    let actions = app.take_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::CreateSession)),
+        "expected /clear to emit CreateSession: {actions:?}"
+    );
+
+    app.run_command("resume", "abc");
+    let actions = app.take_actions();
+    assert!(
+        actions.iter().any(|a| matches!(a, TuiAction::ListSessions)),
+        "expected /resume to emit ListSessions: {actions:?}"
+    );
+    match &app.overlay {
+        Some(Overlay::Sessions(p)) => assert_eq!(p.query, "abc"),
+        other => panic!("expected Sessions overlay, got {other:?}"),
+    }
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Sessions"), "{text}");
 }

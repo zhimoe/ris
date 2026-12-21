@@ -126,6 +126,21 @@ impl GeminiProvider {
         };
         format!("{base}/{model_path}:streamGenerateContent?alt=sse")
     }
+
+    fn models_endpoint(&self) -> String {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        format!("{base}/models?pageSize=1000")
+    }
+}
+
+fn is_non_chat_gemini_model(id: &str) -> bool {
+    let m = id.to_ascii_lowercase();
+    m.contains("embedding")
+        || m.contains("imagen")
+        || m.contains("veo")
+        || m.contains("lyria")
+        || m.contains("-tts")
+        || m == "aqa"
 }
 
 #[async_trait]
@@ -140,6 +155,112 @@ impl ModelProvider for GeminiProvider {
 
     fn models(&self) -> Vec<ModelInfo> {
         self.cfg.models.clone()
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let mut req = self
+            .client
+            .get(self.models_endpoint())
+            .header("accept", "application/json");
+        if !self.cfg.api_key.is_empty() {
+            req = req.header("x-goog-api-key", self.cfg.api_key.as_str());
+        }
+        for (k, v) in &self.cfg.extra_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                &text,
+                retry_after,
+            ));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
+        let models = body
+            .get("models")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ProviderError::Other("missing `models` array in /models".into()))?;
+        let mut out = Vec::new();
+        for item in models {
+            let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+            if id.trim().is_empty() || is_non_chat_gemini_model(id) {
+                continue;
+            }
+            let supports_generate = item
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array())
+                .is_none_or(|methods| {
+                    methods
+                        .iter()
+                        .any(|m| m.as_str() == Some("generateContent"))
+                });
+            if !supports_generate {
+                continue;
+            }
+            let display_name = item
+                .get("displayName")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let input_limit = item
+                .get("inputTokenLimit")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let output_limit = item
+                .get("outputTokenLimit")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let thinking = item.get("thinking").and_then(|v| v.as_bool());
+
+            let mut info = self
+                .cfg
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .cloned()
+                .unwrap_or_else(|| ModelInfo {
+                    id: id.to_string(),
+                    display_name: None,
+                    context_window: 1_048_576,
+                    max_output_tokens: 65_536,
+                    input_cost_per_mtok: 0.0,
+                    output_cost_per_mtok: 0.0,
+                    cache_read_cost_per_mtok: None,
+                    supports_reasoning: true,
+                });
+            if let Some(dn) = display_name {
+                info.display_name = Some(dn);
+            }
+            if let Some(ctx) = input_limit.filter(|&n| n > 0) {
+                info.context_window = ctx;
+            }
+            if let Some(max_out) = output_limit.filter(|&n| n > 0) {
+                info.max_output_tokens = max_out;
+            }
+            if let Some(th) = thinking {
+                info.supports_reasoning = th;
+            }
+            out.push(info);
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {

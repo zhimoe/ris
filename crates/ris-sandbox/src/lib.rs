@@ -484,12 +484,12 @@ mod tests {
         assert_ne!(out.exit_code, Some(0));
         assert!(!ws.path().join("ro.txt").exists());
 
-        // Network denial is present in the generated profile.
-        let profile = seatbelt::build_profile(&SandboxPolicy::workspace_write(ws.path()));
-        assert!(profile.contains("(deny network*)"));
-        let allowed =
-            seatbelt::build_profile(&SandboxPolicy::workspace_write(ws.path()).with_network(true));
+        // Network is enabled by default in workspace_write, and denied when disabled.
+        let allowed = seatbelt::build_profile(&SandboxPolicy::workspace_write(ws.path()));
         assert!(!allowed.contains("(deny network*)"));
+        let denied =
+            seatbelt::build_profile(&SandboxPolicy::workspace_write(ws.path()).with_network(false));
+        assert!(denied.contains("(deny network*)"));
 
         // The Darwin per-user temp dir must be writable even if TMPDIR points
         // somewhere else (xcrun cache files live there).

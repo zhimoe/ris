@@ -200,7 +200,7 @@ impl ApprovalModal {
         ("1", "Allow once", ApprovalChoice::AllowOnce),
         (
             "2",
-            "Allow for session (this exact call)",
+            "Allow for session (same scope)",
             ApprovalChoice::AllowSession,
         ),
         ("3", "Deny", ApprovalChoice::Deny),
@@ -908,10 +908,29 @@ impl App {
         }
         match name {
             "help" => self.overlay = Some(Overlay::Info(topic_help(args, self.manages_providers))),
-            "new" => {
+            "new" | "clear" => {
                 self.emit(TuiAction::CreateSession);
             }
-            "sessions" => {
+            "sessions" | "resume" => {
+                let query = args.trim();
+                if !query.is_empty() {
+                    let matches: Vec<&SessionSummary> = self
+                        .sessions
+                        .iter()
+                        .filter(|s| {
+                            s.id.as_str() == query
+                                || s.id.as_str().starts_with(query)
+                                || s.id.short() == query
+                        })
+                        .collect();
+                    if matches.len() == 1 {
+                        self.emit(TuiAction::LoadSnapshot {
+                            session_id: matches[0].id.clone(),
+                            switch: true,
+                        });
+                        return;
+                    }
+                }
                 let items: Vec<(String, SessionSummary)> = self
                     .sessions
                     .iter()
@@ -929,11 +948,12 @@ impl App {
                         )
                     })
                     .collect();
-                self.overlay = Some(Overlay::Sessions(PickerState::new(
-                    "Sessions",
-                    items,
-                    "No sessions yet",
-                )));
+                let mut picker = PickerState::new("Sessions", items, "No sessions yet");
+                if !query.is_empty() {
+                    picker.query = query.to_string();
+                    picker.refilter();
+                }
+                self.overlay = Some(Overlay::Sessions(picker));
                 self.emit(TuiAction::ListSessions);
             }
             "connect" | "login" if !self.manages_providers => self.toast(
@@ -997,20 +1017,20 @@ impl App {
             }
             "mode" => {
                 if args.trim().is_empty() {
-                    let items: Vec<(String, PermissionMode)> = [
-                        PermissionMode::Default,
-                        PermissionMode::AcceptEdits,
-                        PermissionMode::Plan,
-                        PermissionMode::Yolo,
-                    ]
-                    .into_iter()
-                    .map(|m| {
-                        (
-                            format!("{} — {}", Theme::mode_label(m), Theme::mode_description(m)),
-                            m,
-                        )
-                    })
-                    .collect();
+                    let items: Vec<(String, PermissionMode)> =
+                        [PermissionMode::Default, PermissionMode::Yolo]
+                            .into_iter()
+                            .map(|m| {
+                                (
+                                    format!(
+                                        "{} — {}",
+                                        Theme::mode_label(m),
+                                        Theme::mode_description(m)
+                                    ),
+                                    m,
+                                )
+                            })
+                            .collect();
                     self.overlay = Some(Overlay::Modes(PickerState::new(
                         "Permission mode",
                         items,
@@ -1021,10 +1041,7 @@ impl App {
                         Some(mode) => self.emit(TuiAction::SetMode { session_id, mode }),
                         None => self.toast(
                             NoticeLevel::Error,
-                            format!(
-                                "Unknown mode `{}`. Use plan, default, accept-edits or yolo.",
-                                args.trim()
-                            ),
+                            format!("Unknown mode `{}`. Use auto or yolo.", args.trim()),
                         ),
                     }
                 }
@@ -2208,7 +2225,7 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
                 "/connect openai\tEnter a key in the hidden field. Remote connections are managed on the server."
             }
             "mode" => {
-                "/mode plan\tPlan without modifying files\n/mode yolo\tBypass approvals except hard blocks"
+                "/mode auto\tAllow edits, shell and network automatically; ask on destructive git commands\n/mode yolo\tBypass all approval prompts except hard safety blocks"
             }
             "help" => "/help shortcuts\tShow all keyboard shortcuts",
             "queue" => "Tab\tQueue a message during a turn\nDelete\tRemove the selected message",
@@ -2231,7 +2248,7 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
             ("Esc", "Dismiss the current menu or stop a turn"),
             ("Ctrl+C", "Cancel, clear input or press twice to exit"),
             ("Ctrl+P", "Open the command palette"),
-            ("Shift+Tab", "Cycle default → accept-edits → plan → yolo"),
+            ("Shift+Tab", "Cycle auto ↔ yolo"),
             ("Ctrl+O / Ctrl+T", "Toggle tool output / thinking"),
             ("Ctrl+B", "Toggle the sidebar"),
             ("Ctrl+R", "Search input history"),
@@ -2246,7 +2263,7 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
         }
         lines.push("## Approval".into());
         lines.push("1 / y\tAllow once".into());
-        lines.push("2 / s\tAllow this exact call for the session".into());
+        lines.push("2 / s\tAllow this scope for the session".into());
         lines.push("3 / n / Esc\tDeny".into());
     }
     if lines.is_empty() {

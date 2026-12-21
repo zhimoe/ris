@@ -328,7 +328,10 @@ async fn approval_allow_once_allow_session_and_deny() {
     let ws = tempfile::tempdir().unwrap();
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo hi > approved.txt"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo hi > approved.txt || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("Ran the command."),
     ];
@@ -339,7 +342,7 @@ async fn approval_allow_once_allow_session_and_deny() {
     rt.submit(&sid, submit_req("run it")).await.unwrap();
     let (mut events, req) = collect_until_approval(&mut sub).await;
     assert_eq!(req.tool, "shell");
-    assert_eq!(req.provenance.stage, "mode_default");
+    assert_eq!(req.provenance.stage, "destructive_command");
     assert!(req.summary.contains("echo hi > approved.txt"));
     rt.approve(&sid, req.request_id.clone(), ApprovalChoice::AllowOnce)
         .await
@@ -364,8 +367,14 @@ async fn approval_allow_once_allow_session_and_deny() {
     // AllowSession for an exact call: two identical calls trigger one approval only.
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo x >> session.txt"}))
-            .with_tool("shell", json!({"command": "echo x >> session.txt"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo x >> session.txt || git reset --hard"}),
+            )
+            .with_tool(
+                "shell",
+                json!({"command": "echo x >> session.txt || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("ran twice"),
     ];
@@ -399,7 +408,10 @@ async fn approval_allow_once_allow_session_and_deny() {
     let ws3 = tempfile::tempdir().unwrap();
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo nope > denied.txt"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo nope > denied.txt || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("Understood, not running it."),
     ];
@@ -2013,10 +2025,10 @@ async fn session_capacity_is_reserved_atomically_and_released() {
         ws.path(),
         vec![
             ScriptedTurn::new()
-                .with_tool("shell", json!({"command": "echo 1"}))
+                .with_tool("shell", json!({"command": "echo 1 || git reset --hard"}))
                 .with_stop(StopReason::ToolUse),
             ScriptedTurn::new()
-                .with_tool("shell", json!({"command": "echo 2"}))
+                .with_tool("shell", json!({"command": "echo 2 || git reset --hard"}))
                 .with_stop(StopReason::ToolUse),
         ],
         vec![ModelInfo::simple("mock", 128_000)],
@@ -2127,7 +2139,7 @@ async fn invalid_or_replayed_approval_and_question_requests_are_rejected() {
     let ws = tempfile::tempdir().unwrap();
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo ok"}))
+            .with_tool("shell", json!({"command": "echo ok || git reset --hard"}))
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("done"),
     ];
@@ -2180,10 +2192,16 @@ async fn switching_to_plan_while_waiting_for_approval_cancels_stale_approval() {
     let ws = tempfile::tempdir().unwrap();
     let scripts = vec![
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo stale > stale.txt"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo stale > stale.txt || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::new()
-            .with_tool("shell", json!({"command": "echo stale2 > stale.txt"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo stale2 > stale.txt || git reset --hard"}),
+            )
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("never runs"),
     ];
