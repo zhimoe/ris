@@ -29,7 +29,7 @@ impl Default for TuiOptions {
     fn default() -> Self {
         Self {
             history_path: None,
-            sidebar: true,
+            sidebar: false,
             mouse: true,
         }
     }
@@ -685,7 +685,14 @@ impl App {
                 return;
             }
             KeyCode::Enter => {
-                if shift {
+                if shift || alt || ctrl {
+                    self.input.insert_newline();
+                    self.clamp_slash();
+                } else if self.input.cursor > 0
+                    && self.input.text[..self.input.cursor].ends_with('\\')
+                {
+                    // Backslash + Enter line continuation (works in legacy terminals like CMD.EXE).
+                    self.input.backspace();
                     self.input.insert_newline();
                     self.clamp_slash();
                 } else {
@@ -750,6 +757,15 @@ impl App {
                 }
             }
             KeyCode::Right => self.input.move_right(),
+            KeyCode::Home if self.input.is_empty() => {
+                self.scroll.top = 0;
+                self.scroll.follow = self.scroll.max == 0;
+            }
+            KeyCode::End if self.input.is_empty() => {
+                self.scroll.top = self.scroll.max;
+                self.scroll.follow = true;
+                self.scroll.new_output = false;
+            }
             KeyCode::Home => self.input.move_home(),
             KeyCode::End => self.input.move_end(),
             KeyCode::Char('a') | KeyCode::Char('A') if ctrl => self.input.move_home(),
@@ -2054,7 +2070,8 @@ impl App {
                 self.turn_started_at = None;
                 self.activity.clear();
             }
-            self.scroll = ScrollState::default();
+            // Preserve the user's scroll position across same-session resyncs;
+            // `transcript_metrics` clamps `scroll.top` on the next draw.
             self.rebuild_revs();
             // Re-subscribe from the snapshot cursor: the old stream may have
             // been closed by a resync signal or a server-side gap.

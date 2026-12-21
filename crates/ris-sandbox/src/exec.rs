@@ -140,7 +140,24 @@ pub(crate) async fn run_process(
 ) -> Result<ExecOutput, SandboxError> {
     let started = Instant::now();
     let mut cmd = tokio::process::Command::new(request.program.clone());
-    cmd.args(&request.args);
+    #[cfg(windows)]
+    {
+        if request.program.eq_ignore_ascii_case("cmd.exe")
+            && request.args.len() == 2
+            && request.args[0].eq_ignore_ascii_case("/C")
+        {
+            // cmd.exe /C parses its own command line and does NOT unescape MSVC
+            // CRT `\"` / `\\` quoting; pass the command verbatim via raw_arg.
+            cmd.arg("/C");
+            cmd.raw_arg(&request.args[1]);
+        } else {
+            cmd.args(&request.args);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(&request.args);
+    }
     if let Some((program, args)) = launcher {
         let mut wrapped = tokio::process::Command::new(program);
         wrapped.args(&args);
@@ -151,6 +168,8 @@ pub(crate) async fn run_process(
         .cwd
         .clone()
         .unwrap_or_else(|| policy.workspace.clone());
+    #[cfg(windows)]
+    let cwd = strip_windows_verbatim_path(&cwd);
     cmd.current_dir(&cwd);
     if request.clear_env {
         cmd.env_clear();
@@ -321,6 +340,20 @@ async fn kill_tree(pid: Option<u32>) {
             .stderr(Stdio::null())
             .status()
             .await;
+    }
+}
+
+/// Strip the Windows verbatim path prefix (`\\?\`) so `cmd.exe` accepts the
+/// working directory without complaining about UNC paths.
+#[cfg(windows)]
+fn strip_windows_verbatim_path(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
 }
 

@@ -71,16 +71,364 @@ impl RenderCache {
         lines
     }
 
-    fn flat_lines(&mut self, app: &App, width: u16) -> Vec<Line<'static>> {
-        let mut out: Vec<Line<'static>> = Vec::new();
-        for (i, item) in app.session.items.iter().enumerate() {
-            if i > 0 {
-                out.push(Line::default());
+    fn flat_transcript(&mut self, app: &App, width: u16) -> FlatTranscript {
+        let mut out = FlatTranscript::default();
+        let items = &app.session.items;
+        let mut cur_user: Option<usize> = None;
+        let mut cur_user_start: usize = 0;
+        let mut i = 0usize;
+        while i < items.len() {
+            let item_is_user = matches!(items[i].kind, ItemKind::UserMessage { .. });
+            if !out.lines.is_empty() {
+                let prev_compact = is_compact_step(&items[i - 1]);
+                let cur_compact = is_compact_step(&items[i]);
+                if !(prev_compact && cur_compact) {
+                    out.push_line(Line::default(), cur_user, cur_user_start);
+                }
             }
-            out.extend(self.item_lines(app, item, width));
+            if item_is_user {
+                cur_user = Some(i);
+                cur_user_start = out.lines.len();
+            }
+
+            // Group consecutive tool calls of the same semantic category
+            // (Explore / Edit / Command) like Mote & Jig.
+            if !app.verbose_tools
+                && let Some(cat) = tool_category_of(&items[i])
+            {
+                let start = i;
+                while i < items.len() && tool_category_of(&items[i]) == Some(cat) {
+                    i += 1;
+                }
+                let run = &items[start..i];
+                let should_group = run.len() >= 2
+                    || matches!(cat, ToolCat::Explore | ToolCat::Edit | ToolCat::Command);
+                if should_group {
+                    for line in render_tool_group(app, run, cat, width as usize) {
+                        out.push_line(line, cur_user, cur_user_start);
+                    }
+                    continue;
+                }
+                for line in self.item_lines(app, &run[0], width) {
+                    out.push_line(line, cur_user, cur_user_start);
+                }
+                continue;
+            }
+
+            for line in self.item_lines(app, &items[i], width) {
+                out.push_line(line, cur_user, cur_user_start);
+            }
+            i += 1;
         }
         out
     }
+}
+
+#[derive(Default)]
+struct FlatTranscript {
+    lines: Vec<Line<'static>>,
+    owner_user: Vec<Option<usize>>,
+    owner_start_line: Vec<usize>,
+}
+
+impl FlatTranscript {
+    fn push_line(&mut self, line: Line<'static>, owner: Option<usize>, start_line: usize) {
+        self.lines.push(line);
+        self.owner_user.push(owner);
+        self.owner_start_line.push(start_line);
+    }
+}
+
+fn is_compact_step(item: &Item) -> bool {
+    matches!(
+        item.kind,
+        ItemKind::ToolCall { .. } | ItemKind::Reasoning { .. }
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCat {
+    Explore,
+    Edit,
+    Command,
+    Other,
+}
+
+fn tool_category_of(item: &Item) -> Option<ToolCat> {
+    let ItemKind::ToolCall { name, .. } = &item.kind else {
+        return None;
+    };
+    let cat = match name.as_str() {
+        "read" | "ls" | "grep" | "glob" => ToolCat::Explore,
+        "edit" | "write" => ToolCat::Edit,
+        "shell" => ToolCat::Command,
+        _ => ToolCat::Other,
+    };
+    Some(cat)
+}
+
+fn counted(n: usize, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+fn short_path_label(raw: &str) -> String {
+    let cleaned = raw.split(" → ").next().unwrap_or(raw).trim();
+    std::path::Path::new(cleaned)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cleaned)
+        .to_string()
+}
+
+fn render_tool_group(app: &App, items: &[Item], cat: ToolCat, width: usize) -> Vec<Line<'static>> {
+    let mut any_running = false;
+    let mut failed_count = 0usize;
+    let mut denied_count = 0usize;
+    let mut total_ms = 0u64;
+    let mut files: Vec<String> = Vec::new();
+    let mut unknown_files = 0usize;
+    let mut searches = 0usize;
+    let mut listings = 0usize;
+    let mut commands = 0usize;
+    let mut others = 0usize;
+    let mut previews: Vec<String> = Vec::new();
+    let mut running_preview: Option<String> = None;
+    let mut running_progress: Option<String> = None;
+    let mut error_lines: Vec<Line<'static>> = Vec::new();
+    let mut live_tail: Vec<Line<'static>> = Vec::new();
+
+    let mut add_preview = |s: String| {
+        let s = one_line(&s, 40);
+        if s.is_empty() || previews.len() >= 2 || previews.iter().any(|p| p == &s) {
+            return;
+        }
+        previews.push(s);
+    };
+
+    for item in items {
+        let ItemKind::ToolCall {
+            name,
+            arguments,
+            output,
+            is_error,
+            presentation,
+            progress,
+            duration_ms,
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        if matches!(item.status, ItemStatus::Running | ItemStatus::Pending) {
+            any_running = true;
+            if running_preview.is_none() {
+                running_preview = presentation
+                    .as_ref()
+                    .and_then(|p| p.summary.clone())
+                    .or_else(|| derive_tool_summary(name, arguments));
+            }
+            if running_progress.is_none() {
+                running_progress = progress.clone().filter(|p| !p.trim().is_empty());
+            }
+            if cat == ToolCat::Command
+                && let Some(out_txt) = output.as_deref().filter(|o| !o.trim().is_empty())
+            {
+                let clean = sanitize_text(out_txt);
+                let tail_lines: Vec<&str> = clean.lines().collect();
+                let start = tail_lines.len().saturating_sub(4);
+                let tail_w = width.saturating_sub(4).max(8);
+                for raw in &tail_lines[start..] {
+                    live_tail.push(Line::from(vec![
+                        Span::styled("  │ ", Theme::faint()),
+                        Span::styled(one_line(raw, tail_w), Style::new().fg(Theme::TEXT_SOFT)),
+                    ]));
+                }
+            }
+        }
+        total_ms = total_ms.saturating_add(duration_ms.unwrap_or(0));
+        if item.status == ItemStatus::Denied {
+            denied_count += 1;
+        } else if *is_error || item.status == ItemStatus::Failed {
+            failed_count += 1;
+        }
+
+        let summary = presentation
+            .as_ref()
+            .and_then(|p| p.summary.clone())
+            .or_else(|| derive_tool_summary(name, arguments))
+            .unwrap_or_default();
+
+        match name.as_str() {
+            "grep" => {
+                searches += 1;
+                add_preview(summary);
+            }
+            "glob" | "ls" => {
+                listings += 1;
+                add_preview(summary);
+            }
+            "read" | "edit" | "write" => {
+                let target = arguments
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(summary.as_str())
+                    .trim();
+                if target.is_empty() {
+                    unknown_files += 1;
+                } else if !files.iter().any(|f| f == target) {
+                    files.push(target.to_string());
+                    add_preview(short_path_label(target));
+                }
+            }
+            "shell" => {
+                commands += 1;
+                add_preview(summary);
+            }
+            _ => {
+                others += 1;
+                add_preview(if summary.is_empty() {
+                    name.clone()
+                } else {
+                    summary
+                });
+            }
+        }
+
+        if (*is_error || item.status == ItemStatus::Failed || item.status == ItemStatus::Denied)
+            && let Some(first) = output
+                .as_deref()
+                .and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
+        {
+            let glyph = if item.status == ItemStatus::Denied {
+                "⊘"
+            } else {
+                "✗"
+            };
+            let color = if item.status == ItemStatus::Denied {
+                Theme::AMBER
+            } else {
+                Theme::RED
+            };
+            let txt = one_line(first, width.saturating_sub(14).min(120));
+            error_lines.push(Line::from(vec![
+                Span::styled("  └ ", Theme::faint()),
+                Span::styled(format!("{glyph} {name}: "), Style::new().fg(color)),
+                Span::styled(txt, Style::new().fg(color)),
+            ]));
+        }
+    }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if any_running {
+        spans.push(Span::styled(
+            format!("{} ", spinner_char(app.spinner_tick)),
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        let label = match cat {
+            ToolCat::Explore => "Exploring…",
+            ToolCat::Edit => "Editing files…",
+            ToolCat::Command => "Running command…",
+            ToolCat::Other => "Running tool…",
+        };
+        spans.push(Span::styled(
+            label,
+            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
+        ));
+        if let Some(prev) = running_preview.filter(|s| !s.trim().is_empty()) {
+            spans.push(Span::styled(
+                format!(" ({})", one_line(&prev, 48)),
+                Theme::muted(),
+            ));
+        }
+        if let Some(prog) = running_progress {
+            spans.push(Span::styled(
+                format!("  · {}", one_line(&prog, 48)),
+                Style::new().fg(Theme::CYAN),
+            ));
+        }
+    } else {
+        let (glyph, gstyle) = if failed_count > 0 {
+            ("✗", Style::new().fg(Theme::RED))
+        } else if denied_count > 0 {
+            ("⊘", Style::new().fg(Theme::AMBER))
+        } else {
+            ("✓", Style::new().fg(Theme::GREEN))
+        };
+        spans.push(Span::styled(format!("{glyph} "), gstyle));
+        let label = match cat {
+            ToolCat::Explore => "Explored",
+            ToolCat::Edit => "Edited",
+            ToolCat::Command => "Ran",
+            ToolCat::Other => "Ran",
+        };
+        spans.push(Span::styled(
+            label,
+            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
+        ));
+
+        let mut parts: Vec<String> = Vec::new();
+        match cat {
+            ToolCat::Command => {
+                if commands > 0 {
+                    parts.push(counted(commands, "command", "commands"));
+                }
+            }
+            ToolCat::Explore | ToolCat::Edit => {
+                let file_count = files.len() + unknown_files;
+                if file_count > 0 {
+                    parts.push(counted(file_count, "file", "files"));
+                }
+                if searches > 0 {
+                    parts.push(counted(searches, "search", "searches"));
+                }
+                if listings > 0 {
+                    parts.push(counted(listings, "listing", "listings"));
+                }
+            }
+            ToolCat::Other => {
+                if others > 0 {
+                    parts.push(counted(others, "tool", "tools"));
+                }
+            }
+        }
+        if !parts.is_empty() {
+            spans.push(Span::styled(
+                format!(" {}", parts.join(", ")),
+                Style::new().fg(Theme::TEXT_SOFT),
+            ));
+        }
+        if !previews.is_empty() {
+            spans.push(Span::styled(
+                format!(" ({})", previews.join(", ")),
+                Theme::muted(),
+            ));
+        }
+        if total_ms > 0 {
+            spans.push(Span::styled(
+                format!(" · {}", format_duration(total_ms)),
+                Theme::faint(),
+            ));
+        }
+    }
+
+    // Right-align subtle `Ctrl+O to expand` hint when room allows.
+    let hint = "Ctrl+O to expand";
+    let left_w = spans_width(&spans);
+    let hint_w = text_width(hint);
+    if !any_running && left_w + hint_w + 3 <= width {
+        spans.push(Span::raw(" ".repeat(width - left_w - hint_w)));
+        spans.push(Span::styled(hint, Theme::faint()));
+    }
+
+    let mut out = vec![Line::from(truncate_spans(spans, width))];
+    out.extend(live_tail);
+    out.extend(error_lines);
+    out
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
@@ -93,17 +441,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
         return;
     }
 
-    let header_rect = Rect {
-        x: 0,
-        y: area.y,
-        width: area.width,
-        height: 1,
-    };
     let welcome = app.session.items.is_empty() && !app.running;
-    let header_h = u16::from(!welcome);
-    if !welcome {
-        render_header(frame, app, header_rect);
-    }
+    let header_h = 0u16;
 
     // ---- Dock layout (measured bottom-up) ----
     let full_inner_w = area.width.saturating_sub(2);
@@ -113,12 +452,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
     } else {
         full_inner_w
     };
-    let input_inner_w = transcript_w.saturating_sub(2).max(10) as usize; // border 2
-    let editor_text_w = input_inner_w.saturating_sub(2).max(8);
+    let editor_text_w = transcript_w.saturating_sub(2).max(8) as usize; // border 2
     let (editor_lines, cursor_pos) =
         layout_editor_with_cursor(&app.input.text, app.input.cursor, editor_text_w);
     let editor_rows =
-        (editor_lines.len().clamp(1, 7) as u16).min(area.height.saturating_sub(7).max(1));
+        (editor_lines.len().clamp(1, 10) as u16).min(area.height.saturating_sub(7).max(1));
     let input_block_h = editor_rows + 2;
 
     let activity_h: u16 = if app.running || !app.activity.is_empty() {
@@ -287,37 +625,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
 }
 
 // ---------------------------------------------------------------------------
-// Header
+// Path & Session helpers
 // ---------------------------------------------------------------------------
-
-fn render_header(frame: &mut Frame, app: &App, rect: Rect) {
-    let bg = Style::new().bg(Theme::SURFACE);
-    let mut left: Vec<Span<'static>> = Vec::new();
-    left.push(Span::styled(
-        " ✦ ",
-        bg.fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
-    ));
-    left.push(Span::styled(
-        "Ris",
-        bg.fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-    ));
-    let title = session_title(app);
-    let fixed = spans_width(&left) + 2;
-    let room = (rect.width as usize).saturating_sub(fixed);
-    if room > 1 {
-        left.push(Span::styled("  ", bg));
-        left.push(Span::styled(
-            truncate_width(&title, room),
-            bg.fg(Theme::TEXT),
-        ));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(left))
-            .style(bg)
-            .alignment(Alignment::Left),
-        rect,
-    );
-}
 
 fn session_title(app: &App) -> String {
     let t = app.session.meta.title.trim();
@@ -337,21 +646,35 @@ fn session_title(app: &App) -> String {
         .unwrap_or_else(|| "new session".to_string())
 }
 
+fn strip_windows_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
 fn display_cwd(cwd: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = home.to_string_lossy();
+    let clean = strip_windows_verbatim(cwd);
+    let home_os = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()));
+    if let Some(home) = home_os {
+        let home = strip_windows_verbatim(&home.to_string_lossy());
         if !home.is_empty()
-            && let Some(rest) = cwd.strip_prefix(home.as_ref())
+            && let Some(rest) = clean.strip_prefix(home.as_str())
         {
             if rest.is_empty() {
                 return "~".into();
             }
-            if rest.starts_with('/') {
+            if rest.starts_with('/') || rest.starts_with('\\') {
                 return format!("~{rest}");
             }
         }
     }
-    cwd.to_string()
+    clean
 }
 
 impl Theme {
@@ -387,12 +710,34 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
         );
         return;
     }
-    let flat = cache.flat_lines(app, rect.width);
-    let total = flat.len();
-    app.transcript_metrics(total, rect.height as usize);
+    let flat = cache.flat_transcript(app, rect.width);
+    let total = flat.lines.len();
+    let viewport_h = rect.height as usize;
+    app.transcript_metrics(total, viewport_h);
     let top = app.scroll.top.min(total);
-    let end = (top + rect.height as usize).min(total);
-    let visible: Vec<Line<'static>> = flat[top..end].to_vec();
+    let end = (top + viewport_h).min(total);
+
+    // Niya-style sticky turn header: ONLY shown when `top > 0` and the owning
+    // user message of the first visible body row has scrolled above the viewport.
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(viewport_h);
+    let mut body_start = top;
+    if top > 0 && viewport_h > 1 && top + 1 < total {
+        let probe = top + 1;
+        if let Some(user_idx) = flat.owner_user[probe]
+            && flat.owner_start_line[probe] < top
+            && let Some(ItemKind::UserMessage { text, .. }) =
+                app.session.items.get(user_idx).map(|it| &it.kind)
+        {
+            visible.push(render_sticky_turn_header(
+                text,
+                top + 1,
+                app.scroll.follow,
+                width,
+            ));
+            body_start = top + 1;
+        }
+    }
+    visible.extend(flat.lines[body_start..end].iter().cloned());
     frame.render_widget(
         Paragraph::new(Text::from(visible)).style(Theme::base()),
         rect,
@@ -416,6 +761,46 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
         };
         frame.render_widget(Paragraph::new(hint), hint_rect);
     }
+}
+
+fn render_sticky_turn_header(
+    prompt: &str,
+    above: usize,
+    at_bottom: bool,
+    width: usize,
+) -> Line<'static> {
+    let hint = if at_bottom {
+        format!("{above} lines above")
+    } else {
+        format!("{above} lines above · End ⇣")
+    };
+    let bar = Style::new()
+        .fg(Theme::ACCENT)
+        .bg(Theme::USER_BG)
+        .add_modifier(Modifier::BOLD);
+    let body = Style::new().fg(Theme::TEXT_SOFT).bg(Theme::USER_BG);
+    let hint_style = Style::new().fg(Theme::MUTED).bg(Theme::USER_BG);
+
+    let prefix_w = 2usize; // "▌ "
+    let hint_w = text_width(&hint);
+    let show_hint = width >= 40 && width.saturating_sub(prefix_w) >= hint_w + 16;
+    let prompt_w = if show_hint {
+        width.saturating_sub(prefix_w + hint_w + 2)
+    } else {
+        width.saturating_sub(prefix_w)
+    };
+    let clean = one_line(prompt, prompt_w);
+    let mut spans = vec![Span::styled("▌ ", bar), Span::styled(clean, body)];
+    if show_hint {
+        let used = spans_width(&spans);
+        let gap = width.saturating_sub(used + hint_w).max(1);
+        spans.push(Span::styled(
+            " ".repeat(gap),
+            Style::new().bg(Theme::USER_BG),
+        ));
+        spans.push(Span::styled(hint, hint_style));
+    }
+    Line::from(pad_bg_spans(spans, width, Theme::USER_BG))
 }
 
 fn shortcut_line(width: usize, parts: &[&str]) -> String {
@@ -1152,47 +1537,73 @@ fn render_sidebar(frame: &mut Frame, app: &App, rect: Rect) {
 // Dock pieces
 // ---------------------------------------------------------------------------
 
+const MAX_VISIBLE_PLAN_STEPS: usize = 7;
+
 fn todo_strip_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let todos = &app.session.meta.todos;
     if todos.is_empty() {
+        return Vec::new();
+    }
+    let has_active = todos.iter().any(|t| t.status != TodoStatus::Completed);
+    if !has_active {
         return Vec::new();
     }
     let done = todos
         .iter()
         .filter(|t| t.status == TodoStatus::Completed)
         .count();
+    let total = todos.len();
+    let shown = total.min(MAX_VISIBLE_PLAN_STEPS);
+    let start = if total <= MAX_VISIBLE_PLAN_STEPS {
+        0
+    } else {
+        let anchor = todos
+            .iter()
+            .position(|t| t.status == TodoStatus::InProgress)
+            .or_else(|| todos.iter().position(|t| t.status != TodoStatus::Completed))
+            .unwrap_or(total.saturating_sub(1));
+        anchor.saturating_sub(3).min(total.saturating_sub(shown))
+    };
+    let earlier = start;
+    let more = total.saturating_sub(start + shown);
+
     let mut lines = Vec::new();
-    let mut spans = vec![
+    let header = vec![
         Span::styled("▣ ", Style::new().fg(Theme::ACCENT)),
         Span::styled(
             "Plan",
             Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" {done}/{}", todos.len()), Theme::muted()),
+        Span::styled(format!(" {done}/{total}"), Theme::muted()),
     ];
-    if let Some(cur) = todos.iter().find(|t| t.status == TodoStatus::InProgress) {
-        spans.push(Span::styled("  ◐ ", Style::new().fg(Theme::AMBER)));
-        spans.push(Span::styled(
-            one_line(&cur.content, width.saturating_sub(22).min(60)),
-            Style::new().fg(Theme::TEXT_SOFT),
-        ));
+    lines.push(Line::from(truncate_spans(header, width)));
+    if earlier > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  ⋮ {earlier} earlier"),
+            Theme::faint(),
+        )));
     }
-    lines.push(Line::from(truncate_spans(spans, width)));
-    let next_pending = todos
-        .iter()
-        .filter(|t| t.status == TodoStatus::Pending)
-        .take(2)
-        .collect::<Vec<_>>();
-    for p in next_pending {
-        lines.push(Line::from(vec![
-            Span::styled("  ○ ", Theme::muted()),
-            Span::styled(
-                one_line(&p.content, width.saturating_sub(5)),
-                Theme::muted(),
+    for todo in &todos[start..start + shown] {
+        let (glyph, gstyle, tstyle) = match todo.status {
+            TodoStatus::InProgress => (
+                "●",
+                Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
+                Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
             ),
+            TodoStatus::Completed => ("✓", Style::new().fg(Theme::GREEN), Theme::faint()),
+            TodoStatus::Pending => ("○", Theme::muted(), Theme::muted()),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {glyph} "), gstyle),
+            Span::styled(one_line(&todo.content, width.saturating_sub(5)), tstyle),
         ]));
     }
-    lines.truncate(3);
+    if more > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("  ⋮ {more} more"),
+            Theme::faint(),
+        )));
+    }
     lines
 }
 
@@ -1340,7 +1751,7 @@ fn render_input(
     cursor_pos: (usize, usize),
     editor_rows: u16,
 ) {
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(if app.running {
@@ -1349,6 +1760,15 @@ fn render_input(
             Style::new().fg(Theme::BORDER)
         })
         .style(Theme::panel());
+    if editor_lines.len() > 1 {
+        block = block.title_bottom(
+            Line::from(Span::styled(
+                format!(" {} lines ", editor_lines.len()),
+                Theme::faint(),
+            ))
+            .alignment(Alignment::Right),
+        );
+    }
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     if inner.width == 0 || inner.height == 0 {
@@ -1448,10 +1868,10 @@ fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
             w,
             &[
                 "Enter send",
+                "Shift+Enter / \\+Enter newline",
                 "/ commands",
+                "Ctrl+O expand",
                 "Shift+Tab mode",
-                "Ctrl+P palette",
-                "Ctrl+O details",
                 "F1 help",
             ],
         )

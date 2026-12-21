@@ -230,6 +230,9 @@ impl ModelProvider for GeminiProvider {
 
 fn is_gemini_thinking_model(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
+    if m.contains("flash-lite") {
+        return false;
+    }
     m.contains("gemini-2.5") || m.contains("gemini-3")
 }
 

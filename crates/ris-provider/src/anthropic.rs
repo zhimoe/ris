@@ -354,9 +354,13 @@ pub fn build_body(cfg: &AnthropicConfig, req: &ModelRequest) -> Value {
 
     if cfg.thinking && model_supports_adaptive_thinking(&req.model) {
         body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-    }
-    if let Some(effort) = &cfg.effort {
-        body["output_config"] = json!({"effort": effort});
+        if let Some(effort) =
+            cfg.effort.as_deref().map(str::trim).filter(|e| {
+                !e.is_empty() && !matches!(e.to_ascii_lowercase().as_str(), "off" | "none")
+            })
+        {
+            body["output_config"] = json!({"effort": effort});
+        }
     }
     if cfg.refusal_fallback && cfg.is_first_party() && supports_default_fallback(&req.model) {
         body["fallbacks"] = json!("default");

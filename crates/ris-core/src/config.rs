@@ -941,7 +941,7 @@ impl RuntimeConfig {
                 max_depth: cfg.agent.max_depth.unwrap_or(2).clamp(0, 5),
             },
             ui: UiSettings {
-                sidebar: cfg.ui.sidebar.unwrap_or(true),
+                sidebar: cfg.ui.sidebar.unwrap_or(false),
                 mouse: cfg.ui.mouse.unwrap_or(true),
             },
             server: ServerSettings {

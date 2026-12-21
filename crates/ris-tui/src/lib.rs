@@ -16,7 +16,11 @@ mod connect;
 pub use connect::read_secret;
 
 use futures::StreamExt;
-use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
+use ratatui::crossterm::event::{
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
 use ris_protocol::*;
 use std::sync::Arc;
@@ -144,10 +148,76 @@ fn draw_frame(
     app: &mut App,
     cache: &mut render::RenderCache,
 ) -> Result<(), String> {
-    terminal
+    use std::io::Write;
+    // Wrap each frame in Synchronized Output (DEC private mode 2026) to
+    // prevent mid-frame tearing on supporting terminals; others ignore it.
+    let _ = std::io::stdout().write_all(b"\x1b[?2026h");
+    let res = terminal
         .draw(|frame| render::draw(frame, app, cache))
         .map(|_| ())
-        .map_err(|e| format!("terminal draw failed: {e}"))
+        .map_err(|e| format!("terminal draw failed: {e}"));
+    let _ = std::io::stdout().write_all(b"\x1b[?2026l");
+    let _ = std::io::stdout().flush();
+    res
+}
+
+#[cfg(windows)]
+struct WindowsConsoleGuard {
+    orig_in_cp: Option<u32>,
+    orig_out_cp: Option<u32>,
+}
+
+#[cfg(windows)]
+impl WindowsConsoleGuard {
+    fn enter_utf8() -> Self {
+        const CP_UTF8: u32 = 65001;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleCP() -> u32;
+            fn SetConsoleCP(code_page_id: u32) -> i32;
+            fn GetConsoleOutputCP() -> u32;
+            fn SetConsoleOutputCP(code_page_id: u32) -> i32;
+        }
+        let orig_in_cp = unsafe {
+            let cp = GetConsoleCP();
+            if cp != 0 && cp != CP_UTF8 && SetConsoleCP(CP_UTF8) != 0 {
+                Some(cp)
+            } else {
+                None
+            }
+        };
+        let orig_out_cp = unsafe {
+            let cp = GetConsoleOutputCP();
+            if cp != 0 && cp != CP_UTF8 && SetConsoleOutputCP(CP_UTF8) != 0 {
+                Some(cp)
+            } else {
+                None
+            }
+        };
+        Self {
+            orig_in_cp,
+            orig_out_cp,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsConsoleGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCP(code_page_id: u32) -> i32;
+            fn SetConsoleOutputCP(code_page_id: u32) -> i32;
+        }
+        unsafe {
+            if let Some(cp) = self.orig_in_cp {
+                SetConsoleCP(cp);
+            }
+            if let Some(cp) = self.orig_out_cp {
+                SetConsoleOutputCP(cp);
+            }
+        }
+    }
 }
 
 /// Run the interactive TUI until the user quits. Restores the terminal on exit.
@@ -172,7 +242,16 @@ pub async fn run(
     app.manages_providers = host.manages_providers();
     let mut cache = render::RenderCache::new();
 
+    #[cfg(windows)]
+    let _win_console = WindowsConsoleGuard::enter_utf8();
+
     let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let enhanced_keys = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .is_ok();
     if mouse {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
     }
@@ -180,6 +259,10 @@ pub async fn run(
     if mouse {
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
     }
+    if enhanced_keys {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
 }
@@ -209,7 +292,19 @@ async fn run_loop(
                 match ev {
                     Some(Ok(event)) => match event {
                         Event::Key(key) => {
-                            app.handle_key(key);
+                            // Legacy terminals without bracketed paste (e.g. Windows CMD.EXE)
+                            // deliver pasted newlines as rapid KeyCode::Enter events with
+                            // more input already queued in the terminal buffer.
+                            if app.overlay.is_none()
+                                && key.kind != KeyEventKind::Release
+                                && key.code == KeyCode::Enter
+                                && key.modifiers.is_empty()
+                                && ratatui::crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+                            {
+                                app.handle_paste("\n");
+                            } else {
+                                app.handle_key(key);
+                            }
                             immediate = true;
                         }
                         Event::Paste(text) => {

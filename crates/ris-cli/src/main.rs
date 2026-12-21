@@ -959,7 +959,7 @@ async fn cmd_attach(cli: Cli, args: AttachArgs) -> i32 {
         Ok(c) => (Some(c.paths.history_file.clone()), c.ui.sidebar, c.ui.mouse),
         Err(_) => (
             Some(ris_core::config::default_data_dir().join("history.jsonl")),
-            true,
+            false,
             true,
         ),
     };

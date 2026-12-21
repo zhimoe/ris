@@ -79,15 +79,7 @@ fn harness(
     width: u16,
     height: u16,
 ) -> (App, Terminal<TestBackend>, RenderCache) {
-    let app = App::new(
-        snapshot,
-        models_response(),
-        TuiOptions {
-            history_path: None,
-            sidebar: true,
-            mouse: true,
-        },
-    );
+    let app = App::new(snapshot, models_response(), TuiOptions::default());
     let terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     (app, terminal, RenderCache::new())
 }
@@ -215,8 +207,11 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
     app_snapshot.meta.cwd = "/tmp/project".into();
     let (mut app, mut terminal, mut cache) = harness(app_snapshot, 124, 38);
     let text = render(&mut app, &mut terminal, &mut cache);
-    assert!(text.contains("✦ Ris"), "{text}");
-    assert!(text.contains("Fix the parser"), "{text}");
+    // No redundant top header bar echoing the user message; sidebar is off by default.
+    assert!(
+        !text.contains("SESSION"),
+        "sidebar should default off: {text}"
+    );
     assert!(
         text.contains("● default · claude-opus-5-5 · /tmp/project (main)"),
         "{text}"
@@ -227,23 +222,18 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
     );
     assert!(text.contains("You"), "{text}");
     assert!(text.contains("Fix the parser in src/parser.rs"), "{text}");
-    assert!(text.contains("Ris"), "{text}");
     assert!(text.contains("Sure — I'll inspect"), "{text}");
-    assert!(text.contains("Read src/parser.rs"), "{text}");
-    assert!(text.contains("Edit src/parser.rs"), "{text}");
+    // Consecutive tools group by semantic category (Explore / Edit / Command) like Mote & Jig.
+    assert!(
+        text.contains("Explored 1 file (parser.rs)"),
+        "expected semantic explore summary: {text}"
+    );
+    assert!(
+        text.contains("Edited 1 file (parser.rs)"),
+        "expected semantic edit summary: {text}"
+    );
     assert!(text.contains("Thinking"), "{text}");
     assert!(text.contains("Context compacted"), "{text}");
-    // Sidebar
-    assert!(text.contains("SESSION"), "{text}");
-    assert!(text.contains("CONTEXT"), "{text}");
-    assert!(text.contains("PLAN"), "{text}");
-    assert!(text.contains("FILES"), "{text}");
-    assert!(text.contains("Patch tokenizer"), "{text}");
-    assert!(
-        text.contains("ctx 12%"),
-        "context percent in header/sidebar: {text}"
-    );
-    assert!(text.contains("12%"), "sidebar percent: {text}");
     // Collapsed tool details hide output and diff.
     assert!(
         !text.contains("hidden_read_line"),
@@ -261,6 +251,8 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
     // Ctrl+O expands tools (output + diff).
     app.handle_key(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Read src/parser.rs"), "{text}");
+    assert!(text.contains("Edit src/parser.rs"), "{text}");
     assert!(
         text.contains("hidden_read_line"),
         "expanded read output: {text}"
@@ -281,10 +273,20 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         "{text}"
     );
 
-    // Narrow terminal hides the sidebar gracefully.
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL)); // toggle sidebar back on
+    // Ctrl+B toggles the optional sidebar on.
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("SESSION"), "{text}");
+    assert!(text.contains("CONTEXT"), "{text}");
+    assert!(text.contains("PLAN"), "{text}");
+    assert!(text.contains("FILES"), "{text}");
+    assert!(text.contains("Patch tokenizer"), "{text}");
+    assert!(text.contains("12%"), "sidebar percent: {text}");
+
+    // Narrow terminal hides the sidebar gracefully even when toggled on.
     let (mut narrow_app, mut narrow_term, mut narrow_cache) =
         harness(snapshot_with(sample_items(), todos(), false), 80, 24);
+    narrow_app.handle_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
     let text = render(&mut narrow_app, &mut narrow_term, &mut narrow_cache);
     assert!(
         !text.contains("SESSION"),
@@ -298,6 +300,110 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
     for line in text.lines() {
         assert!(line.chars().count() <= 80, "line overflow: {line}");
     }
+}
+
+#[test]
+fn multiline_paste_and_continuation_keys_work() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+    let _ = app.take_actions(); // drain initial Subscribe action
+    app.handle_paste("line one\r\nline two\nline three");
+    assert_eq!(app.input.text, "line one\nline two\nline three");
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("3 lines"), "multiline indicator: {text}");
+
+    // Backslash + Enter inserts a newline without submitting.
+    app.input.clear();
+    for ch in "first\\".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    for ch in "second".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert_eq!(app.input.text, "first\nsecond");
+    assert!(app.take_actions().is_empty());
+
+    // Alt+Enter inserts a newline without submitting.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::ALT));
+    assert_eq!(app.input.text, "first\nsecond\n");
+    assert!(app.take_actions().is_empty());
+}
+
+#[test]
+fn sticky_turn_header_and_resync_scroll_preservation_and_windowed_plan() {
+    let mut user = Item::new(
+        ItemKind::UserMessage {
+            text: "Explain the sticky header design".into(),
+            images: vec![],
+        },
+        None,
+    );
+    user.id = ItemId::from("item_u_sticky");
+    user.status = ItemStatus::Completed;
+
+    // Tall assistant response so the user message scrolls above the viewport.
+    let body = (1..=40)
+        .map(|i| format!("Paragraph line {i}: detailing viewport composition."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut agent = Item::new(ItemKind::AgentMessage { text: body }, None);
+    agent.id = ItemId::from("item_a_sticky");
+    agent.status = ItemStatus::Completed;
+
+    let snap = snapshot_with(vec![user, agent], vec![], false);
+    let (mut app, mut terminal, mut cache) = harness(snap.clone(), 90, 20);
+    let text = render(&mut app, &mut terminal, &mut cache);
+    // At bottom of a tall turn, row 0 pins the owning user message with `lines above`.
+    let first_line = text.lines().next().unwrap_or("");
+    assert!(
+        first_line.contains("Explain the sticky header design"),
+        "expected sticky turn header on row 0: {first_line}"
+    );
+    assert!(
+        first_line.contains("lines above"),
+        "expected lines-above hint: {first_line}"
+    );
+
+    // Scroll up into history -> shows `End ⇣`, and same-session resync preserves scroll!
+    app.scroll_by(-5);
+    let saved_top = app.scroll.top;
+    assert!(!app.scroll.follow);
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        text.lines().next().unwrap_or("").contains("End ⇣"),
+        "{text}"
+    );
+
+    app.handle_result(ris_tui::ActionResult::Snapshot {
+        snapshot: Box::new(snap),
+        switch: false,
+    });
+    assert!(!app.scroll.follow, "resync must not reset scroll.follow");
+    assert_eq!(app.scroll.top, saved_top, "resync must preserve scroll.top");
+
+    // Pressing End with empty input jumps back to bottom.
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+    assert!(app.scroll.follow);
+
+    // Windowed plan strip: 10 todos with step 6 in_progress shows earlier & more markers.
+    let many_todos: Vec<TodoItem> = (1..=10)
+        .map(|i| {
+            if i < 6 {
+                TodoItem::completed(format!("Step {i}"))
+            } else if i == 6 {
+                TodoItem::in_progress(format!("Step {i}"))
+            } else {
+                TodoItem::pending(format!("Step {i}"))
+            }
+        })
+        .collect();
+    let (mut p_app, mut p_term, mut p_cache) =
+        harness(snapshot_with(vec![], many_todos, false), 90, 26);
+    let p_text = render(&mut p_app, &mut p_term, &mut p_cache);
+    assert!(p_text.contains("Plan 5/10"), "{p_text}");
+    assert!(p_text.contains("earlier"), "{p_text}");
+    assert!(p_text.contains("more"), "{p_text}");
+    assert!(p_text.contains("Step 6"), "{p_text}");
 }
 
 #[test]
@@ -743,7 +849,7 @@ fn streaming_items_and_running_states_render_without_panics() {
         message: "compiling ris-core".into(),
     }));
     let text = render(&mut app, &mut terminal, &mut cache);
-    assert!(text.contains("Shell"), "{text}");
+    assert!(text.contains("Running command…"), "{text}");
     assert!(text.contains("cargo test"), "{text}");
     assert!(text.contains("compiling ris-core"), "{text}");
 
