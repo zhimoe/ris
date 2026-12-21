@@ -1,7 +1,7 @@
 //! The Agent runtime: one actor per session, single submission decision point,
 //! event-log fan-out, rewind/fork and all public command APIs.
 
-use crate::config::{ConfigError, RuntimeConfig};
+use crate::config::{ConfigError, ModelDefaults, RuntimeConfig};
 use crate::context::build_messages;
 use crate::hooks::HookEngine;
 use crate::policy::PolicyEngine;
@@ -246,9 +246,65 @@ impl RuntimeBuilder {
     }
 }
 
+/// Swap provider instances and their model metadata together. Calls that
+/// already hold an Arc finish on the previous connection.
+pub struct LiveProviders(std::sync::RwLock<ProviderState>);
+
+struct ProviderState {
+    registry: ProviderRegistry,
+    defaults: HashMap<String, ModelDefaults>,
+}
+
+impl LiveProviders {
+    fn new(registry: ProviderRegistry, config: &RuntimeConfig) -> Self {
+        let defaults = config
+            .providers
+            .iter()
+            .map(|(id, p)| (id.clone(), p.into()))
+            .collect();
+        Self(std::sync::RwLock::new(ProviderState { registry, defaults }))
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<dyn ModelProvider>> {
+        self.0.read().unwrap().registry.get(id)
+    }
+
+    pub(crate) fn resolve_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<ModelInfo, ConfigError> {
+        let state = self.0.read().unwrap();
+        RuntimeConfig::resolve_registered_model(
+            &state.registry,
+            provider,
+            model,
+            state.defaults.get(provider),
+        )
+    }
+
+    fn catalog(&self) -> Vec<ProviderModels> {
+        let state = self.0.read().unwrap();
+        let mut catalog = state.registry.catalog();
+        for p in &mut catalog {
+            p.default_model = state.defaults.get(&p.id).map(|rp| rp.default_model.clone());
+        }
+        catalog
+    }
+
+    fn default_model(&self, id: &str) -> Option<String> {
+        self.0
+            .read()
+            .unwrap()
+            .defaults
+            .get(id)
+            .map(|d| d.default_model.clone())
+    }
+}
+
 pub struct RuntimeInner {
     pub config: RuntimeConfig,
-    pub providers: ProviderRegistry,
+    pub providers: LiveProviders,
     pub tools: ToolRegistry,
     pub store: DynStore,
     pub mcp: Arc<McpManager>,
@@ -606,7 +662,7 @@ impl AgentRuntime {
         let max_sessions = config.server.max_sessions;
         let max_concurrent_runs = max_sessions.clamp(1, 16);
         let inner = Arc::new(RuntimeInner {
-            providers,
+            providers: LiveProviders::new(providers, &config),
             tools,
             store,
             mcp,
@@ -726,6 +782,26 @@ impl AgentRuntime {
         &self.inner.startup_warnings
     }
 
+    /// Refresh just the explicitly connected provider, leaving sessions,
+    /// injected providers, permissions, hooks and MCP connections untouched.
+    pub fn refresh_provider(&self, mut user: RuntimeConfig, id: &str) -> Result<(), RuntimeError> {
+        let defaults = user
+            .providers
+            .get(id)
+            .map(ModelDefaults::from)
+            .ok_or_else(|| RuntimeError::InvalidInput("unknown provider".into()))?;
+        user.model.provider = id.into();
+        user.provider_order = vec![id.into()];
+        let provider = user
+            .build_providers()?
+            .get(id)
+            .ok_or_else(|| RuntimeError::InvalidInput("provider unavailable".into()))?;
+        let mut state = self.inner.providers.0.write().unwrap();
+        state.registry.register(provider);
+        state.defaults.insert(id.into(), defaults);
+        Ok(())
+    }
+
     pub fn model_catalog(&self) -> Vec<ProviderModels> {
         self.inner.providers.catalog()
     }
@@ -752,10 +828,8 @@ impl AgentRuntime {
                     self.inner.config.model.name.clone()
                 } else {
                     self.inner
-                        .config
                         .providers
-                        .get(&provider)
-                        .and_then(|p| p.models.first().map(|m| m.id.clone()))
+                        .default_model(&provider)
                         .ok_or_else(|| ConfigError::ProviderUnavailable {
                             provider: provider.clone(),
                             hint: "no models configured".into(),
@@ -763,9 +837,7 @@ impl AgentRuntime {
                 }
             }
         };
-        self.inner
-            .config
-            .resolve_model(&self.inner.providers, &provider, &model)?;
+        self.inner.providers.resolve_model(&provider, &model)?;
         let mode = req.mode.unwrap_or(self.inner.config.permissions.mode);
         let now = now_ms();
         let meta = SessionMeta {
@@ -1557,15 +1629,9 @@ async fn spawn_actor(
     let est = ris_protocol::estimate_tokens_messages(&[], &messages);
     let window = inner
         .providers
-        .model_info(&meta.provider, &meta.model)
+        .resolve_model(&meta.provider, &meta.model)
+        .ok()
         .map(|m| m.context_window)
-        .or_else(|| {
-            inner
-                .config
-                .resolve_model(&inner.providers, &meta.provider, &meta.model)
-                .ok()
-                .map(|m| m.context_window)
-        })
         .unwrap_or(128_000);
     let context = ContextUsage {
         used_tokens: est,
@@ -2142,11 +2208,7 @@ async fn handle_command(
                         "provider `{provider}` is not available"
                     )));
                 }
-                let info = shared.inner.config.resolve_model(
-                    &shared.inner.providers,
-                    &provider,
-                    &model,
-                )?;
+                let info = shared.inner.providers.resolve_model(&provider, &model)?;
                 shared
                     .update_meta(|m| {
                         m.provider = provider.clone();

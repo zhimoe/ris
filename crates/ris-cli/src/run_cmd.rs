@@ -89,9 +89,7 @@ pub(crate) async fn run_local(
         Ok(r) => r,
         Err(e) => {
             eprintln!("ris: {e}");
-            eprintln!(
-                "hint: run `ris login` to configure a provider and API key, or try the offline demo: ris run --provider mock --model mock-demo --yolo \"demo\""
-            );
+            eprintln!("{}", super::provider_hint());
             return 1;
         }
     };

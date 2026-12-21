@@ -11,7 +11,9 @@ pub mod text;
 pub mod theme;
 
 pub use app::{App, TuiOptions};
-pub use host::{ActionResult, TuiAction, TuiHost};
+pub use host::{ActionResult, Prompt, TuiAction, TuiHost};
+mod connect;
+pub use connect::read_secret;
 
 use futures::StreamExt;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
@@ -31,6 +33,9 @@ async fn execute_action(
     agent_tx: &UnboundedSender<AgentEvent>,
 ) -> ActionResult {
     match action {
+        TuiAction::SaveDefault { provider, model } => {
+            ActionResult::SavedDefault(host.save_default(&provider, &model))
+        }
         TuiAction::Submit { session_id, req } => {
             ActionResult::Submit(host.submit(&session_id, req).await)
         }
@@ -164,6 +169,7 @@ pub async fn run(
             mouse,
         },
     );
+    app.manages_providers = host.manages_providers();
     let mut cache = render::RenderCache::new();
 
     let mut terminal = ratatui::init();
@@ -234,6 +240,24 @@ async fn run_loop(
                 app.on_tick();
                 ticked = true;
             }
+        }
+        if let Some(id) = app.connect_request.take() {
+            match connect::run(terminal, &mut term_events, host.clone(), id).await {
+                Ok(provider) => match host.list_models().await {
+                    Ok(resp) => {
+                        app.handle_result(ActionResult::Models(Ok(resp)));
+                        app.run_command("model", "");
+                        if let Some(app::Overlay::Models(p)) = &mut app.overlay {
+                            p.query = provider;
+                            p.refilter();
+                        }
+                    }
+                    Err(e) => app.toast(NoticeLevel::Error, e),
+                },
+                Err(e) => app.toast(NoticeLevel::Error, e),
+            }
+            app.dirty = true;
+            immediate = true;
         }
         // Coalesce everything that arrived while we were handling the last event.
         while let Ok(ev) = agent_rx.try_recv() {

@@ -2,7 +2,7 @@
 //! input dock, toasts and overlays.
 
 use crate::app::*;
-use crate::command::{SlashCommand, search_commands};
+use crate::command::{COMMANDS, SlashCommand};
 use crate::editor::layout_editor_with_cursor;
 use crate::markdown::render_markdown;
 use crate::text::*;
@@ -99,11 +99,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
         width: area.width,
         height: 1,
     };
-    render_header(frame, app, header_rect);
+    let welcome = app.session.items.is_empty() && !app.running;
+    let header_h = u16::from(!welcome);
+    if !welcome {
+        render_header(frame, app, header_rect);
+    }
 
     // ---- Dock layout (measured bottom-up) ----
     let full_inner_w = area.width.saturating_sub(2);
-    let show_sidebar = app.sidebar && area.width >= 104 && area.height >= 18;
+    let show_sidebar = !welcome && app.sidebar && area.width >= 104 && area.height >= 18;
     let transcript_w = if show_sidebar {
         full_inner_w.saturating_sub(SIDEBAR_WIDTH + 1)
     } else {
@@ -113,7 +117,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
     let editor_text_w = input_inner_w.saturating_sub(2).max(8);
     let (editor_lines, cursor_pos) =
         layout_editor_with_cursor(&app.input.text, app.input.cursor, editor_text_w);
-    let editor_rows = editor_lines.len().clamp(1, 7) as u16;
+    let editor_rows =
+        (editor_lines.len().clamp(1, 7) as u16).min(area.height.saturating_sub(7).max(1));
     let input_block_h = editor_rows + 2;
 
     let activity_h: u16 = if app.running || !app.activity.is_empty() {
@@ -128,20 +133,25 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
             0
         };
     let todo_lines = todo_strip_lines(app, transcript_w as usize);
-    let todo_h = todo_lines.len() as u16;
+
     let suggestions = if app.overlay.is_none() {
         app.slash_suggestions()
     } else {
         Vec::new()
     };
-    let sugg_h = suggestions.len().min(6) as u16;
+    // Reserve space for input, status and at least one transcript row.
+    let spare = area.height.saturating_sub(header_h + input_block_h + 3);
+    let sugg_h = (suggestions.len().min(6) as u16).min(spare);
+    let activity_h = activity_h.min(spare - sugg_h);
+    let queue_h = queue_h.min(spare - sugg_h - activity_h);
+    let todo_h = (todo_lines.len() as u16).min(spare - sugg_h - activity_h - queue_h);
     let hint_h = 1u16;
     let status_h = 1u16;
     let dock_h = activity_h + queue_h + todo_h + sugg_h + input_block_h + hint_h + status_h;
-    let body_h = area.height.saturating_sub(1 + dock_h).max(1);
+    let body_h = area.height.saturating_sub(header_h + dock_h).max(1);
     let body_rect = Rect {
         x: 0,
-        y: area.y + 1,
+        y: area.y + header_h,
         width: area.width,
         height: body_h,
     };
@@ -270,8 +280,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
     }
 
     // ---- Overlay ----
-    if let Some(overlay) = &app.overlay {
-        render_overlay(frame, app, overlay, area);
+    if let Some(mut overlay) = app.overlay.take() {
+        render_overlay(frame, app, &mut overlay, area);
+        app.overlay = Some(overlay);
     }
 }
 
@@ -287,7 +298,7 @@ fn render_header(frame: &mut Frame, app: &App, rect: Rect) {
         bg.fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
     ));
     left.push(Span::styled(
-        "RIS",
+        "Ris",
         bg.fg(Theme::TEXT).add_modifier(Modifier::BOLD),
     ));
     let title = session_title(app);
@@ -363,8 +374,8 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
         return;
     }
     let width = rect.width as usize;
-    if app.session.items.is_empty() {
-        let lines = welcome_lines(app, width);
+    if app.session.items.is_empty() && !app.running {
+        let lines = welcome_lines(app, width, rect.height as usize);
         let total = lines.len();
         app.transcript_metrics(total, rect.height as usize);
         let top = app.scroll.top.min(total);
@@ -407,74 +418,107 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
     }
 }
 
-fn welcome_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::default());
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  ✦ ",
-            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "RIS",
-            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-        ),
-    ]));
-    lines.push(Line::from(Span::styled(
-        "  An agent runtime for the terminal and the cloud.",
-        Theme::muted(),
-    )));
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
-        Span::styled("  Workspace  ", Theme::faint()),
-        Span::styled(
-            truncate_width(
-                &display_cwd(&app.session.meta.cwd),
-                width.saturating_sub(15),
-            ),
-            Theme::base(),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("  Model      ", Theme::faint()),
-        Span::styled(
-            format!("{}/{}", app.session.meta.provider, app.session.meta.model),
-            Theme::base(),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("  Mode       ", Theme::faint()),
-        Span::styled(
-            Theme::mode_label(app.session.meta.mode),
-            Theme::mode_style(app.session.meta.mode),
-        ),
-        Span::styled(" — ", Theme::faint()),
-        Span::styled(
-            Theme::mode_description(app.session.meta.mode),
-            Theme::muted(),
-        ),
-    ]));
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "  Try",
-        Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
-    )));
-    for tip in [
-        "Ask a question, or describe a task: \"Read the README and summarize the architecture\"",
-        "/help for keys and commands  ·  Ctrl+P command palette  ·  Shift+Tab switches mode",
-        "Type /model to pick a model, /sessions to switch sessions, /rewind to restore files",
-    ] {
-        for (i, l) in wrap_plain(tip, width.saturating_sub(6))
-            .into_iter()
-            .enumerate()
-        {
-            let prefix = if i == 0 { "  · " } else { "    " };
-            lines.push(Line::from(vec![
-                Span::styled(prefix, Style::new().fg(Theme::ACCENT_SOFT)),
-                Span::styled(l, Style::new().fg(Theme::MUTED)),
-            ]));
+fn shortcut_line(width: usize, parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let sep = if out.is_empty() { "" } else { " · " };
+        if text_width(&out) + text_width(sep) + text_width(part) > width {
+            break;
         }
+        out.push_str(sep);
+        out.push_str(part);
+    }
+    out
+}
+
+fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    let meta = &app.session.meta;
+    let model = format!("{}/{}", meta.provider, meta.model);
+    let mut title = vec![
+        Span::styled("  ✦ Ris", Theme::accent_bold()),
+        Span::styled(concat!(" · v", env!("CARGO_PKG_VERSION")), Theme::muted()),
+    ];
+    let tagline = "    Terminal coding agent";
+    if spans_width(&title) + text_width(tagline) <= width {
+        title.push(Span::styled(tagline, Theme::bold()));
+    }
+    let mut lines = Vec::new();
+    let rule = Line::from(Span::styled(
+        "─".repeat(width),
+        Style::new().fg(Theme::BORDER),
+    ));
+    if height >= 8 {
+        lines.push(rule.clone());
+    }
+    lines.push(Line::from(title));
+    if height >= 10 {
+        lines.push(Line::default());
+    }
+    let row = |label: &str, value: &str, style: Style| {
+        let label = format!("  {label:<10} ");
+        let room = width.saturating_sub(text_width(&label));
+        Line::from(vec![
+            Span::styled(label, Theme::muted()),
+            Span::styled(one_line(value, room), style),
+        ])
+    };
+    if height >= 4 {
+        lines.push(row("Workspace", &display_cwd(&meta.cwd), Theme::bold()));
+    }
+    if height >= 2 {
+        lines.push(row("Model", &model, Theme::base()));
+    }
+    if height >= 5 {
+        let mode = Theme::mode_label(meta.mode);
+        let desc = Theme::mode_description(meta.mode);
+        let mut line = row("Mode", mode, Theme::mode_style(meta.mode));
+        if 16 + text_width(mode) + text_width(desc) <= width {
+            line.spans
+                .push(Span::styled(format!(" · {desc}"), Theme::muted()));
+        }
+        lines.push(line);
+    }
+    if height >= 6 {
+        let count = app.providers.len();
+        let resources = shortcut_line(
+            width.saturating_sub(13),
+            &[
+                &format!("{count} provider{}", if count == 1 { "" } else { "s" }),
+                &format!(
+                    "{} model{}",
+                    app.models.len(),
+                    if app.models.len() == 1 { "" } else { "s" }
+                ),
+                &format!(
+                    "{} commands",
+                    COMMANDS.len() - usize::from(!app.manages_providers)
+                ),
+            ],
+        );
+        if !resources.is_empty() {
+            lines.push(row("Resources", &resources, Theme::muted()));
+        }
+    }
+    if height >= 3 {
+        let shortcuts = shortcut_line(
+            width.saturating_sub(13),
+            &[
+                "/help",
+                if app.manages_providers {
+                    "/connect"
+                } else {
+                    "/status"
+                },
+                "/model",
+                "/sessions",
+                "Ctrl+P palette",
+                "Shift+Tab mode",
+            ],
+        );
+        lines.push(row("Shortcuts", &shortcuts, Theme::accent()));
+    }
+    if height >= 8 {
+        lines.push(rule);
     }
     lines
 }
@@ -1232,6 +1276,40 @@ fn render_queue_strip(frame: &mut Frame, app: &App, rect: Rect) {
     );
 }
 
+fn command_rows(
+    commands: &[&SlashCommand],
+    selected: usize,
+    rows: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let start = selected.saturating_add(1).saturating_sub(rows);
+    let column: usize = if width >= 54 { 24 } else { 13 };
+    commands
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(rows)
+        .map(|(i, c)| {
+            let label = if width >= 54 {
+                c.usage()
+            } else {
+                format!("/{}", c.name)
+            };
+            let prefix = if i == selected { "▸ " } else { "  " };
+            let mut spans = vec![Span::styled(format!("{prefix}{label}"), Theme::accent())];
+            if width >= 32 {
+                let padding = column.saturating_sub(spans_width(&spans));
+                spans.push(Span::raw(" ".repeat(padding)));
+                spans.push(Span::styled(
+                    truncate_width(c.description, width.saturating_sub(column)),
+                    Theme::muted(),
+                ));
+            }
+            select_row(spans, i == selected, width)
+        })
+        .collect()
+}
+
 fn render_slash_popup(
     frame: &mut Frame,
     app: &App,
@@ -1243,50 +1321,7 @@ fn render_slash_popup(
     }
     let selected = app.slash_selected.min(suggestions.len().saturating_sub(1));
     let shown = suggestions.len().min(rect.height as usize);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for (i, cmd) in suggestions.iter().take(shown).enumerate() {
-        let is_sel = i == selected;
-        let args = if cmd.args.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", cmd.args)
-        };
-        let name_txt = format!(" /{}{}", cmd.name, args);
-        let name_w = text_width(&name_txt);
-        let desc_room = (rect.width as usize).saturating_sub(name_w + 4);
-        let desc = truncate_width(cmd.description, desc_room);
-        let mut spans = vec![
-            Span::styled(
-                name_txt,
-                if is_sel {
-                    Style::new()
-                        .fg(Theme::BG)
-                        .bg(Theme::ACCENT)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(Theme::ACCENT)
-                },
-            ),
-            Span::styled(
-                format!("  {desc}"),
-                if is_sel {
-                    Style::new().fg(Theme::TEXT).bg(Theme::SURFACE_HI)
-                } else {
-                    Style::new().fg(Theme::MUTED)
-                },
-            ),
-        ];
-        if is_sel {
-            let w = spans_width(&spans);
-            if w < rect.width as usize {
-                spans.push(Span::styled(
-                    " ".repeat(rect.width as usize - w),
-                    Style::new().bg(Theme::SURFACE_HI),
-                ));
-            }
-        }
-        lines.push(Line::from(spans));
-    }
+    let lines = command_rows(suggestions, selected, shown, rect.width as usize);
     frame.render_widget(
         Paragraph::new(Text::from(lines)),
         Rect {
@@ -1324,8 +1359,12 @@ fn render_input(
     if empty {
         let placeholder = if app.running {
             "Steer the running turn…  (Tab queues a follow-up)"
+        } else if text_w >= 38 {
+            "Describe a task or type / for commands"
+        } else if text_w >= 17 {
+            "Ask Ris or type /"
         } else {
-            "Ask Ris to build, fix, explain or research something…  (/ for commands)"
+            "Ask Ris…"
         };
         let p = Paragraph::new(Line::from(Span::styled(
             truncate_width(placeholder, text_w),
@@ -1375,31 +1414,47 @@ fn render_input(
 }
 
 fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
-    let narrow = rect.width < 100;
-    let text = if !app.scroll.follow {
+    let w = rect.width as usize;
+    let text = if !app.slash_suggestions().is_empty() {
+        shortcut_line(
+            w,
+            &[
+                "↑↓ choose",
+                "Tab complete",
+                "Enter run",
+                "Esc dismiss",
+                "Ctrl+P palette",
+            ],
+        )
+    } else if !app.scroll.follow {
         format!(
-            "Scrolled {} / {} · PgDn to follow · {} lines below",
-            app.scroll.top,
-            app.scroll.max,
-            app.scroll.max.saturating_sub(app.scroll.top)
+            "Scrolled {} / {} · PgDn to follow",
+            app.scroll.top, app.scroll.max
         )
     } else if app.running {
-        if narrow {
-            "Enter steer · Tab queue · Esc cancel · Ctrl+O details · F1 help".to_string()
-        } else {
-            "Enter steer · Tab queue · Esc cancel · Shift+Tab mode · Ctrl+O details · Ctrl+T thinking · Ctrl+P commands".to_string()
-        }
-    } else if app.input.text.starts_with('/') {
-        if narrow {
-            "↑↓ choose · Tab complete · Enter run · Esc dismiss".to_string()
-        } else {
-            "↑↓ choose · Tab complete · Enter run · Esc dismiss · Ctrl+P palette".to_string()
-        }
-    } else if narrow {
-        "Enter send · / commands · Ctrl+P palette · Shift+Tab mode · Ctrl+O details · F1 help"
-            .to_string()
+        shortcut_line(
+            w,
+            &[
+                "Enter steer",
+                "Tab queue",
+                "Esc cancel",
+                "Ctrl+O details",
+                "Ctrl+T thinking",
+                "F1 help",
+            ],
+        )
     } else {
-        "Enter send · Tab queue while running · / commands · Ctrl+P palette · Ctrl+O details · Shift+Tab mode · F1 help".to_string()
+        shortcut_line(
+            w,
+            &[
+                "Enter send",
+                "/ commands",
+                "Shift+Tab mode",
+                "Ctrl+P palette",
+                "Ctrl+O details",
+                "F1 help",
+            ],
+        )
     };
     let p = Paragraph::new(Line::from(Span::styled(
         truncate_width(&text, rect.width as usize),
@@ -1639,13 +1694,12 @@ fn modal_shell(
     Some((outer, inner))
 }
 
-fn render_overlay(frame: &mut Frame, app: &App, overlay: &Overlay, area: Rect) {
+fn render_overlay(frame: &mut Frame, app: &App, overlay: &mut Overlay, area: Rect) {
     match overlay {
         Overlay::Approval(m) => render_approval(frame, m, area),
         Overlay::Question(m) => render_question(frame, m, area),
-        Overlay::Palette(p) => render_palette(frame, p, area),
+        Overlay::Palette(p) => render_palette(frame, app, p, area),
         Overlay::Sessions(p) => render_sessions(frame, app, p, area),
-        Overlay::Providers(p) => render_providers(frame, app, p, area),
         Overlay::Models(p) => render_models(frame, app, p, area),
         Overlay::Modes(p) => render_modes(frame, p, area),
         Overlay::Rewind(p) => render_rewind(frame, p, area),
@@ -1892,7 +1946,7 @@ fn render_question(frame: &mut Frame, m: &QuestionModal, area: Rect) {
     );
 }
 
-fn render_palette(frame: &mut Frame, p: &PaletteState, area: Rect) {
+fn render_palette(frame: &mut Frame, app: &App, p: &PaletteState, area: Rect) {
     let width = area.width.saturating_sub(8).clamp(44, 74);
     let height = area.height.saturating_sub(4).clamp(10, 20);
     let Some((_outer, inner)) = modal_shell(frame, area, width, height, "Commands", Theme::ACCENT)
@@ -1900,7 +1954,7 @@ fn render_palette(frame: &mut Frame, p: &PaletteState, area: Rect) {
         return;
     };
     let w = inner.width as usize;
-    let results = search_commands(&p.query);
+    let results = app.palette_commands(&p.query);
     let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled(
@@ -1911,53 +1965,15 @@ fn render_palette(frame: &mut Frame, p: &PaletteState, area: Rect) {
         Span::styled("█", Style::new().fg(Theme::ACCENT)),
     ]));
     lines.push(Line::from(Span::styled("─".repeat(w), Theme::faint())));
-    let list_rows = inner.height as usize - 3;
+    let list_rows = (inner.height as usize).saturating_sub(3);
     if results.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No matching commands",
             Theme::muted(),
         )));
     }
-    for (i, cmd) in results.iter().take(list_rows).enumerate() {
-        let selected = i == p.selected;
-        let args = if cmd.args.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", cmd.args)
-        };
-        let name = format!("  /{}{}", cmd.name, args);
-        let name_w = text_width(&name);
-        let desc_room = w.saturating_sub(name_w + 3);
-        let desc = truncate_width(cmd.description, desc_room);
-        if selected {
-            let mut spans = vec![
-                Span::styled(
-                    name,
-                    Style::new()
-                        .fg(Theme::BG)
-                        .bg(Theme::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("   {desc}"),
-                    Style::new().fg(Theme::TEXT).bg(Theme::SURFACE_HI),
-                ),
-            ];
-            let used = spans_width(&spans);
-            if used < w {
-                spans.push(Span::styled(
-                    " ".repeat(w - used),
-                    Style::new().bg(Theme::SURFACE_HI),
-                ));
-            }
-            lines.push(Line::from(spans));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(name, Style::new().fg(Theme::ACCENT)),
-                Span::styled(format!("   {desc}"), Style::new().fg(Theme::MUTED)),
-            ]));
-        }
-    }
+    lines.extend(command_rows(&results, p.selected, list_rows, w));
+    lines.push(picker_footer("↑↓ choose · Enter run · Esc close", w));
     frame.render_widget(
         Paragraph::new(Text::from(lines)).style(Theme::panel()),
         inner,
@@ -2086,51 +2102,6 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
     );
 }
 
-fn render_providers(frame: &mut Frame, app: &App, p: &PickerState<ProviderChoice>, area: Rect) {
-    let width = area.width.saturating_sub(8).clamp(48, 80);
-    let height = area.height.saturating_sub(6).clamp(9, 20);
-    let Some((_outer, inner)) = modal_shell(frame, area, width, height, &p.title, Theme::ACCENT)
-    else {
-        return;
-    };
-    let w = inner.width as usize;
-    let mut lines = picker_lines(p, inner.height as usize, |prov, sel, _| {
-        let mut spans = vec![
-            Span::raw(if sel { "▸ " } else { "  " }),
-            Span::styled(format!("{:<14}", prov.id), Style::new().fg(Theme::TEXT)),
-            Span::styled(format!(" [{}]", prov.kind), Theme::faint()),
-            Span::styled(
-                if prov.default_model.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {}", prov.default_model)
-                },
-                Theme::muted(),
-            ),
-            Span::styled(
-                format!(
-                    "  ({} model{})",
-                    prov.model_count,
-                    if prov.model_count == 1 { "" } else { "s" }
-                ),
-                Theme::faint(),
-            ),
-        ];
-        if prov.id == app.session.meta.provider {
-            spans.push(Span::styled("  ● active", Style::new().fg(Theme::GREEN)));
-        }
-        select_row(spans, sel, w)
-    });
-    lines.push(picker_footer(
-        "Type to filter · ↑↓ select · Enter switch provider · Esc close",
-        w,
-    ));
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)).style(Theme::panel()),
-        inner,
-    );
-}
-
 fn render_models(frame: &mut Frame, app: &App, p: &PickerState<ModelChoice>, area: Rect) {
     let width = area.width.saturating_sub(8).clamp(46, 78);
     let height = area.height.saturating_sub(6).clamp(9, 20);
@@ -2164,7 +2135,13 @@ fn render_models(frame: &mut Frame, app: &App, p: &PickerState<ModelChoice>, are
         select_row(spans, sel, w)
     });
     lines.push(picker_footer(
-        "Type to filter · ↑↓ select · Enter switch model · Esc close",
+        if !app.manages_providers {
+            "Filter · Enter switch · Esc close"
+        } else if w < 65 {
+            "Enter switch · ^D default · ^N connect"
+        } else {
+            "Filter · Enter switch · Ctrl+D default · Ctrl+N connect · Esc close"
+        },
         w,
     ));
     frame.render_widget(
@@ -2307,8 +2284,8 @@ fn render_queue_modal(frame: &mut Frame, m: &QueueModal, area: Rect) {
     );
 }
 
-fn render_info(frame: &mut Frame, m: &InfoModal, area: Rect) {
-    let width = area.width.saturating_sub(8).clamp(50, 88);
+fn render_info(frame: &mut Frame, m: &mut InfoModal, area: Rect) {
+    let width = area.width.saturating_sub(8).clamp(50, 88).min(area.width);
     let inner_w = width.saturating_sub(2) as usize;
     let mut rendered: Vec<Line<'static>> = Vec::new();
     for raw in &m.lines {
@@ -2323,29 +2300,51 @@ fn render_info(frame: &mut Frame, m: &InfoModal, area: Rect) {
             rendered.push(Line::default());
             continue;
         }
-        let leading = raw.len() - raw.trim_start().len();
-        let pad = " ".repeat(leading.min(8));
-        let style = Style::new().fg(Theme::TEXT_SOFT);
-        for (i, l) in wrap_plain(raw.trim_start(), inner_w.saturating_sub(leading.min(8)))
-            .into_iter()
-            .enumerate()
-        {
-            let prefix = if i == 0 {
-                pad.clone()
+        let mut prefix = Vec::new();
+        let mut indent = 0;
+        let body = if let Some((label, desc)) = raw.split_once('\t') {
+            if inner_w >= 49 && text_width(label) <= 21 {
+                prefix.push(Span::styled(format!("  {label:<22}"), Theme::base()));
+                indent = 24;
             } else {
-                " ".repeat(leading.min(8) + 2)
-            };
-            rendered.push(Line::from(Span::styled(format!("{prefix}{l}"), style)));
-        }
+                rendered.extend(wrap_spans(
+                    vec![Span::styled(label.to_string(), Theme::base())],
+                    inner_w,
+                    vec![],
+                    vec![],
+                ));
+                indent = 2;
+                prefix.push(Span::raw("  "));
+            }
+            desc
+        } else {
+            raw.as_str()
+        };
+        rendered.extend(wrap_spans(
+            vec![Span::styled(body.to_owned(), Theme::muted())],
+            inner_w,
+            prefix,
+            vec![Span::raw(" ".repeat(indent))],
+        ));
     }
     let max_inner = area.height.saturating_sub(4).saturating_sub(2).clamp(6, 22) as usize;
     let rows = max_inner.saturating_sub(1);
     let total = rendered.len();
     let scrollable = total > rows;
     let scroll = m.scroll.min(total.saturating_sub(rows));
+    m.scroll = scroll;
     let visible: Vec<Line<'static>> = rendered.into_iter().skip(scroll).take(rows).collect();
     let mut all = visible;
-    let hint = if scrollable {
+    let hint = if scrollable && inner_w < 42 {
+        shortcut_line(
+            inner_w,
+            &[
+                "↑↓ scroll",
+                "Esc close",
+                &format!("{}/{}", scroll + 1, total),
+            ],
+        )
+    } else if scrollable {
         format!(
             "↑↓ scroll · Esc close  (lines {}-{} of {})",
             scroll + 1,

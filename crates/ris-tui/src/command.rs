@@ -1,85 +1,120 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlashCommand {
+    pub group: &'static str,
     pub name: &'static str,
     pub args: &'static str,
     pub description: &'static str,
 }
 
+impl SlashCommand {
+    pub fn usage(&self) -> String {
+        if self.args.is_empty() {
+            format!("/{}", self.name)
+        } else {
+            format!("/{} {}", self.name, self.args)
+        }
+    }
+}
+
 pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
+        group: "System",
         name: "help",
-        args: "",
-        description: "Show keybindings and commands",
+        args: "[topic]",
+        description: "Browse commands and keyboard shortcuts",
     },
     SlashCommand {
+        group: "Sessions",
         name: "new",
         args: "",
         description: "Start a new session",
     },
     SlashCommand {
+        group: "Sessions",
         name: "sessions",
         args: "",
         description: "Browse and switch sessions",
     },
     SlashCommand {
-        name: "provider",
-        args: "[name] [model]",
-        description: "Switch the active provider (and optional model)",
-    },
-    SlashCommand {
+        group: "Models",
         name: "model",
-        args: "[provider/model | model]",
-        description: "Switch the active model",
+        args: "[model]",
+        description: "Choose a model or use provider/model",
     },
     SlashCommand {
+        group: "Controls",
         name: "mode",
-        args: "[plan|default|accept-edits|yolo]",
-        description: "Switch permission mode",
+        args: "[mode]",
+        description: "Set default, accept-edits, plan or yolo",
     },
     SlashCommand {
+        group: "Controls",
         name: "plan",
         args: "",
         description: "Enter read-only Plan mode",
     },
     SlashCommand {
+        group: "Sessions",
         name: "compact",
         args: "",
         description: "Summarize and compact the conversation",
     },
     SlashCommand {
-        name: "rewind",
-        args: "",
-        description: "Restore conversation and files to an earlier message",
+        group: "Models",
+        name: "connect",
+        args: "[provider]",
+        description: "Connect a provider on this computer",
     },
     SlashCommand {
+        group: "Sessions",
+        name: "rewind",
+        args: "",
+        description: "Restore files and chat to a previous message",
+    },
+    SlashCommand {
+        group: "Sessions",
         name: "fork",
         args: "",
         description: "Fork this session into a new branch",
     },
     SlashCommand {
+        group: "Controls",
         name: "queue",
         args: "",
         description: "View or remove queued messages",
     },
     SlashCommand {
+        group: "System",
         name: "status",
         args: "",
         description: "Show session and context status",
     },
     SlashCommand {
+        group: "System",
         name: "quit",
         args: "",
         description: "Exit Ris",
     },
 ];
 
+pub fn canonical_command(name: &str) -> &str {
+    match name {
+        "models" | "provider" | "providers" => "model",
+        "login" => "connect",
+        _ => name,
+    }
+}
+
 pub fn find_command(name: &str) -> Option<&'static SlashCommand> {
-    COMMANDS.iter().find(|c| c.name == name)
+    COMMANDS.iter().find(|c| c.name == canonical_command(name))
 }
 
 /// Commands whose name starts with `prefix` (in table order).
 pub fn filter_commands(prefix: &str) -> Vec<&'static SlashCommand> {
     let p = prefix.to_ascii_lowercase();
+    if let Some(cmd) = find_command(&p) {
+        return vec![cmd];
+    }
     let mut starts: Vec<&'static SlashCommand> =
         COMMANDS.iter().filter(|c| c.name.starts_with(&p)).collect();
     if starts.is_empty() {
@@ -91,6 +126,7 @@ pub fn filter_commands(prefix: &str) -> Vec<&'static SlashCommand> {
 /// Fuzzy-ish search used by the command palette: all query tokens must match
 /// name or description; name-prefix matches come first.
 pub fn search_commands(query: &str) -> Vec<&'static SlashCommand> {
+    let query = query.trim_start().trim_start_matches('/');
     let tokens: Vec<String> = query
         .to_lowercase()
         .split_whitespace()
@@ -100,16 +136,18 @@ pub fn search_commands(query: &str) -> Vec<&'static SlashCommand> {
         .iter()
         .enumerate()
         .filter_map(|(idx, c)| {
-            let hay = format!("{} {}", c.name, c.description).to_lowercase();
+            let hay = format!("{} {} {}", c.group, c.usage(), c.description).to_lowercase();
             if !tokens.iter().all(|t| hay.contains(t)) {
                 return None;
             }
-            let rank = if tokens.is_empty() || c.name.starts_with(&tokens[0]) {
+            let rank = if tokens.is_empty() || c.name == tokens[0] {
                 0
-            } else if c.name.contains(&tokens[0]) {
+            } else if c.name.starts_with(&tokens[0]) {
                 1
-            } else {
+            } else if c.name.contains(&tokens[0]) {
                 2
+            } else {
+                3
             };
             Some((rank, idx, c))
         })

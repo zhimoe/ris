@@ -414,16 +414,13 @@ pub(crate) fn models_list(cfg: &RuntimeConfig) {
         };
         let active = if cfg.model.provider == *id { " *" } else { "" };
         println!(
-            "{id}{active}  [{}, key: {}, base: {}, thinking: {}, effort: {}]",
-            p.kind.as_str(),
-            p.api_key_source,
-            if p.base_url.is_empty() {
-                "(local)"
+            "{id}{active}  [default: {}, {}]",
+            p.default_model,
+            if p.available() {
+                "available"
             } else {
-                &p.base_url
-            },
-            if p.thinking { "on" } else { "off" },
-            p.effort.as_deref().unwrap_or("default")
+                "missing credentials"
+            }
         );
         for m in &p.models {
             let ctx = if m.context_window >= 1_000_000 {
@@ -640,11 +637,8 @@ pub(crate) fn init(workspace: &Path, force: bool) -> Result<(), String> {
 # provider = "anthropic"
 # name = "claude-opus-5-5"
 #
-# [providers.openai]
-# kind = "openai_chat"
-# base_url = "https://api.openai.com/v1"
-# api_key_env = "OPENAI_API_KEY"
-# models = ["gpt-5"]
+# Use "ris auth login" to configure connections in your user settings.
+# Untrusted projects can tune models but cannot change credentials or endpoints.
 #
 # [permissions]
 # mode = "default"            # plan | default | accept_edits | yolo

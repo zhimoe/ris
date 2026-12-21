@@ -1,10 +1,11 @@
+mod help;
 mod local_host;
 mod login;
 mod misc;
 mod remote_host;
 mod run_cmd;
 
-use clap::{Parser, Subcommand};
+use clap::{FromArgMatches, Parser, Subcommand};
 use local_host::LocalHost;
 use remote_host::RemoteHost;
 use ris_client::RisClient;
@@ -14,58 +15,56 @@ use ris_protocol::*;
 use ris_store::JsonlStore;
 use ris_tui::TuiOptions;
 use run_cmd::OutputFormat;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Default)]
 #[command(
     name = "ris",
     version,
-    about = "Ris — an agent runtime for the terminal and the cloud",
-    long_about = "Ris is a coding and general-purpose agent CLI. Run `ris` for the full-screen TUI, `ris run` for headless execution, or `ris serve` for the HTTP/SSE + Web UI server."
+    about = concat!("Ris v", env!("CARGO_PKG_VERSION"), " · Terminal coding agent"),
+    max_term_width = 100,
+    after_help = "Examples:\n  ris                            Open an interactive session\n  ris auth login openai          Connect a provider\n  ris -m openai/gpt-5            Select a model for this session\n  ris run --json \"Review README\"  Stream events as JSON Lines\n\nUse ris <command> --help for details, or /help in a session."
 )]
 struct Cli {
-    /// Model id to use (overrides config).
-    #[arg(long, global = true)]
+    /// Use MODEL or PROVIDER/MODEL.
+    #[arg(short = 'm', long, global = true)]
     model: Option<String>,
-    /// Provider id to use (anthropic, openai, deepseek, mock, ...).
-    #[arg(long, global = true)]
-    provider: Option<String>,
-    /// Permission mode: plan, default, accept-edits, yolo.
+    /// Choose default, accept-edits, plan or yolo.
     #[arg(long, global = true, value_name = "MODE")]
     mode: Option<String>,
-    /// Shorthand for --mode yolo (approvals bypassed; hard blocks remain).
+    /// Bypass approvals while retaining hard blocks.
     #[arg(long, global = true)]
     yolo: bool,
-    /// Working directory / workspace root (default: current directory).
+    /// Set the workspace directory.
     #[arg(long, global = true)]
     cwd: Option<String>,
-    /// Explicit config file (overrides the user config path).
+    /// Use this user configuration file.
     #[arg(long, global = true)]
     config: Option<String>,
-    /// API key for the selected provider (prefer env vars in normal use).
+    /// Override the key (prefer an environment variable).
     #[arg(long, global = true, hide_env_values = true)]
     api_key: Option<String>,
-    /// Base URL override for the selected provider.
+    /// Override the provider endpoint.
     #[arg(long, global = true)]
     base_url: Option<String>,
-    /// Data directory for sessions/history (default: ~/.ris or $RIS_HOME).
+    /// Session storage (default $RIS_HOME or ~/.ris).
     #[arg(long, global = true)]
     data_dir: Option<String>,
-    /// Sandbox mode: read_only, workspace_write, danger_full_access.
+    /// Choose read_only, workspace_write or danger_full_access.
     #[arg(long, global = true)]
     sandbox: Option<String>,
-    /// Continue the most recent session in the workspace.
+    /// Continue the latest workspace session.
     #[arg(short = 'c', long = "continue", global = true)]
     continue_: bool,
-    /// Resume a session (latest when no id is given).
+    /// Resume by ID or use the latest session.
     #[arg(long, global = true, num_args = 0..=1, default_missing_value = "", value_name = "ID")]
     resume: Option<String>,
     /// Verbose diagnostics on stderr.
     #[arg(long, global = true)]
     verbose: bool,
-    /// Trust executable project configuration (hooks and local stdio MCP
-    /// servers) in `.ris/config.toml` for this workspace.
+    /// Trust project endpoints, hooks and local MCP servers.
     #[arg(long, global = true)]
     trust_project: bool,
     #[command(subcommand)]
@@ -74,30 +73,43 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run one prompt headlessly (text or JSONL output).
+    /// Run a prompt and exit.
     Run(RunArgs),
     /// Manage persisted sessions.
     Sessions {
         #[command(subcommand)]
         cmd: SessionsCmd,
     },
-    /// Inspect or verify the append-only audit log.
+    /// Inspect or verify the audit log.
     Audit {
         #[command(subcommand)]
         cmd: AuditCmd,
     },
-    /// Configure a model provider (base URL, API key, model ID, message format).
-    Login(LoginArgs),
-    /// Remove a stored provider API key from auth.json.
-    Logout(LogoutArgs),
-    /// List configured providers and models.
-    Models,
-    /// Inspect MCP servers.
+    /// Manage saved provider credentials.
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
+    /// List models or manage the user default.
+    Models {
+        /// Filter by provider ID.
+        #[arg(value_name = "PROVIDER")]
+        target: Option<String>,
+        #[command(subcommand)]
+        cmd: Option<ModelCmd>,
+        /// Include providers without credentials.
+        #[arg(long)]
+        all: bool,
+        /// Print machine-readable JSON.
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// List or test MCP servers.
     Mcp {
         #[command(subcommand)]
         cmd: McpCmd,
     },
-    /// Discover and inspect skills and instruction files.
+    /// List skills and inspect their instructions.
     Skills {
         #[command(subcommand)]
         cmd: SkillsCmd,
@@ -106,7 +118,7 @@ enum Commands {
     Serve(ServeArgs),
     /// Attach the full-screen TUI to a remote Ris server.
     Attach(AttachArgs),
-    /// Diagnose configuration, providers, sandbox and data directory.
+    /// Check providers, sandbox and storage.
     Doctor,
     /// Create a starter .ris/config.toml and AGENTS.md.
     Init(InitArgs),
@@ -117,19 +129,19 @@ enum Commands {
 
 #[derive(clap::Args, Debug)]
 struct RunArgs {
-    /// The prompt. Reads from stdin when omitted.
+    /// Omit to read the prompt from stdin.
     #[arg(value_name = "PROMPT")]
     prompt: Vec<String>,
-    /// Output format (text, json, or final-json).
-    #[arg(long, value_enum, default_value = "text")]
+    /// Output format: text, json or final-json.
+    #[arg(long, value_enum, default_value = "text", hide_possible_values = true)]
     format: OutputFormat,
-    /// Shorthand for --format json (JSONL AgentEvent stream).
+    /// Stream events as JSON Lines.
     #[arg(long)]
     json: bool,
-    /// Shorthand for --format final-json (single structured summary JSON on stdout).
+    /// Print one JSON summary when done.
     #[arg(long)]
     final_json: bool,
-    /// JSON Schema (inline JSON or path to .json file) that the final response must satisfy.
+    /// Validate the final response against a JSON Schema.
     #[arg(long, value_name = "JSON_OR_PATH")]
     output_schema: Option<String>,
     /// Tool preset: minimal, coding, research, office, or custom.
@@ -138,48 +150,48 @@ struct RunArgs {
     /// Maximum agent steps for this run.
     #[arg(long)]
     max_steps: Option<u32>,
-    /// Print only assistant text (suppress tool/context diagnostics on stderr).
+    /// Suppress progress messages on stderr.
     #[arg(long)]
     quiet: bool,
-    /// Run against a remote Ris server instead of the local runtime.
+    /// Run on a remote Ris server.
     #[arg(long, value_name = "URL")]
     remote: Option<String>,
-    /// Bearer token for the remote server (or RIS_TOKEN).
-    #[arg(long, env = "RIS_TOKEN")]
+    /// Authenticate to the remote server.
+    #[arg(long, env = "RIS_TOKEN", hide_env_values = true)]
     token: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
 struct ServeArgs {
-    /// Address to bind (default: [server].bind or 127.0.0.1:8787). Use :0 for an ephemeral port.
+    /// Listen on HOST:PORT (port 0 selects a free port).
     #[arg(long)]
     bind: Option<String>,
-    /// Bearer token required for /v1 and /api/v1 requests (overrides config/env).
+    /// Set the server token (prefer RIS_SERVER_TOKEN).
     #[arg(long)]
     token: Option<String>,
-    /// Workspace root: sessions cannot escape this directory.
-    #[arg(long)]
+    /// Keep sessions within this directory.
+    #[arg(long, value_name = "DIR")]
     workspace_root: Option<String>,
-    /// Allow CORS from this origin for browser clients on another host.
-    #[arg(long)]
+    /// Allow browser requests from this origin.
+    #[arg(long, value_name = "ORIGIN")]
     cors_origin: Option<String>,
     /// Tool preset: minimal, coding, research, office, or custom.
     #[arg(long)]
     preset: Option<String>,
-    /// Emit a single-line JSON readiness announcement on stdout once bound.
+    /// Print a JSON readiness event after binding.
     #[arg(long)]
     ready_json: bool,
-    /// Exit cleanly when stdin reaches EOF (for parent process managers).
+    /// Shut down when stdin closes.
     #[arg(long)]
     exit_on_stdin_eof: bool,
 }
 
 #[derive(clap::Args, Debug)]
 struct AttachArgs {
-    /// Base URL of the Ris server, e.g. http://127.0.0.1:8787
+    /// Ris server URL, e.g. http://127.0.0.1:8787
     url: String,
-    /// Bearer token (or RIS_TOKEN).
-    #[arg(long, env = "RIS_TOKEN")]
+    /// Authenticate to the remote server.
+    #[arg(long, env = "RIS_TOKEN", hide_env_values = true)]
     token: Option<String>,
 }
 
@@ -189,19 +201,34 @@ enum SessionsCmd {
     List,
     /// Show one session (accepts a unique id prefix).
     Show {
+        /// Session ID or unique prefix.
         id: String,
+        /// Print machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
     /// Rename a session.
-    Rename { id: String, title: String },
+    Rename {
+        /// Session ID or unique prefix.
+        id: String,
+        /// New session title.
+        title: String,
+    },
     /// Search sessions by title or message content.
-    Search { query: String },
+    Search {
+        /// Text to find.
+        query: String,
+    },
     /// Delete a session.
-    Delete { id: String },
+    Delete {
+        /// Session ID or unique prefix.
+        id: String,
+    },
     /// Export a session as Markdown.
     Export {
+        /// Session ID or unique prefix.
         id: String,
+        /// Write Markdown to this path instead of stdout.
         #[arg(long, short)]
         output: Option<String>,
     },
@@ -234,7 +261,10 @@ enum McpCmd {
     /// List configured MCP servers.
     List,
     /// Connect and list tools/resources/prompts (optionally for one server).
-    Test { name: Option<String> },
+    Test {
+        /// Server to test. Omit to test all servers.
+        name: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -243,41 +273,69 @@ enum SkillsCmd {
     List,
     /// Show a skill's expanded instructions.
     Show {
+        /// Skill name.
         name: String,
-        /// Arguments substituted into the skill's placeholders.
-        #[arg(long, default_value = "")]
+        /// Values for the skill placeholders.
+        #[arg(long, default_value = "", hide_default_value = true)]
         args: String,
     },
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(Subcommand, Debug)]
+enum ModelCmd {
+    /// Show or set the user default for new launches.
+    Default {
+        /// Omit to print the current user default.
+        #[arg(value_name = "PROVIDER/MODEL")]
+        selection: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuthCmd {
+    /// Connect a provider or replace its saved API key.
+    Login(LoginArgs),
+    /// Remove a saved API key.
+    Logout(LogoutArgs),
+    /// Show credential sources without making network requests.
+    Status {
+        /// Filter by provider ID.
+        provider: Option<String>,
+        /// Print machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args, Debug, Default)]
 struct LoginArgs {
-    /// Optional provider id (deepseek, openai, gemini, anthropic, openrouter, or custom).
+    /// Provider ID. Omit to select interactively.
     #[arg(value_name = "PROVIDER")]
     target: Option<String>,
-    /// Message format / wire protocol for custom providers (openai_chat, anthropic, gemini).
+    /// Custom protocol: openai_chat, anthropic or gemini.
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
-    /// Read the API key from stdin (avoids putting secrets in shell history).
+    /// Read one key from stdin. Requires a provider ID.
     #[arg(long)]
     api_key_stdin: bool,
-    /// Save provider settings without making it the default model.
+    /// Skip setting the first login as the default.
     #[arg(long)]
     no_default: bool,
-    /// List configured providers and stored credential status.
-    #[arg(long)]
-    list: bool,
+    /// Make this model the user default.
+    #[arg(long, conflicts_with = "no_default")]
+    set_default: bool,
 }
 
 #[derive(clap::Args, Debug)]
 struct LogoutArgs {
-    /// Provider id to remove from auth.json (prompts if omitted).
+    /// Provider ID. Omit to select interactively.
     #[arg(value_name = "PROVIDER")]
     provider: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
 struct InitArgs {
+    /// Overwrite existing project configuration and AGENTS.md.
     #[arg(long)]
     force: bool,
 }
@@ -289,7 +347,8 @@ async fn main() {
         // Behave like a normal Unix filter when stdout is piped to `head`, etc.
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let cli = Cli::parse();
+    let mut matches = help::command().get_matches();
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let is_tui = cli.command.is_none();
     let is_mcp_stdio = matches!(cli.command, Some(Commands::DebugMcpServer));
     if !is_tui && !is_mcp_stdio {
@@ -319,39 +378,27 @@ async fn run(mut cli: Cli) -> i32 {
                 Ok(cfg) => cmd_audit(cfg, cmd),
                 Err(e) => fail(e),
             },
-            Commands::Login(args) => {
-                let cfg = load_cfg(&cli).ok();
-                let provider = args.target.or_else(|| cli.provider.clone());
-                let opts = login::LoginOptions {
-                    provider,
-                    format: args.format,
-                    base_url: cli.base_url.clone(),
-                    api_key: cli.api_key.clone(),
-                    api_key_stdin: args.api_key_stdin,
-                    model: cli.model.clone(),
-                    no_default: args.no_default,
-                    list: args.list,
-                    config_file: cli.config.clone(),
+            Commands::Auth { cmd } => auth(&cli, cmd),
+            Commands::Models {
+                target,
+                cmd,
+                all,
+                json,
+            } => {
+                let result = match cmd {
+                    Some(ModelCmd::Default { .. }) if target.is_some() || all => {
+                        Err("use ris models default [provider/model]".into())
+                    }
+                    Some(ModelCmd::Default { selection }) => {
+                        login::model_default(&cli, selection.as_deref(), json)
+                    }
+                    None => login::models(&cli, target.as_deref(), all, json),
                 };
-                match login::run_login(cfg.as_ref(), opts) {
+                match result {
                     Ok(()) => 0,
                     Err(e) => fail(e),
                 }
             }
-            Commands::Logout(args) => {
-                let provider = args.provider.or_else(|| cli.provider.clone());
-                match login::run_logout(provider.as_deref(), cli.config.as_deref()) {
-                    Ok(()) => 0,
-                    Err(e) => fail(e),
-                }
-            }
-            Commands::Models => match load_cfg(&cli) {
-                Ok(cfg) => {
-                    misc::models_list(&cfg);
-                    0
-                }
-                Err(e) => fail(e),
-            },
             Commands::Mcp { cmd } => cmd_mcp(cli, cmd).await,
             Commands::Skills { cmd } => cmd_skills(cli, cmd),
             Commands::Doctor => match load_cfg(&cli) {
@@ -418,7 +465,7 @@ fn load_cfg_at(cli: &Cli, cwd: &Path) -> Result<RuntimeConfig, String> {
         ));
     }
     let overrides = CliOverrides {
-        provider: cli.provider.clone(),
+        provider: None,
         model: cli.model.clone(),
         api_key: cli.api_key.clone(),
         base_url: cli.base_url.clone(),
@@ -440,18 +487,59 @@ fn load_cfg(cli: &Cli) -> Result<RuntimeConfig, String> {
     load_cfg_at(cli, &cwd)
 }
 
-fn provider_hint() -> &'static str {
-    "hint: run `ris login` to configure a provider and API key, or try the offline demo:\n      ris --provider mock --model mock-demo\n      ris run --provider mock --model mock-demo --yolo \"demo\""
+fn auth(cli: &Cli, cmd: AuthCmd) -> i32 {
+    let config = cli.config.as_deref();
+    let result = match cmd {
+        AuthCmd::Login(args) => login::login(cli, args, false).map(|_| ()),
+        AuthCmd::Logout(args) => login::run_logout(args.provider.as_deref(), config),
+        AuthCmd::Status { provider, json } => login::status(config, provider.as_deref(), json),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => fail(e),
+    }
 }
 
-async fn cmd_tui(cli: Cli) -> i32 {
-    let cfg = match load_cfg(&cli) {
+fn provider_hint() -> &'static str {
+    "hint: run `ris auth login` to configure a provider and API key, or try the offline demo:\n      ris -m mock/mock-demo\n      ris run -m mock/mock-demo --yolo \"demo\""
+}
+
+async fn cmd_tui(mut cli: Cli) -> i32 {
+    let mut cfg = match load_cfg(&cli) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ris: {e}");
             return 1;
         }
     };
+    if cli.model.is_none()
+        && !cli.continue_
+        && cli.resume.is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && !cfg.providers[&cfg.model.provider].available()
+    {
+        let ready: Vec<_> = cfg
+            .providers
+            .values()
+            .filter(|p| p.api_key.is_some() && p.available())
+            .collect();
+        let (provider, model) = if !cfg.has_explicit_default
+            && let [p] = ready.as_slice()
+        {
+            (p.id.clone(), p.default_model.clone())
+        } else {
+            match login::login(&cli, LoginArgs::default(), true) {
+                Ok(selection) => selection,
+                Err(e) => return fail(e),
+            }
+        };
+        cli.model = Some(format!("{provider}/{model}"));
+        cfg = match load_cfg(&cli) {
+            Ok(c) => c,
+            Err(e) => return fail(e),
+        };
+    }
     let history_path = cfg.paths.history_file.clone();
     let sidebar = cfg.ui.sidebar;
     let mouse = cfg.ui.mouse;
@@ -503,7 +591,7 @@ async fn cmd_tui(cli: Cli) -> i32 {
         default_provider: Some(default_provider),
         default_model: Some(default_model),
     };
-    let host = Arc::new(LocalHost::new(runtime.clone()));
+    let host = Arc::new(LocalHost::new(runtime.clone(), cli.config.clone()));
     let options = TuiOptions {
         history_path: Some(history_path),
         sidebar,
@@ -599,9 +687,26 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
                 Err(e) => return fail(e),
             }
         };
+        let mut provider = None;
+        let mut model = cli.model.clone();
+        if let Some(raw) = cli.model.as_deref().filter(|s| s.contains('/')) {
+            let catalog = match client.models().await {
+                Ok(m) => m,
+                Err(e) => return fail(e.to_string()),
+            };
+            let (prefix, name) =
+                split_model_ref(raw, |id| catalog.providers.iter().any(|p| p.id == id));
+            if let Some(id) = prefix {
+                if name.trim().is_empty() {
+                    return fail("empty model ID".into());
+                }
+                provider = Some(id.into());
+                model = Some(name.into());
+            }
+        }
         let create = CreateSessionRequest {
-            provider: cli.provider.clone(),
-            model: cli.model.clone(),
+            provider,
+            model,
             mode,
             ..Default::default()
         };

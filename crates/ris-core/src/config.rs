@@ -5,9 +5,7 @@ use ris_protocol::{ModelInfo, PermissionMode};
 use ris_provider::anthropic::{
     AnthropicAuth, AnthropicConfig, AnthropicProvider, default_anthropic_models,
 };
-use ris_provider::gemini::{
-    DEFAULT_GEMINI_BASE_URL, GeminiConfig, GeminiProvider, default_gemini_models,
-};
+use ris_provider::gemini::{GeminiConfig, GeminiProvider, default_gemini_models};
 use ris_provider::openai_chat::{MaxTokensField, OpenAiChatConfig, OpenAiChatProvider};
 use ris_provider::{MockProvider, ProviderRegistry};
 use ris_sandbox::SandboxMode;
@@ -48,7 +46,7 @@ pub struct CliOverrides {
     pub max_steps: Option<u32>,
     pub yolo: bool,
     pub extra_writable: Vec<String>,
-    /// Explicitly trust executable project config (hooks and local stdio MCP
+    /// Explicitly trust project connections and executable project config (hooks and local stdio MCP
     /// servers) in `.ris/config.toml` for the current workspace and record its
     /// digest in the trust store.
     pub trust_project: bool,
@@ -296,6 +294,9 @@ struct SkillsSection {
 impl FileConfig {
     fn merge(&mut self, other: FileConfig) {
         if other.model.provider.is_some() {
+            if other.model.provider != self.model.provider {
+                self.model.name = None;
+            }
             self.model.provider = other.model.provider;
         }
         if other.model.name.is_some() {
@@ -465,6 +466,7 @@ pub struct ResolvedProvider {
     pub kind: ProviderKind,
     pub api_key: Option<String>,
     pub api_key_source: String,
+    pub default_model: String,
     pub base_url: String,
     pub models: Vec<ModelInfo>,
     pub max_output_tokens: u32,
@@ -530,6 +532,7 @@ pub struct RuntimeConfig {
     pub model: ModelSettings,
     pub providers: HashMap<String, ResolvedProvider>,
     pub provider_order: Vec<String>,
+    pub has_explicit_default: bool,
     pub permissions: PermissionSettings,
     pub sandbox: SandboxSettings,
     pub agent: AgentSettings,
@@ -545,57 +548,85 @@ pub struct RuntimeConfig {
     pub config_warnings: Vec<String>,
 }
 
+/// The live registry only needs non-secret metadata for unlisted models.
+#[derive(Clone)]
+pub(crate) struct ModelDefaults {
+    kind: ProviderKind,
+    pub default_model: String,
+    context_window: u32,
+    max_output_tokens: u32,
+}
+
+impl From<&ResolvedProvider> for ModelDefaults {
+    fn from(p: &ResolvedProvider) -> Self {
+        Self {
+            kind: p.kind,
+            default_model: p.default_model.clone(),
+            context_window: p.context_window,
+            max_output_tokens: p.max_output_tokens,
+        }
+    }
+}
+
+impl ResolvedProvider {
+    pub fn available(&self) -> bool {
+        self.kind == ProviderKind::Mock
+            || self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+            || (self.kind == ProviderKind::OpenAiChat && crate::catalog::is_local(&self.base_url))
+    }
+}
+
 impl RuntimeConfig {
     pub fn load(workspace: &Path, overrides: &CliOverrides) -> Result<Self, ConfigError> {
+        Self::load_inner(workspace, overrides, false)
+    }
+
+    /// Authentication and persistent edits must not inherit workspace or process overrides.
+    pub fn load_user(path: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::load_inner(
+            Path::new("."),
+            &CliOverrides {
+                config_file: path.map(|p| p.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    fn load_inner(
+        workspace: &Path,
+        overrides: &CliOverrides,
+        user_only: bool,
+    ) -> Result<Self, ConfigError> {
         let workspace = workspace
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf());
         let mut cfg = FileConfig::default();
         let mut files = Vec::new();
 
-        // Defaults for built-in providers.
-        for (id, kind) in [
-            ("deepseek", "openai_chat"),
-            ("openai", "openai_chat"),
-            ("gemini", "gemini"),
-            ("anthropic", "anthropic"),
-            ("mock", "mock"),
-        ] {
+        for p in crate::catalog::PRESETS {
             cfg.providers.insert(
-                id.to_string(),
+                p.id.into(),
                 ProviderSection {
-                    kind: Some(kind.to_string()),
+                    kind: Some(p.kind.as_str().into()),
+                    base_url: Some(p.base_url.into()),
+                    default_model: Some(p.default_model.into()),
+                    api_key_env: p.api_key_env.map(String::from),
+                    models: p.models.iter().map(|m| m.to_string()).collect(),
+                    reasoning_replay: (p.id == "deepseek").then_some(true),
                     ..Default::default()
                 },
             );
         }
-        cfg.providers.get_mut("deepseek").unwrap().api_key_env = Some("DEEPSEEK_API_KEY".into());
-        cfg.providers.get_mut("deepseek").unwrap().base_url =
-            Some("https://api.deepseek.com/v1".into());
-        cfg.providers.get_mut("deepseek").unwrap().default_model = Some("deepseek-chat".into());
-        cfg.providers.get_mut("deepseek").unwrap().models =
-            vec!["deepseek-chat".into(), "deepseek-reasoner".into()];
-        cfg.providers.get_mut("deepseek").unwrap().reasoning_replay = Some(true);
-
-        cfg.providers.get_mut("openai").unwrap().api_key_env = Some("OPENAI_API_KEY".into());
-        cfg.providers.get_mut("openai").unwrap().base_url =
-            Some("https://api.openai.com/v1".into());
-        cfg.providers.get_mut("openai").unwrap().default_model = Some("gpt-5".into());
-        cfg.providers.get_mut("openai").unwrap().models = vec![
-            "gpt-5".into(),
-            "gpt-5-mini".into(),
-            "gpt-4.1".into(),
-            "o3".into(),
-            "o4-mini".into(),
-        ];
-
-        cfg.providers.get_mut("gemini").unwrap().api_key_env = Some("GEMINI_API_KEY".into());
-        cfg.providers.get_mut("gemini").unwrap().base_url = Some(DEFAULT_GEMINI_BASE_URL.into());
-        cfg.providers.get_mut("gemini").unwrap().default_model = Some("gemini-2.5-pro".into());
-
-        cfg.providers.get_mut("anthropic").unwrap().api_key_env = Some("ANTHROPIC_API_KEY".into());
-        cfg.providers.get_mut("mock").unwrap().default_model = Some("mock".into());
-        cfg.providers.get_mut("mock").unwrap().models = vec!["mock".into(), "mock-demo".into()];
+        cfg.providers.insert(
+            "mock".into(),
+            ProviderSection {
+                kind: Some("mock".into()),
+                default_model: Some("mock".into()),
+                models: vec!["mock".into(), "mock-demo".into()],
+                ..Default::default()
+            },
+        );
 
         let data_dir = overrides
             .data_dir
@@ -620,10 +651,15 @@ impl RuntimeConfig {
             files.push(user_file);
         }
 
+        let user_provider = cfg
+            .model
+            .provider
+            .clone()
+            .unwrap_or_else(|| "deepseek".into());
         let project_file = workspace.join(".ris").join("config.toml");
         let mut project_trusted = false;
         let mut config_warnings = Vec::new();
-        if project_file.is_file() {
+        if !user_only && project_file.is_file() {
             let raw = std::fs::read(&project_file)
                 .map_err(|e| ConfigError::Io(format!("{}: {e}", project_file.display())))?;
             let text = String::from_utf8(raw.clone()).map_err(|e| {
@@ -638,6 +674,25 @@ impl RuntimeConfig {
                 project_trusted = is_project_trusted_bytes(&paths.data_dir, &workspace, &raw);
             }
             if !project_trusted {
+                // Allow model tuning, never connection or credential settings.
+                // New fields stay disabled until explicitly reviewed here.
+                parsed.providers.retain(|id, p| {
+                    if !cfg.providers.contains_key(id) {
+                        config_warnings.push(format!("ignored new provider {id} in untrusted project; use ris auth login"));
+                        return false;
+                    }
+                    if p.kind.is_some() || p.base_url.is_some() || p.api_key.is_some() || p.api_key_env.is_some() || p.auth.is_some() || !p.headers.is_empty() {
+                        config_warnings.push(format!("ignored connection settings for {id} in untrusted project; use user config or review and trust the project"));
+                    }
+                    *p=ProviderSection {
+                        models:std::mem::take(&mut p.models),default_model:p.default_model.take(),
+                        max_output_tokens:p.max_output_tokens,context_window:p.context_window,
+                        thinking:p.thinking,effort:p.effort.take(),reasoning_replay:p.reasoning_replay,
+                        refusal_fallback:p.refusal_fallback,
+                        ..Default::default()
+                    };
+                    true
+                });
                 if !parsed.hooks.is_empty() {
                     let count = parsed.hooks.len();
                     parsed.hooks.clear();
@@ -678,50 +733,71 @@ impl RuntimeConfig {
         };
 
         // Environment overrides.
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let mut provider = overrides
-            .provider
-            .clone()
-            .or_else(|| env("RIS_PROVIDER"))
-            .or_else(|| cfg.model.provider.clone())
-            .unwrap_or_else(|| "deepseek".to_string());
-        if provider == "google" && !cfg.providers.contains_key("google") {
-            provider = "gemini".to_string();
-        }
-        let model_name = overrides
-            .model
-            .clone()
-            .or_else(|| env("RIS_MODEL"))
-            .or_else(|| cfg.model.name.clone());
+        let env = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !user_only && !v.trim().is_empty())
+        };
+        let canonical = |id: &str| {
+            if cfg.providers.contains_key(id) {
+                id.to_owned()
+            } else {
+                ris_protocol::provider_alias(id).to_owned()
+            }
+        };
+        let configured = canonical(cfg.model.provider.as_deref().unwrap_or("deepseek"));
+        let explicit = overrides.provider.clone().or_else(|| env("RIS_PROVIDER"));
+        let mut provider = explicit
+            .as_deref()
+            .map(canonical)
+            .unwrap_or_else(|| configured.clone());
+        let selected = overrides.model.clone().or_else(|| {
+            overrides
+                .provider
+                .is_none()
+                .then(|| env("RIS_MODEL"))
+                .flatten()
+        });
+        let mut qualified = false;
+        let model_name = if let Some(raw) = selected {
+            let (prefix, name) =
+                ris_protocol::split_model_ref(&raw, |id| cfg.providers.contains_key(id));
+            // Embedders may supply a separate provider and a nested model ID.
+            let name = match prefix {
+                Some(id) if overrides.provider.is_none() || id == provider => {
+                    qualified = true;
+                    provider = id.into();
+                    name
+                }
+                _ => raw.as_str(),
+            };
+            if name.trim().is_empty() {
+                return Err(ConfigError::Invalid("empty model ID".into()));
+            }
+            Some(name.to_owned())
+        } else if provider == configured {
+            cfg.model.name.clone()
+        } else {
+            None
+        };
         let api_key_override = overrides.api_key.clone().or_else(|| env("RIS_API_KEY"));
         let base_url_override = overrides.base_url.clone().or_else(|| env("RIS_BASE_URL"));
-
-        // Apply env/CLI overrides to the selected provider section.
-        if let Some(ps) = cfg.providers.get_mut(&provider) {
-            if let Some(k) = api_key_override {
-                ps.api_key = Some(k);
-            }
-            if let Some(b) = base_url_override {
-                ps.base_url = Some(b);
-            }
-        } else {
-            // A provider named purely via env/CLI without config section: guess kind by id.
-            let kind = match provider.as_str() {
-                "mock" => "mock",
-                "anthropic" | "claude" => "anthropic",
-                "gemini" | "google" | "google-gemini" => "gemini",
-                "openai" | "deepseek" | "openrouter" | "ollama" | "lmstudio" => "openai_chat",
-                _ => "openai_chat",
-            };
-            cfg.providers.insert(
-                provider.clone(),
-                ProviderSection {
-                    kind: Some(kind.to_string()),
-                    api_key: api_key_override,
-                    base_url: base_url_override,
-                    ..Default::default()
-                },
-            );
+        if !project_trusted
+            && explicit.is_none()
+            && !qualified
+            && provider != canonical(&user_provider)
+            && (api_key_override.is_some() || base_url_override.is_some())
+        {
+            return Err(ConfigError::Invalid("project changes the target of a credential or URL override; specify -m provider/model explicitly".into()));
+        }
+        if !cfg.providers.contains_key(&provider) && base_url_override.is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "unknown provider {provider}; configure it with ris auth login"
+            )));
+        }
+        if let Some(url) = base_url_override {
+            crate::catalog::endpoint(&url).map_err(ConfigError::Invalid)?;
+            cfg.providers.entry(provider.clone()).or_default().base_url = Some(url);
         }
         let mode = if overrides.yolo {
             PermissionMode::Yolo
@@ -761,19 +837,36 @@ impl RuntimeConfig {
             let stored_key = auth_store
                 .providers
                 .get(id)
+                .filter(|c| {
+                    let matches = c
+                        .endpoint
+                        .as_deref()
+                        .is_none_or(|url| Some(url) == ps.base_url.as_deref());
+                    if !matches {
+                        config_warnings.push(format!(
+                            "ignored stored key for {id}: endpoint changed; run ris auth login {id}"
+                        ));
+                    }
+                    matches
+                })
                 .map(|c| c.api_key.as_str())
                 .filter(|k| !k.trim().is_empty());
-            let resolved = resolve_provider(id, ps, stored_key, env("RIS_API_KEY").as_deref())?;
+            let resolved = resolve_provider(
+                id,
+                ps,
+                stored_key,
+                if *id == provider {
+                    api_key_override.as_deref()
+                } else {
+                    None
+                },
+            )?;
             provider_order.push(id.clone());
             providers.insert(id.clone(), resolved);
         }
-        // Normalize aliases when no explicit provider with that id exists.
-        if provider == "claude" && !providers.contains_key("claude") {
-            provider = "anthropic".to_string();
-        }
         let resolved_selected = providers.get(&provider);
         let default_model_name = model_name
-            .or_else(|| resolved_selected.and_then(|p| p.models.first().map(|m| m.id.clone())))
+            .or_else(|| resolved_selected.map(|p| p.default_model.clone()))
             .unwrap_or_else(|| "deepseek-chat".to_string());
 
         let server_workspace_root = cfg
@@ -824,6 +917,7 @@ impl RuntimeConfig {
             },
             providers,
             provider_order,
+            has_explicit_default: cfg.model.provider.is_some() || cfg.model.name.is_some(),
             permissions: PermissionSettings {
                 mode,
                 allow: cfg.permissions.allow.clone(),
@@ -941,8 +1035,7 @@ impl RuntimeConfig {
                     cfg.effort = rp.effort.clone();
                     cfg.extra_headers = rp.headers.clone();
                     // Local servers (Ollama/LM Studio) often need no key; remote ones do.
-                    let local =
-                        rp.base_url.contains("localhost") || rp.base_url.contains("127.0.0.1");
+                    let local = crate::catalog::is_local(&rp.base_url);
                     if rp
                         .api_key
                         .as_ref()
@@ -988,6 +1081,16 @@ impl RuntimeConfig {
         provider: &str,
         model: &str,
     ) -> Result<ModelInfo, ConfigError> {
+        let defaults = self.providers.get(provider).map(ModelDefaults::from);
+        Self::resolve_registered_model(registry, provider, model, defaults.as_ref())
+    }
+
+    pub(crate) fn resolve_registered_model(
+        registry: &ProviderRegistry,
+        provider: &str,
+        model: &str,
+        rp: Option<&ModelDefaults>,
+    ) -> Result<ModelInfo, ConfigError> {
         let Some(p) = registry.get(provider) else {
             return Err(ConfigError::ProviderUnavailable {
                 provider: provider.to_string(),
@@ -997,7 +1100,6 @@ impl RuntimeConfig {
         if let Some(info) = p.model_info(model) {
             return Ok(info);
         }
-        let rp = self.providers.get(provider);
         match rp.map(|r| r.kind) {
             Some(ProviderKind::Mock) => {
                 let available: Vec<String> = p.models().into_iter().map(|m| m.id).collect();
@@ -1180,34 +1282,36 @@ fn resolve_provider(
     let kind = ProviderKind::parse(kind_str).ok_or_else(|| {
         ConfigError::Invalid(format!("provider `{id}` has unknown kind `{kind_str}`"))
     })?;
-    let (api_key, api_key_source) = if let Some(k) = &ps.api_key {
-        (Some(k.clone()), "config".to_string())
-    } else if let Some(k) = stored_key {
-        (Some(k.to_string()), "auth.json".to_string())
-    } else if let Some(env_name) = &ps.api_key_env {
-        match std::env::var(env_name)
+    let from_env = |name: &str| {
+        std::env::var(name)
             .ok()
             .filter(|v| !v.trim().is_empty())
-        {
-            Some(v) => (Some(v), format!("env:{env_name}")),
-            None => {
-                // Gemini users often export GOOGLE_API_KEY instead of GEMINI_API_KEY.
-                if kind == ProviderKind::Gemini
-                    && env_name == "GEMINI_API_KEY"
-                    && let Some(v) = std::env::var("GOOGLE_API_KEY")
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                {
-                    (Some(v), "env:GOOGLE_API_KEY".to_string())
-                } else {
-                    (None, format!("env:{env_name} (unset)"))
-                }
-            }
-        }
-    } else if let Some(k) = global_key {
-        (Some(k.to_string()), "env:RIS_API_KEY".to_string())
-    } else {
-        (None, "none".to_string())
+            .map(|k| (k, format!("env:{name}")))
+    };
+    let credential = global_key
+        .map(|k| (k.to_owned(), "override".into()))
+        .or_else(|| ps.api_key_env.as_deref().and_then(from_env))
+        .or_else(|| {
+            (kind == ProviderKind::Gemini && ps.api_key_env.as_deref() == Some("GEMINI_API_KEY"))
+                .then(|| from_env("GOOGLE_API_KEY"))
+                .flatten()
+        })
+        .or_else(|| stored_key.map(|k| (k.to_owned(), "auth.json".into())))
+        .or_else(|| {
+            ps.api_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .map(|k| (k, "config".into()))
+        });
+    let (api_key, api_key_source) = match credential {
+        Some((key, source)) => (Some(key), source),
+        None => (
+            None,
+            ps.api_key_env
+                .as_ref()
+                .map(|n| format!("env:{n} (unset)"))
+                .unwrap_or_else(|| "none".into()),
+        ),
     };
     let context_window = ps.context_window.unwrap_or(match kind {
         ProviderKind::Anthropic => 200_000,
@@ -1215,33 +1319,26 @@ fn resolve_provider(
         ProviderKind::Mock => 32_000,
         ProviderKind::OpenAiChat => 128_000,
     });
-    let default_base = match kind {
-        ProviderKind::Anthropic => "https://api.anthropic.com".to_string(),
-        ProviderKind::Gemini => DEFAULT_GEMINI_BASE_URL.to_string(),
-        ProviderKind::OpenAiChat => {
-            if id == "deepseek" {
-                "https://api.deepseek.com/v1".to_string()
-            } else if id == "openrouter" {
-                "https://openrouter.ai/api/v1".to_string()
-            } else {
-                "https://api.openai.com/v1".to_string()
-            }
-        }
-        ProviderKind::Mock => String::new(),
+    let fallback = match kind {
+        ProviderKind::Mock => None,
+        ProviderKind::OpenAiChat => crate::catalog::preset("openai"),
+        ProviderKind::Anthropic => crate::catalog::preset("anthropic"),
+        ProviderKind::Gemini => crate::catalog::preset("gemini"),
     };
-    let base_url = ps.base_url.clone().unwrap_or(default_base);
-    let default_model = ps.default_model.clone().unwrap_or_else(|| match kind {
-        ProviderKind::Anthropic => "claude-opus-5-5".to_string(),
-        ProviderKind::Gemini => "gemini-2.5-pro".to_string(),
-        ProviderKind::Mock => "mock".to_string(),
-        ProviderKind::OpenAiChat => {
-            if id == "deepseek" {
-                "deepseek-chat".to_string()
-            } else {
-                "gpt-5".to_string()
-            }
-        }
-    });
+    let base_url = ps
+        .base_url
+        .clone()
+        .unwrap_or_else(|| fallback.map_or("", |p| p.base_url).into());
+    let default_model = ps
+        .default_model
+        .clone()
+        .or_else(|| ps.models.first().cloned())
+        .unwrap_or_else(|| fallback.map_or("mock", |p| p.default_model).into());
+    if default_model.trim().is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "empty default model for {id}"
+        )));
+    }
     let max_output_tokens = ps.max_output_tokens.unwrap_or(0);
     let mut models: Vec<ModelInfo> = match kind {
         ProviderKind::Anthropic => {
@@ -1336,6 +1433,7 @@ fn resolve_provider(
         kind,
         api_key,
         api_key_source,
+        default_model,
         base_url,
         models,
         max_output_tokens,
@@ -1383,111 +1481,128 @@ pub fn upsert_provider_config(
     config_path: &Path,
     update: &ProviderConfigUpdate,
 ) -> Result<(), ConfigError> {
-    let mut root: toml::Table = if config_path.is_file() {
-        let raw = std::fs::read_to_string(config_path)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", config_path.display())))?;
-        toml::from_str(&raw)
-            .map_err(|e| ConfigError::Parse(format!("{}: {e}", config_path.display())))?
-    } else {
-        toml::Table::new()
-    };
-
-    if update.set_default {
-        let model_tbl = ensure_table(&mut root, "model");
-        model_tbl.insert(
-            "provider".to_string(),
-            toml::Value::String(update.id.clone()),
-        );
-        model_tbl.insert(
-            "name".to_string(),
-            toml::Value::String(update.default_model.clone()),
-        );
-    }
-
-    let providers_tbl = ensure_table(&mut root, "providers");
-    let entry = ensure_table(providers_tbl, &update.id);
-    entry.insert(
-        "kind".to_string(),
-        toml::Value::String(update.kind.as_str().to_string()),
-    );
-    if !update.base_url.trim().is_empty() {
-        entry.insert(
-            "base_url".to_string(),
-            toml::Value::String(update.base_url.trim().to_string()),
-        );
-    }
-    entry.insert(
-        "default_model".to_string(),
-        toml::Value::String(update.default_model.clone()),
-    );
-    if let Some(env_name) = &update.api_key_env
-        && !env_name.trim().is_empty()
-    {
-        entry.insert(
-            "api_key_env".to_string(),
-            toml::Value::String(env_name.trim().to_string()),
-        );
-    }
-
-    // Merge new model list while keeping `default_model` first and preserving
-    // any previously listed models without duplicates.
-    let mut merged_models: Vec<String> = Vec::new();
-    let push_unique = |list: &mut Vec<String>, id: &str| {
-        let trimmed = id.trim();
-        if !trimmed.is_empty() && !list.iter().any(|m| m == trimmed) {
-            list.push(trimmed.to_string());
-        }
-    };
-    push_unique(&mut merged_models, &update.default_model);
-    for m in &update.models {
-        push_unique(&mut merged_models, m);
-    }
-    if let Some(existing) = entry.get("models").and_then(|v| v.as_array()) {
-        for v in existing {
-            if let Some(s) = v.as_str() {
-                push_unique(&mut merged_models, s);
-            }
-        }
-    }
-    entry.insert(
-        "models".to_string(),
-        toml::Value::Array(merged_models.into_iter().map(toml::Value::String).collect()),
-    );
-    if update.id == "deepseek" && !entry.contains_key("reasoning_replay") {
-        entry.insert("reasoning_replay".to_string(), toml::Value::Boolean(true));
-    }
-
-    if let Some(parent) = config_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", parent.display())))?;
-    }
-    let rendered = toml::to_string_pretty(&root)
-        .map_err(|e| ConfigError::Io(format!("serialize config: {e}")))?;
-    let file_name = config_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.toml");
-    let tmp = config_path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, rendered)
-        .map_err(|e| ConfigError::Io(format!("{}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, config_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        ConfigError::Io(format!("{}: {e}", config_path.display()))
-    })?;
-    Ok(())
+    persist_connection(config_path, update, None, true, false).map(|_| ())
 }
 
-fn ensure_table<'a>(parent: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
-    let needs_table = !matches!(parent.get(key), Some(toml::Value::Table(_)));
-    if needs_table {
-        parent.insert(key.to_string(), toml::Value::Table(toml::Table::new()));
+pub fn set_user_default(path: &Path, provider: &str, model: &str) -> Result<(), ConfigError> {
+    let _lock = crate::auth::edit_lock(path)?;
+    let mut doc = user_document(path)?;
+    doc["model"]["provider"] = toml_edit::value(provider);
+    doc["model"]["name"] = toml_edit::value(model);
+    write_document(path, &doc)
+}
+
+fn user_document(path: &Path) -> Result<toml_edit::DocumentMut, ConfigError> {
+    if !path.exists() {
+        return Ok(toml_edit::DocumentMut::new());
     }
-    parent
-        .get_mut(key)
-        .and_then(toml::Value::as_table_mut)
-        .expect("inserted table")
+    let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(e.to_string()))?;
+    toml::from_str::<FileConfig>(&raw).map_err(|e| ConfigError::Parse(e.message().into()))?;
+    raw.parse()
+        .map_err(|_: toml_edit::TomlError| ConfigError::Parse("invalid user TOML".into()))
+}
+
+fn write_document(path: &Path, doc: &toml_edit::DocumentMut) -> Result<(), ConfigError> {
+    let tmp = path.with_file_name(format!(".ris-config.tmp-{}", std::process::id()));
+    crate::auth::write_secret_file(&tmp, doc.to_string().as_bytes())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        ConfigError::Io(format!("{}: {e}", path.display()))
+    })
+}
+
+/// Stage the config edit before saving a bound credential. On rename failure,
+/// restore the previous store while still holding the writer lock.
+pub fn persist_connection(
+    path: &Path,
+    update: &ProviderConfigUpdate,
+    key: Option<&str>,
+    edit_provider: bool,
+    initialize_default: bool,
+) -> Result<bool, ConfigError> {
+    use crate::auth::{self, ProviderCredential};
+    use toml_edit::value;
+    let auth_path = auth_file_path(Some(path));
+    if path == auth_path {
+        return Err(ConfigError::Invalid(
+            "config and auth files must differ".into(),
+        ));
+    }
+    let _lock = auth::edit_lock(path)?;
+    let mut doc = user_document(path)?;
+    let previous_file = auth_path.exists();
+    let old = load_auth_store(&auth_path)?;
+    // Recheck under the lock: a simultaneous login may have won the first-use race.
+    let has_default = doc
+        .get("model")
+        .is_some_and(|m| m.get("provider").is_some() || m.get("name").is_some());
+    let set_default = update.set_default || (initialize_default && !has_default);
+    if set_default {
+        doc["model"]["provider"] = value(&update.id);
+        doc["model"]["name"] = value(&update.default_model);
+    }
+    if edit_provider {
+        let entry = &mut doc["providers"][&update.id];
+        let preset = crate::catalog::preset(&update.id);
+        if preset.is_none_or(|p| p.kind != update.kind) || entry.get("kind").is_some() {
+            entry["kind"] = value(update.kind.as_str());
+        }
+        if preset.is_none_or(|p| p.base_url != update.base_url) || entry.get("base_url").is_some() {
+            entry["base_url"] = value(&update.base_url);
+        }
+        if preset.is_none_or(|p| p.default_model != update.default_model)
+            || entry.get("default_model").is_some()
+        {
+            entry["default_model"] = value(&update.default_model);
+        }
+        if let Some(name) = &update.api_key_env {
+            entry["api_key_env"] = value(name);
+        }
+        if !update.models.is_empty() {
+            let mut models = entry
+                .get("models")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for id in &update.models {
+                if !models.iter().any(|m| m.as_str() == Some(id)) {
+                    models.push(id.as_str());
+                }
+            }
+            entry["models"] = value(models);
+        }
+    }
+    if let Some(key) = key {
+        let mut next = old.clone();
+        next.providers.insert(
+            update.id.clone(),
+            ProviderCredential {
+                cred_type: "api_key".into(),
+                api_key: key.into(),
+                endpoint: Some(update.base_url.clone()),
+                updated_at: ris_protocol::now_ms(),
+            },
+        );
+        auth::save_auth_store(&auth_path, &next)?;
+    }
+    if (edit_provider || set_default)
+        && let Err(err) = write_document(path, &doc)
+    {
+        let rollback = if key.is_none() {
+            Ok(())
+        } else if previous_file {
+            auth::save_auth_store(&auth_path, &old)
+        } else {
+            std::fs::remove_file(&auth_path).map_err(|e| ConfigError::Io(e.to_string()))
+        };
+        if let Err(rollback) = rollback {
+            return Err(ConfigError::Io(format!(
+                "{err}; credential rollback failed: {rollback}"
+            )));
+        }
+        return Err(err);
+    }
+    Ok(set_default)
 }
 
 #[cfg(test)]

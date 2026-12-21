@@ -3,7 +3,8 @@
 //! `TuiAction`s and executed by the run loop.
 
 use crate::command::{
-    COMMANDS, SlashCommand, filter_commands, find_command, parse_slash, search_commands,
+    COMMANDS, SlashCommand, canonical_command, filter_commands, find_command, parse_slash,
+    search_commands,
 };
 use crate::host::{ActionResult, TuiAction};
 use crate::text::format_tokens;
@@ -175,14 +176,6 @@ impl ModelChoice {
 }
 
 #[derive(Clone, Debug)]
-pub struct ProviderChoice {
-    pub id: String,
-    pub kind: String,
-    pub default_model: String,
-    pub model_count: usize,
-}
-
-#[derive(Clone, Debug)]
 pub struct RewindChoice {
     pub entry_id: EntryId,
     pub label: String,
@@ -247,7 +240,6 @@ pub enum Overlay {
     Question(QuestionModal),
     Palette(PaletteState),
     Sessions(PickerState<SessionSummary>),
-    Providers(PickerState<ProviderChoice>),
     Models(PickerState<ModelChoice>),
     Modes(PickerState<PermissionMode>),
     Rewind(PickerState<RewindChoice>),
@@ -319,6 +311,8 @@ pub struct App {
     /// Set when the next frame should render immediately (keys/modals).
     pub immediate: bool,
     pub should_quit: bool,
+    pub connect_request: Option<String>,
+    pub manages_providers: bool,
     pub last_ctrl_c: Option<Instant>,
     pub pending_submit_text: Option<String>,
     pub slash_selected: usize,
@@ -374,6 +368,8 @@ impl App {
             dirty: true,
             immediate: true,
             should_quit: false,
+            connect_request: None,
+            manages_providers: true,
             last_ctrl_c: None,
             pending_submit_text: None,
             slash_selected: 0,
@@ -494,7 +490,19 @@ impl App {
         if body.chars().any(|c| c.is_whitespace()) {
             return Vec::new();
         }
-        filter_commands(body)
+        self.visible_commands(filter_commands(body))
+    }
+
+    fn visible_commands(
+        &self,
+        mut commands: Vec<&'static SlashCommand>,
+    ) -> Vec<&'static SlashCommand> {
+        commands.retain(|c| self.manages_providers || c.name != "connect");
+        commands
+    }
+
+    pub(crate) fn palette_commands(&self, query: &str) -> Vec<&'static SlashCommand> {
+        self.visible_commands(search_commands(query))
     }
 
     pub fn slash_selected_command(&self) -> Option<&'static SlashCommand> {
@@ -584,7 +592,7 @@ impl App {
         }
         match key.code {
             KeyCode::F(1) => {
-                self.overlay = Some(Overlay::Info(help_modal()));
+                self.overlay = Some(Overlay::Info(topic_help("", self.manages_providers)));
                 return;
             }
             KeyCode::Char('p') | KeyCode::Char('P') if ctrl => {
@@ -686,7 +694,7 @@ impl App {
                 return;
             }
             KeyCode::Tab => {
-                if self.running {
+                if self.running && !self.input.text.trim_start().starts_with('/') {
                     self.handle_enter(true);
                 } else if let Some(cmd) = self.slash_selected_command() {
                     let completion = if cmd.args.is_empty() {
@@ -773,7 +781,7 @@ impl App {
             return;
         }
         let session_id = self.session_id();
-        if queue {
+        if queue && !self.input.text.trim_start().starts_with('/') {
             if !self.running {
                 return;
             }
@@ -803,7 +811,7 @@ impl App {
                 (cmd.name.to_string(), String::new())
             } else {
                 match parse_slash(&trimmed) {
-                    Some((n, a)) => (n.to_string(), a.to_string()),
+                    Some((n, a)) => (n.to_ascii_lowercase(), a.to_string()),
                     None => {
                         self.toast(NoticeLevel::Error, "Empty command");
                         return;
@@ -823,8 +831,10 @@ impl App {
                 format!("/{name} {args}")
             };
             self.input.clear();
-            self.input.push_history(&full, MAX_HISTORY);
-            self.write_history_line(&full);
+            if canonical_command(&name) != "connect" {
+                self.input.push_history(&full, MAX_HISTORY);
+                self.write_history_line(&full);
+            }
             self.run_command(&name, &args);
             return;
         }
@@ -873,8 +883,15 @@ impl App {
 
     pub fn run_command(&mut self, name: &str, args: &str) {
         let session_id = self.session_id();
+        if let Some(cmd) = find_command(name)
+            && cmd.args.is_empty()
+            && !args.trim().is_empty()
+        {
+            self.toast(NoticeLevel::Error, format!("Usage: {}", cmd.usage()));
+            return;
+        }
         match name {
-            "help" => self.overlay = Some(Overlay::Info(help_modal())),
+            "help" => self.overlay = Some(Overlay::Info(topic_help(args, self.manages_providers))),
             "new" => {
                 self.emit(TuiAction::CreateSession);
             }
@@ -903,95 +920,40 @@ impl App {
                 )));
                 self.emit(TuiAction::ListSessions);
             }
-            "providers" | "provider" => {
-                let trimmed = args.trim();
-                if trimmed.is_empty() {
-                    let items = provider_picker_items(&self.providers);
-                    let mut picker = PickerState::new(
-                        "Providers",
-                        items,
-                        "No providers configured (run `ris login`)",
+            "connect" | "login" if !self.manages_providers => self.toast(
+                NoticeLevel::Info,
+                "Connections are managed on the server. Use /model.",
+            ),
+            "connect" | "login" => {
+                if args.split_whitespace().count() > 1
+                    || args
+                        .chars()
+                        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+                {
+                    self.toast(
+                        NoticeLevel::Error,
+                        "Use /connect [provider]. Enter keys only in the secure prompt.",
                     );
-                    if let Some(idx) = picker
-                        .items
-                        .iter()
-                        .position(|(_, p)| p.id == self.session.meta.provider)
-                    {
-                        picker.selected = idx;
-                    }
-                    self.overlay = Some(Overlay::Providers(picker));
-                    self.emit(TuiAction::ListModels);
+                } else if self.running {
+                    self.toast(
+                        NoticeLevel::Warn,
+                        "Wait for the current turn before connecting.",
+                    );
                 } else {
-                    let mut parts = trimmed.split_whitespace();
-                    let first = parts.next().unwrap_or("");
-                    let rest_model = parts.next();
-                    let (raw_prov, explicit_model) = if let Some((p, m)) = first.split_once('/') {
-                        (p, Some(m))
-                    } else {
-                        (first, rest_model)
-                    };
-                    let prov_entry = self.find_provider(raw_prov).cloned();
-                    match prov_entry {
-                        Some(p) => {
-                            let model = explicit_model
-                                .filter(|m| !m.is_empty())
-                                .map(String::from)
-                                .or_else(|| p.models.first().map(|m| m.id.clone()));
-                            match model {
-                                Some(model_id) => {
-                                    self.emit(TuiAction::SetModel {
-                                        session_id,
-                                        provider: p.id.clone(),
-                                        model: model_id.clone(),
-                                    });
-                                    self.toast(
-                                        NoticeLevel::Info,
-                                        format!("Switching to {}/{model_id}", p.id),
-                                    );
-                                }
-                                None => self.toast(
-                                    NoticeLevel::Error,
-                                    format!(
-                                        "Provider `{}` has no default model. Use `/provider {} <model>`.",
-                                        p.id, p.id
-                                    ),
-                                ),
-                            }
-                        }
-                        None => {
-                            let avail: Vec<&str> =
-                                self.providers.iter().map(|p| p.id.as_str()).collect();
-                            let suffix = if avail.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" (available: {})", avail.join(", "))
-                            };
-                            self.toast(
-                                NoticeLevel::Error,
-                                format!("Unknown provider `{raw_prov}`{suffix}. Use /provider to pick one."),
-                            );
-                        }
-                    }
+                    self.connect_request = Some(args.to_owned());
                 }
             }
-            "models" | "model" => {
+            "model" | "models" | "provider" | "providers" => {
                 if args.trim().is_empty() {
-                    let items: Vec<(String, ModelChoice)> = self
-                        .models
-                        .iter()
-                        .map(|m| {
-                            (
-                                format!(
-                                    "{} {} {}k",
-                                    m.label(),
-                                    m.model.display_name.as_deref().unwrap_or(""),
-                                    m.model.context_window / 1000
-                                ),
-                                m.clone(),
-                            )
-                        })
-                        .collect();
-                    let mut picker = PickerState::new("Models", items, "No models configured");
+                    let mut picker = PickerState::new(
+                        "Models",
+                        model_items(&self.models),
+                        if self.manages_providers {
+                            "Use /connect to add a provider"
+                        } else {
+                            "No models on this server"
+                        },
+                    );
                     if let Some(idx) = picker.items.iter().position(|(_, m)| {
                         m.provider == self.session.meta.provider
                             && m.model.id == self.session.meta.model
@@ -1001,70 +963,19 @@ impl App {
                     self.overlay = Some(Overlay::Models(picker));
                     self.emit(TuiAction::ListModels);
                 } else {
-                    let wanted = args.trim();
-                    let found = self
-                        .models
-                        .iter()
-                        .find(|m| m.label() == wanted)
-                        .or_else(|| {
-                            self.models.iter().find(|m| {
-                                m.provider == self.session.meta.provider && m.model.id == wanted
-                            })
-                        })
-                        .or_else(|| self.models.iter().find(|m| m.model.id == wanted))
-                        .cloned();
-                    match found {
-                        Some(choice) => {
-                            self.emit(TuiAction::SetModel {
-                                session_id,
-                                provider: choice.provider.clone(),
-                                model: choice.model.id.clone(),
-                            });
+                    match self.model_target(name, args.trim()) {
+                        Ok((provider, model)) => {
                             self.toast(
                                 NoticeLevel::Info,
-                                format!("Switching to {}", choice.label()),
+                                format!("Switching to {provider}/{model}"),
                             );
+                            self.emit(TuiAction::SetModel {
+                                session_id,
+                                provider,
+                                model,
+                            });
                         }
-                        None => {
-                            // Allow custom model IDs for configured network providers
-                            // (`/model <provider>/<model>` or `/model <custom-id>`).
-                            if let Some((raw_p, raw_m)) = wanted.split_once('/')
-                                && !raw_m.trim().is_empty()
-                                && let Some(p) = self.find_provider(raw_p).cloned()
-                                && p.kind != "mock"
-                            {
-                                let model_id = raw_m.trim().to_string();
-                                self.emit(TuiAction::SetModel {
-                                    session_id,
-                                    provider: p.id.clone(),
-                                    model: model_id.clone(),
-                                });
-                                self.toast(
-                                    NoticeLevel::Info,
-                                    format!("Switching to {}/{model_id}", p.id),
-                                );
-                            } else if !wanted.contains('/')
-                                && let Some(cur) =
-                                    self.find_provider(&self.session.meta.provider).cloned()
-                                && cur.kind != "mock"
-                            {
-                                let model_id = wanted.to_string();
-                                self.emit(TuiAction::SetModel {
-                                    session_id,
-                                    provider: cur.id.clone(),
-                                    model: model_id.clone(),
-                                });
-                                self.toast(
-                                    NoticeLevel::Info,
-                                    format!("Switching to {}/{model_id}", cur.id),
-                                );
-                            } else {
-                                self.toast(
-                                    NoticeLevel::Error,
-                                    format!("Unknown model `{wanted}`. Use /model to pick one."),
-                                );
-                            }
-                        }
+                        Err(e) => self.toast(NoticeLevel::Error, e),
                     }
                 }
             }
@@ -1178,6 +1089,14 @@ impl App {
                         m.id
                     ),
                     format!("Model: {}/{}", m.provider, m.model),
+                    format!(
+                        "Provider: {}",
+                        self.providers
+                            .iter()
+                            .find(|p| p.id == m.provider)
+                            .map(|p| format!("{} · configured", p.kind))
+                            .unwrap_or_else(|| "unavailable".into())
+                    ),
                     format!(
                         "Mode: {} — {}",
                         Theme::mode_label(m.mode),
@@ -1408,7 +1327,7 @@ impl App {
                     KeyCode::Esc => open = false,
                     KeyCode::Up => p.selected = p.selected.saturating_sub(1),
                     KeyCode::Down => {
-                        let n = search_commands(&p.query).len();
+                        let n = self.palette_commands(&p.query).len();
                         if p.selected + 1 < n {
                             p.selected += 1;
                         }
@@ -1422,7 +1341,7 @@ impl App {
                         p.selected = 0;
                     }
                     KeyCode::Enter => {
-                        let results = search_commands(&p.query);
+                        let results = self.palette_commands(&p.query);
                         if let Some(cmd) =
                             results.get(p.selected.min(results.len().saturating_sub(1)))
                         {
@@ -1456,27 +1375,21 @@ impl App {
                     self.overlay = Some(Overlay::Sessions(p))
                 }
             },
-            Overlay::Providers(mut p) => match list_nav(&mut p, key) {
-                ListNav::Cancel => {}
-                ListNav::Enter => {
-                    if let Some(choice) = p.current().cloned() {
-                        if !choice.default_model.is_empty() {
-                            self.emit(TuiAction::SetModel {
-                                session_id: self.session_id(),
-                                provider: choice.id.clone(),
-                                model: choice.default_model.clone(),
-                            });
-                            self.toast(
-                                NoticeLevel::Info,
-                                format!("Switching to {}/{}", choice.id, choice.default_model),
-                            );
-                        }
-                    } else {
-                        self.overlay = Some(Overlay::Providers(p));
-                    }
+            Overlay::Models(p)
+                if self.manages_providers && ctrl && key.code == KeyCode::Char('d') =>
+            {
+                if let Some(m) = p.current() {
+                    self.emit(TuiAction::SaveDefault {
+                        provider: m.provider.clone(),
+                        model: m.model.id.clone(),
+                    });
                 }
-                _ => self.overlay = Some(Overlay::Providers(p)),
-            },
+            }
+            Overlay::Models(_)
+                if self.manages_providers && ctrl && key.code == KeyCode::Char('n') =>
+            {
+                self.run_command("connect", "")
+            }
             Overlay::Models(mut p) => match list_nav(&mut p, key) {
                 ListNav::Cancel => {}
                 ListNav::Enter => {
@@ -1569,6 +1482,8 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => {
                         modal.scroll = modal.scroll.saturating_add(1)
                     }
+                    KeyCode::Home => modal.scroll = 0,
+                    KeyCode::End => modal.scroll = usize::MAX,
                     KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(10),
                     KeyCode::PageDown => modal.scroll = modal.scroll.saturating_add(10),
                     _ => {}
@@ -1594,11 +1509,6 @@ impl App {
                 return;
             }
             Some(Overlay::Sessions(p)) => {
-                p.query.push_str(&preview_text(text, 200));
-                p.refilter();
-                return;
-            }
-            Some(Overlay::Providers(p)) => {
                 p.query.push_str(&preview_text(text, 200));
                 p.refilter();
                 return;
@@ -1999,29 +1909,24 @@ impl App {
                 Ok(resp) => {
                     self.models = flatten_models(&resp);
                     self.providers = resp.providers;
-                    if let Some(Overlay::Providers(p)) = &mut self.overlay {
-                        p.set_items(provider_picker_items(&self.providers));
-                    }
                     if let Some(Overlay::Models(p)) = &mut self.overlay {
-                        let items: Vec<(String, ModelChoice)> = self
-                            .models
-                            .iter()
-                            .map(|m| {
-                                (
-                                    format!(
-                                        "{} {} {}k",
-                                        m.label(),
-                                        m.model.display_name.as_deref().unwrap_or(""),
-                                        m.model.context_window / 1000
-                                    ),
-                                    m.clone(),
-                                )
-                            })
-                            .collect();
-                        p.set_items(items);
+                        let current = p.current().map(ModelChoice::label);
+                        p.set_items(model_items(&self.models));
+                        if let Some(label) = current
+                            && let Some(idx) = p
+                                .filtered
+                                .iter()
+                                .position(|i| p.items[*i].1.label() == label)
+                        {
+                            p.selected = idx;
+                        }
                     }
                 }
                 Err(e) => self.toast(NoticeLevel::Error, format!("Could not list models: {e}")),
+            },
+            ActionResult::SavedDefault(result) => match result {
+                Ok(()) => self.toast(NoticeLevel::Info, "Default saved for future launches"),
+                Err(e) => self.toast(NoticeLevel::Error, e),
             },
             ActionResult::Unit(label, res) => {
                 if let Err(e) = res {
@@ -2033,16 +1938,59 @@ impl App {
         self.dirty = true;
     }
 
-    fn find_provider(&self, raw: &str) -> Option<&ProviderModels> {
-        let trimmed = raw.trim();
-        let norm = match trimmed.to_ascii_lowercase().as_str() {
-            "google" | "google-gemini" | "google_gemini" => "gemini",
-            "claude" => "anthropic",
-            _ => trimmed,
+    fn model_target(&self, command: &str, raw: &str) -> Result<(String, String), String> {
+        let find = |id: &str| {
+            self.providers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(id))
         };
-        self.providers
-            .iter()
-            .find(|p| p.id.eq_ignore_ascii_case(trimmed) || p.id.eq_ignore_ascii_case(norm))
+        let current = &self.session.meta.provider;
+        let (id, model) = if matches!(command, "provider" | "providers") {
+            let mut words = raw.split_whitespace();
+            let first = words.next().unwrap_or_default();
+            let (id, model) = match first.split_once('/') {
+                Some((id, model)) => (id, Some(model)),
+                None => (first, words.next()),
+            };
+            if words.next().is_some() {
+                return Err("Use /model provider/model".into());
+            }
+            let p = find(id)
+                .or_else(|| find(provider_alias(&id.to_ascii_lowercase())))
+                .ok_or("Unknown provider. Use /connect.")?;
+            (
+                p.id.as_str(),
+                model.or_else(|| p.preferred_model()).unwrap_or_default(),
+            )
+        } else {
+            let (prefix, model) = split_model_ref(raw, |id| find(id).is_some());
+            let mut matches = self.models.iter().filter(|m| m.model.id == model);
+            let id = if let Some(id) = prefix {
+                id
+            } else if self
+                .models
+                .iter()
+                .any(|m| m.provider == *current && m.model.id == model)
+            {
+                current
+            } else if let Some(m) = matches.next() {
+                if matches.next().is_some() {
+                    return Err("Ambiguous model. Specify provider/model.".into());
+                }
+                &m.provider
+            } else {
+                current
+            };
+            (id, model)
+        };
+        let p = find(id).ok_or("Provider unavailable. Use /connect.")?;
+        if model.is_empty()
+            || model.contains(char::is_whitespace)
+            || (p.kind == "mock" && !p.models.iter().any(|m| m.id == model))
+        {
+            return Err("Invalid model. Use /model to select one.".into());
+        }
+        Ok((p.id.clone(), model.to_string()))
     }
 
     fn restore_pending_submit(&mut self) {
@@ -2151,18 +2099,19 @@ impl SessionView {
     }
 }
 
-fn provider_picker_items(providers: &[ProviderModels]) -> Vec<(String, ProviderChoice)> {
-    providers
+fn model_items(models: &[ModelChoice]) -> Vec<(String, ModelChoice)> {
+    models
         .iter()
-        .map(|p| {
-            let default_model = p.models.first().map(|m| m.id.clone()).unwrap_or_default();
-            let choice = ProviderChoice {
-                id: p.id.clone(),
-                kind: p.kind.clone(),
-                default_model: default_model.clone(),
-                model_count: p.models.len(),
-            };
-            (format!("{} {} {}", p.id, p.kind, default_model), choice)
+        .map(|m| {
+            (
+                format!(
+                    "{} {} {}k",
+                    m.label(),
+                    m.model.display_name.as_deref().unwrap_or(""),
+                    m.model.context_window / 1000
+                ),
+                m.clone(),
+            )
         })
         .collect()
 }
@@ -2192,38 +2141,100 @@ fn status_label(s: TurnStatus) -> &'static str {
 }
 
 pub fn help_modal() -> InfoModal {
-    let mut lines = vec![
-        "## Keys".to_string(),
-        "Enter            send; while running: steer at the next step boundary".into(),
-        "Tab              while running: queue a follow-up; while idle: complete /command".into(),
-        "Shift+Enter/Ctrl+J  newline".into(),
-        "Esc              close overlay; while running: cancel the turn".into(),
-        "Ctrl+C           cancel turn / clear input / press twice to exit".into(),
-        "Ctrl+P           command palette".into(),
-        "Shift+Tab        cycle mode Default → Accept edits → Plan → Yolo".into(),
-        "Ctrl+O           expand/collapse tool output and diffs".into(),
-        "Ctrl+T           expand/collapse thinking".into(),
-        "Ctrl+B           toggle sidebar".into(),
-        "Ctrl+R           search input history".into(),
-        "PgUp/PgDn, Shift+↑↓, wheel   scroll transcript".into(),
-        "F1               this help".into(),
-        "".into(),
-        "## Slash commands".into(),
-    ];
-    for c in COMMANDS {
-        let args = if c.args.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", c.args)
-        };
-        lines.push(format!("/{}{:<16} {}", c.name, args, c.description));
+    topic_help("", true)
+}
+
+fn topic_help(topic: &str, local: bool) -> InfoModal {
+    let topic = topic.trim().trim_start_matches('/').to_ascii_lowercase();
+    let mut lines = Vec::new();
+    let mut groups = Vec::new();
+    for cmd in COMMANDS {
+        if !groups.contains(&cmd.group) {
+            groups.push(cmd.group);
+        }
     }
-    lines.push("".into());
-    lines.push("## Approval modal".into());
-    lines.push(
-        "1 / y  allow once · 2 / s  allow this exact call for the session · 3 / n / Esc  deny"
-            .into(),
-    );
+    let group = groups.iter().any(|g| g.eq_ignore_ascii_case(&topic));
+    let command = if group { None } else { find_command(&topic) };
+    if topic.is_empty() {
+        lines.push("Try /help model, /help sessions or /help shortcuts".into());
+    }
+    for group in groups {
+        let mut heading = false;
+        for cmd in COMMANDS.iter().filter(|c| c.group == group) {
+            if !local && cmd.name == "connect" {
+                continue;
+            }
+            if !topic.is_empty()
+                && !group.eq_ignore_ascii_case(&topic)
+                && command.is_none_or(|c| c.name != cmd.name)
+            {
+                continue;
+            }
+            if !heading {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push(format!("## {group}"));
+                heading = true;
+            }
+            lines.push(format!("{}\t{}", cmd.usage(), cmd.description));
+        }
+    }
+    if let Some(cmd) = command {
+        let detail = match cmd.name {
+            "model" if !local => "/model\tChoose a model offered by the server",
+            "connect" if !local => "Connections are managed on the server.",
+            "model" => {
+                "/model openai/gpt-5\tSwitch this session only\nCtrl+D\tSave the selected model for future launches\nCtrl+N\tConnect another provider locally"
+            }
+            "connect" => {
+                "/connect openai\tEnter a key in the hidden field. Remote connections are managed on the server."
+            }
+            "mode" => {
+                "/mode plan\tPlan without modifying files\n/mode yolo\tBypass approvals except hard blocks"
+            }
+            "help" => "/help shortcuts\tShow all keyboard shortcuts",
+            "queue" => "Tab\tQueue a message during a turn\nDelete\tRemove the selected message",
+            _ => "",
+        };
+        lines.extend(detail.lines().map(String::from));
+    }
+    if matches!(topic.as_str(), "" | "keys" | "shortcuts") {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("## Shortcuts".into());
+        for (key, description) in [
+            ("Enter", "Send a message or steer a running turn"),
+            (
+                "Tab",
+                "Complete a command or queue a follow-up during a turn",
+            ),
+            ("Shift+Enter / Ctrl+J", "Insert a newline"),
+            ("Esc", "Dismiss the current menu or stop a turn"),
+            ("Ctrl+C", "Cancel, clear input or press twice to exit"),
+            ("Ctrl+P", "Open the command palette"),
+            ("Shift+Tab", "Cycle default → accept-edits → plan → yolo"),
+            ("Ctrl+O / Ctrl+T", "Toggle tool output / thinking"),
+            ("Ctrl+B", "Toggle the sidebar"),
+            ("Ctrl+R", "Search input history"),
+            ("PgUp / PgDn", "Scroll the transcript"),
+            ("F1", "Open help"),
+        ] {
+            lines.push(format!("{key}\t{description}"));
+        }
+        if local {
+            lines.push("## Model picker".into());
+            lines.push("Ctrl+D / Ctrl+N\tSave default / connect a provider locally".into());
+        }
+        lines.push("## Approval".into());
+        lines.push("1 / y\tAllow once".into());
+        lines.push("2 / s\tAllow this exact call for the session".into());
+        lines.push("3 / n / Esc\tDeny".into());
+    }
+    if lines.is_empty() {
+        lines.push("Unknown topic. Use /help for all commands.".into());
+    }
     InfoModal {
         title: "Help".into(),
         lines,

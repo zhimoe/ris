@@ -16,6 +16,9 @@ pub struct ProviderCredential {
     #[serde(rename = "type", default = "default_cred_type")]
     pub cred_type: String,
     pub api_key: String,
+    /// Old entries without a binding are accepted for user-configured endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -42,7 +45,6 @@ fn default_version() -> u32 {
 pub fn auth_file_path(config_file: Option<&Path>) -> PathBuf {
     if let Some(cfg) = config_file
         && let Some(parent) = cfg.parent()
-        && !parent.as_os_str().is_empty()
     {
         return parent.join(AUTH_FILE_NAME);
     }
@@ -91,37 +93,55 @@ pub fn save_auth_store(path: &Path, store: &AuthStore) -> Result<(), ConfigError
     Ok(())
 }
 
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+pub(crate) fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    file.write_all(bytes)
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            ConfigError::Io(format!("{}: {e}", path.display()))
+        })
+}
+
+/// Serialize edits sharing an auth store (also for different --config files).
+pub(crate) fn edit_lock(path: &Path) -> Result<std::fs::File, ConfigError> {
+    let lock = path.with_file_name(".ris-auth.lock");
+    let acquire = || -> std::io::Result<std::fs::File> {
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
+            .read(true)
             .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-        file.write_all(bytes)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes).map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))
-    }
+            .open(&lock)?;
+        file.lock()?;
+        Ok(file)
+    };
+    acquire().map_err(|e| ConfigError::Io(format!("{}: {e}", lock.display())))
 }
 
 /// Save or update an API key for `provider` in `auth.json`.
 pub fn set_api_key(path: &Path, provider: &str, api_key: &str) -> Result<(), ConfigError> {
+    let _lock = edit_lock(path)?;
     let mut store = load_auth_store(path)?;
     store.providers.insert(
         provider.to_string(),
         ProviderCredential {
             cred_type: "api_key".to_string(),
             api_key: api_key.to_string(),
+            endpoint: None,
             updated_at: ris_protocol::now_ms(),
         },
     );
@@ -130,6 +150,7 @@ pub fn set_api_key(path: &Path, provider: &str, api_key: &str) -> Result<(), Con
 
 /// Remove stored credentials for `provider`. Returns `true` if an entry existed.
 pub fn remove_credential(path: &Path, provider: &str) -> Result<bool, ConfigError> {
+    let _lock = edit_lock(path)?;
     let mut store = load_auth_store(path)?;
     let removed = store.providers.remove(provider).is_some();
     if removed {

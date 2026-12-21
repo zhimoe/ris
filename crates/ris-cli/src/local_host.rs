@@ -9,13 +9,15 @@ use tokio_util::sync::CancellationToken;
 
 /// In-process host that binds the TUI directly to `AgentRuntime`.
 pub(crate) struct LocalHost {
+    config: Option<String>,
     pub runtime: Arc<AgentRuntime>,
     subs: Mutex<HashMap<SessionId, CancellationToken>>,
 }
 
 impl LocalHost {
-    pub(crate) fn new(runtime: Arc<AgentRuntime>) -> Self {
+    pub(crate) fn new(runtime: Arc<AgentRuntime>, config: Option<String>) -> Self {
         Self {
+            config,
             runtime,
             subs: Mutex::new(HashMap::new()),
         }
@@ -28,6 +30,52 @@ fn e<E: std::fmt::Display>(err: E) -> String {
 
 #[async_trait]
 impl TuiHost for LocalHost {
+    fn manages_providers(&self) -> bool {
+        true
+    }
+
+    fn connect(
+        &self,
+        target: Option<String>,
+        ask: &mut ris_tui::Prompt<'_>,
+    ) -> Result<String, String> {
+        let cli = super::Cli {
+            config: self.config.clone(),
+            ..Default::default()
+        };
+        let (id, _) = super::login::wizard(
+            &cli,
+            super::LoginArgs {
+                target,
+                no_default: true,
+                ..Default::default()
+            },
+            false,
+            true,
+            ask,
+            &mut std::io::sink(),
+        )?;
+        let user = ris_core::config::RuntimeConfig::load_user(
+            self.config.as_deref().map(std::path::Path::new),
+        )
+        .map_err(e)?;
+        self.runtime.refresh_provider(user, &id).map_err(e)?;
+        Ok(id)
+    }
+
+    fn save_default(&self, provider: &str, model: &str) -> Result<(), String> {
+        use ris_core::config::{RuntimeConfig, set_user_default, user_config_path};
+        let path = self.config.as_deref().map(std::path::Path::new);
+        if !RuntimeConfig::load_user(path)
+            .map_err(e)?
+            .providers
+            .contains_key(provider)
+        {
+            return Err("Connect this provider in user settings first".into());
+        }
+        set_user_default(&user_config_path(path), provider, model).map_err(e)
+    }
+
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String> {
         self.runtime.list_sessions().await.map_err(e)
     }

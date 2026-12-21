@@ -88,6 +88,7 @@ impl ProviderRegistry {
             .iter()
             .filter_map(|id| self.providers.get(id))
             .map(|p| ProviderModels {
+                default_model: None,
                 id: p.id().to_string(),
                 kind: p.kind().to_string(),
                 models: p.models(),

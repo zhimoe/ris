@@ -357,11 +357,11 @@ async fn run_turn_inner(
                         final_text,
                     );
                 }
-                let info = match shared.inner.config.resolve_model(
-                    &shared.inner.providers,
-                    &meta.provider,
-                    &meta.model,
-                ) {
+                let info = match shared
+                    .inner
+                    .providers
+                    .resolve_model(&meta.provider, &meta.model)
+                {
                     Ok(i) => i,
                     Err(e) => {
                         let msg = format!("model resolution failed: {e}");
@@ -1984,8 +1984,8 @@ pub async fn run_subagent(
         .map_err(|e| format!("failed to create subagent session: {e}"))?;
     let info = parent
         .inner
-        .config
-        .resolve_model(&parent.inner.providers, &meta.provider, &meta.model)
+        .providers
+        .resolve_model(&meta.provider, &meta.model)
         .map_err(|e| e.to_string())?;
     let state = LiveState {
         meta: meta.clone(),

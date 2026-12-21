@@ -59,22 +59,59 @@ L0  PROTOCOL
 ```sh
 cargo build --locked -p ris-cli
 export PATH="$PWD/target/debug:$PATH"
-ris run --provider mock --model mock --quiet "Hello, Ris"
+ris run -m mock/mock --quiet "Hello, Ris"
 ```
 
-内置的 `mock` 模型会回显输入，无需 API 密钥。要体验工具审批，运行 `ris --provider mock --model mock-demo`，输入 `demo`。允许写入后，示例会在当前工作区创建或更新 `ris-demo/hello.txt`。
+内置的 `mock` 模型会回显输入，无需 API 密钥。要体验工具审批，运行 `ris -m mock/mock-demo`，输入 `demo`。允许写入后，示例会在当前工作区创建或更新 `ris-demo/hello.txt`。
 
 ### 使用真实模型
 
-默认提供商为 Anthropic。通过环境变量 `ANTHROPIC_API_KEY` 提供密钥后，在目标项目中运行以下命令。
+首次在交互终端运行 `ris` 时，如果默认模型缺少凭据，按提示连接服务或选择离线演示。没有显式默认模型且只有一个带密钥的可用服务时，TUI 会直接选用它。内置默认值为 `deepseek/deepseek-chat`。也可先在命令行完成配置。
 
 ```sh
-ris doctor
+ris auth login openai
+ris auth status
 ris models
-ris --mode plan
+ris models default openai/gpt-5
+ris -m openai/gpt-5-mini
 ```
 
-在终端界面输入任务。用 `Shift+Tab` 切换权限模式，`Ctrl+P` 打开命令面板，`/help` 查看快捷键。退出后用 `ris -c` 继续当前工作区最近的会话，或用 `ris --resume <ID>` 指定会话。
+首次登录会在用户未指定默认模型时设定默认值。后续添加服务或更换密钥会保留已有默认值。用 `--no-default` 跳过首次设置，或用 `--set-default` 明确切换。登录只保存设置，`configured` 表示已找到凭据，不保证远端接受该密钥。用 `ris doctor` 查看运行时配置。
+
+| 任务 | 操作 |
+|---|---|
+| 查询用户凭据来源 | `ris auth status [provider] [--json]` |
+| 移除保存的密钥 | `ris auth logout openai`。环境变量和旧配置中的密钥仍可能生效 |
+| 查看模型 | `ris models` 列出可用目录，`ris models --all` 包含缺少凭据的服务，`ris models openai --json` 限定服务 |
+| 查询或设置用户默认值 | `ris models default` 或 `ris models default openrouter/anthropic/claude-sonnet-4` |
+| 临时指定模型 | `ris run -m mock/mock --quiet "Hello"` |
+| 在本地会话中连接 | `/connect` 或 `/connect openai`，在隐藏输入框中输入密钥。连接完成后打开模型选择器 |
+| 切换当前会话 | `/model` 搜索，Enter 选择，或输入 `/model openai/gpt-5`。会话恢复时保留选择 |
+| 保存未来启动的默认值 | 本地模型选择器中按 Ctrl+D。Ctrl+N 可连接新服务 |
+| 查看当前会话 | `/status` |
+
+TUI 保留 `/provider [id] [model]`、`/models`、`/providers` 和 `/login` 兼容入口。远程 TUI 只能选择服务端提供的模型，连接与默认值由服务端管理。
+
+### 凭据和自定义服务
+
+内置服务支持 DeepSeek、OpenAI、Gemini、Anthropic、OpenRouter 和 Ollama。使用环境变量时无需保存密钥。运行时先使用 `--api-key` 或当前服务的 `RIS_API_KEY`，再依次查找服务专用环境变量、`auth.json`、旧配置中的 `api_key`。例如设置 `OPENAI_API_KEY` 后，替换磁盘上的密钥不会改变实际使用的密钥。
+
+自动化脚本应显式指定服务，通过标准输入提供密钥。下面示例中的地址和模型需替换为自有服务的值。
+
+```sh
+printf '%s\n' "$COMPANY_API_KEY" | ris auth login company --api-key-stdin \
+  --format openai_chat --base-url https://gateway.example.com/v1 \
+  --model company-chat --no-default
+ris run -m company/company-chat "Hello"
+```
+
+自定义服务首次连接需要地址和模型。协议可选 `openai_chat`、`anthropic` 或 `gemini`。本地回环地址的 OpenAI 兼容服务可以免密钥。模型标识只在首段为已知服务时拆分，后续斜杠属于模型 ID。
+
+凭据保存在用户配置同目录的 `auth.json`，Unix 文件权限为 `0600`。同目录下的不同 `--config` 文件共享该凭据库。新保存的密钥绑定登录时的服务地址，地址变动后需重新登录。旧版无地址记录仍可读取。请勿将凭据文件提交到版本库。
+
+用 `ris --help` 查看入口和示例，`ris auth login --help` 查看具体选项。终端界面中输入 `/` 浏览命令，用方向键选择，Tab 补全，Enter 执行。`Ctrl+P` 打开命令面板，`Shift+Tab` 切换权限模式。
+
+`/help` 或 F1 打开分组帮助。用 `/help models` 查看模型相关命令，`/help model` 查看单条命令示例，`/help shortcuts` 查看快捷键。退出后用 `ris -c` 继续当前工作区最近的会话，或用 `ris --resume <ID>` 指定会话。
 
 ## CLI 自动化
 
@@ -109,7 +146,7 @@ ris serve --bind 127.0.0.1:8787 --workspace-root .
 <details>
 <summary>配置示例 · Anthropic、OpenAI 兼容服务与执行限制</summary>
 
-按需保留提供商，并用 `--provider` 和 `--model` 指定账号可用的模型。末尾的 Hook 仅演示语法，可整段删除。
+以下服务连接示例应放在用户配置中。按需保留提供商，并用 `-m provider/model` 指定账号可用的模型。末尾的 Hook 仅演示语法，可整段删除。
 
 ```toml
 [providers.anthropic]
@@ -153,6 +190,7 @@ command = "true"
 
 ## 权限与数据
 
+- 未信任项目可选择已有服务、调整模型列表和推理参数。新增服务以及地址、协议、请求头和凭据来源等连接设置只在用户配置或已信任项目中生效。登录、凭据查询和用户默认值编辑忽略项目配置。
 - 项目配置中的命令 Hook 和本地 stdio MCP 服务默认禁用。审查配置后可用 `--trust-project` 授权。配置内容变更后需要重新授权。
 - 用 `ris doctor` 核对沙箱状态。Linux 依赖 bubblewrap，缺失时可能回退到宿主执行。Windows 后端不提供操作系统级文件或网络隔离。
 - 会话和审计数据默认保存在 `~/.ris`，可通过 `RIS_HOME` 更改。用户输入和文件快照可能含有敏感信息，请限制数据目录的访问权限。

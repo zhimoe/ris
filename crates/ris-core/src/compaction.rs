@@ -40,11 +40,10 @@ pub async fn compact_session(
     let provider = shared.inner.providers.get(&meta.provider).ok_or_else(|| {
         RuntimeError::InvalidInput(format!("provider `{}` is unavailable", meta.provider))
     })?;
-    let info =
-        shared
-            .inner
-            .config
-            .resolve_model(&shared.inner.providers, &meta.provider, &meta.model)?;
+    let info = shared
+        .inner
+        .providers
+        .resolve_model(&meta.provider, &meta.model)?;
     let window = info.context_window.max(1) as u64;
     let keep_tokens = ((window as f64) * shared.inner.config.agent.keep_ratio).max(256.0) as u64;
 

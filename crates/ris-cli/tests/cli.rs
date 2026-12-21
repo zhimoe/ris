@@ -31,8 +31,8 @@ fn run_mock_text_and_json_streams() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -51,8 +51,8 @@ fn run_mock_text_and_json_streams() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--json",
             "--data-dir",
             &data_s,
@@ -87,10 +87,8 @@ fn run_mock_demo_is_honest_when_denied_and_writes_when_yolo() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
-            "--model",
-            "mock-demo",
+            "-m",
+            "mock/mock-demo",
             "--data-dir",
             &data_s,
             "--config",
@@ -114,10 +112,8 @@ fn run_mock_demo_is_honest_when_denied_and_writes_when_yolo() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
-            "--model",
-            "mock-demo",
+            "-m",
+            "mock/mock-demo",
             "--yolo",
             "--data-dir",
             &data_s,
@@ -147,8 +143,8 @@ fn sessions_list_show_export_delete_use_prefixes() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -276,7 +272,7 @@ fn mcp_test_uses_configured_stdio_server() {
     // Untrusted project stdio MCP server must NOT auto-spawn.
     let (code, out, _err) = run(
         ws.path(),
-        &["mcp", "list", "--provider", "mock", "--data-dir", &data_s],
+        &["mcp", "list", "-m", "mock/mock", "--data-dir", &data_s],
     );
     assert_eq!(code, 0);
     assert!(
@@ -290,8 +286,8 @@ fn mcp_test_uses_configured_stdio_server() {
         &[
             "mcp",
             "test",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--trust-project",
@@ -306,7 +302,7 @@ fn mcp_test_uses_configured_stdio_server() {
     // Subsequent run remembers trust without needing --trust-project again.
     let (code, out, _) = run(
         ws.path(),
-        &["mcp", "list", "--provider", "mock", "--data-dir", &data_s],
+        &["mcp", "list", "-m", "mock/mock", "--data-dir", &data_s],
     );
     assert_eq!(code, 0);
     assert!(out.contains("mock") && out.contains("stdio"), "{out}");
@@ -321,7 +317,7 @@ fn mcp_test_uses_configured_stdio_server() {
     .unwrap();
     let (code, out, _) = run(
         ws.path(),
-        &["mcp", "list", "--provider", "mock", "--data-dir", &data_s],
+        &["mcp", "list", "-m", "mock/mock", "--data-dir", &data_s],
     );
     assert_eq!(code, 0);
     assert!(
@@ -347,7 +343,7 @@ fn init_doctor_skills_and_serve_guard() {
 
     let (code, out, err) = run(
         ws.path(),
-        &["doctor", "--provider", "mock", "--data-dir", &data_s],
+        &["doctor", "-m", "mock/mock", "--data-dir", &data_s],
     );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("Ris doctor"), "{out}");
@@ -365,14 +361,7 @@ fn init_doctor_skills_and_serve_guard() {
     .unwrap();
     let (code, out, err) = run(
         ws.path(),
-        &[
-            "skills",
-            "list",
-            "--provider",
-            "mock",
-            "--data-dir",
-            &data_s,
-        ],
+        &["skills", "list", "-m", "mock/mock", "--data-dir", &data_s],
     );
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("deploy"), "{out}");
@@ -386,8 +375,8 @@ fn init_doctor_skills_and_serve_guard() {
             "deploy",
             "--args",
             "prod env=eu-west",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
         ],
@@ -404,8 +393,8 @@ fn init_doctor_skills_and_serve_guard() {
             "skills",
             "show",
             "missing",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
         ],
@@ -420,8 +409,8 @@ fn init_doctor_skills_and_serve_guard() {
             "serve",
             "--bind",
             "0.0.0.0:0",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
         ],
@@ -501,8 +490,8 @@ fn run_resume_and_continue_reuse_existing_session() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--json",
             "--data-dir",
             &data_s,
@@ -520,8 +509,8 @@ fn run_resume_and_continue_reuse_existing_session() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--json",
             "--data-dir",
             &data_s,
@@ -540,8 +529,8 @@ fn run_resume_and_continue_reuse_existing_session() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--json",
             "--data-dir",
             &data_s,
@@ -563,8 +552,8 @@ fn run_resume_and_continue_reuse_existing_session() {
         &[
             "sessions",
             "list",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -587,8 +576,8 @@ fn run_resume_and_continue_reuse_existing_session() {
             "show",
             &sid,
             "--json",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -608,8 +597,8 @@ fn run_resume_and_continue_reuse_existing_session() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -633,10 +622,8 @@ fn audit_verify_and_list_detect_tampering() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
-            "--model",
-            "mock-demo",
+            "-m",
+            "mock/mock-demo",
             "--yolo",
             "--data-dir",
             &data_s,
@@ -652,8 +639,8 @@ fn audit_verify_and_list_detect_tampering() {
         &[
             "audit",
             "verify",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -671,8 +658,8 @@ fn audit_verify_and_list_detect_tampering() {
             "--json",
             "--limit",
             "100",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -699,8 +686,8 @@ fn audit_verify_and_list_detect_tampering() {
         &[
             "audit",
             "verify",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -723,10 +710,8 @@ fn m5_final_json_schema_rename_search_and_serve_ready_json() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
-            "--model",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -747,10 +732,8 @@ fn m5_final_json_schema_rename_search_and_serve_ready_json() {
         ws.path(),
         &[
             "run",
-            "--provider",
-            "mock",
-            "--model",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -779,8 +762,8 @@ fn m5_final_json_schema_rename_search_and_serve_ready_json() {
             "rename",
             &sid,
             "Quarterly Sales Analysis",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -796,8 +779,8 @@ fn m5_final_json_schema_rename_search_and_serve_ready_json() {
             "sessions",
             "search",
             "Quarterly",
-            "--provider",
-            "mock",
+            "-m",
+            "mock/mock",
             "--data-dir",
             &data_s,
             "--config",
@@ -813,10 +796,8 @@ fn m5_final_json_schema_rename_search_and_serve_ready_json() {
         .current_dir(ws.path())
         .args([
             "serve",
-            "--provider",
-            "mock",
-            "--model",
-            "mock",
+            "-m",
+            "mock/mock",
             "--bind",
             "127.0.0.1:0",
             "--data-dir",
@@ -864,11 +845,18 @@ fn login_and_logout_configure_providers_and_auth_store() {
     let cfg_s = cfg_path.display().to_string();
     let auth_path = cfg_dir.join("auth.json");
 
-    // 1. Interactive `ris login` with defaults selects DeepSeek.
+    // 1. Non-interactive login reads only the key.
     let mut child = Command::new(env!("CARGO_BIN_EXE_ris"))
         .current_dir(ws.path())
         .env("RIS_HOME", ws.path().join("home"))
-        .args(["login", "--config", &cfg_s])
+        .args([
+            "auth",
+            "login",
+            "deepseek",
+            "--api-key-stdin",
+            "--config",
+            &cfg_s,
+        ])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -876,12 +864,7 @@ fn login_and_logout_configure_providers_and_auth_store() {
         .unwrap();
     {
         let stdin = child.stdin.as_mut().unwrap();
-        // Enter (default DeepSeek) -> Enter (default base_url) -> key -> Enter (default model) -> Enter (set default = Y)
-        writeln!(stdin).unwrap();
-        writeln!(stdin).unwrap();
         writeln!(stdin, "sk-deepseek-test-123456").unwrap();
-        writeln!(stdin).unwrap();
-        writeln!(stdin).unwrap();
     }
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -905,10 +888,11 @@ fn login_and_logout_configure_providers_and_auth_store() {
         "key must not be written to config.toml"
     );
 
-    // 2. Non-interactive `ris login` for Google Gemini and custom Other provider (Anthropic format).
+    // 2. Non-interactive `ris auth login` for Google Gemini and custom Other provider (Anthropic format).
     let (code, out, err) = run(
         ws.path(),
         &[
+            "auth",
             "login",
             "gemini",
             "--config",
@@ -926,6 +910,7 @@ fn login_and_logout_configure_providers_and_auth_store() {
     let (code, out, err) = run(
         ws.path(),
         &[
+            "auth",
             "login",
             "my-claude-proxy",
             "--config",
@@ -945,15 +930,194 @@ fn login_and_logout_configure_providers_and_auth_store() {
     assert!(out.contains("Saved provider `my-claude-proxy`"), "{out}");
     assert!(out.contains("format:   anthropic"), "{out}");
 
-    // 3. `ris login --list` shows configured providers and auth.json status.
-    let (code, out, err) = run(ws.path(), &["login", "--list", "--config", &cfg_s]);
+    // 3. `ris auth status` shows configured providers and auth.json status.
+    let (code, out, err) = run(ws.path(), &["auth", "status", "--config", &cfg_s]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("Default: deepseek/deepseek-chat"), "{out}");
     assert!(out.contains("gemini"), "{out}");
     assert!(out.contains("my-claude-proxy"), "{out}");
 
-    // 4. `ris logout gemini` removes stored credential from auth.json.
-    let (code, out, err) = run(ws.path(), &["logout", "gemini", "--config", &cfg_s]);
+    // 4. `ris auth logout gemini` removes stored credential from auth.json.
+    let (code, out, err) = run(ws.path(), &["auth", "logout", "gemini", "--config", &cfg_s]);
     assert_eq!(code, 0, "stderr: {err}");
     assert!(out.contains("Removed stored API key for `gemini`"), "{out}");
+}
+
+#[test]
+fn auth_is_user_scoped_and_rotation_preserves_defaults() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    std::fs::create_dir(ws.join(".ris")).unwrap();
+    std::fs::write(
+        ws.join(".ris/config.toml"),
+        r#"
+[providers.openai]
+base_url = "https://example.invalid/v1"
+api_key_env = "PROJECT_TOKEN"
+"#,
+    )
+    .unwrap();
+    let cfg = ws.join("user.toml");
+    std::fs::write(&cfg, "# keep this comment\n").unwrap();
+    let invoke = |args: &[&str]| {
+        let mut options = vec!["--config", cfg.to_str().unwrap()];
+        options.extend(args);
+        run(ws, &options)
+    };
+    let (code, _, err) = invoke(&["auth", "login", "openai", "--api-key", "test-login-value"]);
+    assert_eq!(code, 0, "{err}");
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    assert!(original.contains("# keep this comment"));
+    assert!(!original.contains("providers"));
+    assert!(!original.contains("example.invalid"));
+    let auth = ws.join("auth.json");
+    let stored = std::fs::read_to_string(&auth).unwrap();
+    assert!(stored.contains("https://api.openai.com/v1"));
+    assert_ne!(invoke(&["auth", "logout"]).0, 0);
+    assert_ne!(invoke(&["auth", "login", "openai", "--api-key-stdin"]).0, 0);
+    assert_eq!(stored, std::fs::read_to_string(&auth).unwrap());
+    assert_eq!(
+        invoke(&["auth", "login", "google", "--api-key", "new-fake-key"]).0,
+        0
+    );
+    assert_eq!(original, std::fs::read_to_string(&cfg).unwrap());
+    let (code, status, err) = invoke(&["auth", "status", "gemini", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!status.contains("new-fake-key"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&status).unwrap()[0]["stored"],
+        true
+    );
+    let (_, out, _) = invoke(&["models", "default", "openrouter/anthropic/example"]);
+    assert_eq!(out.trim(), "openrouter/anthropic/example");
+    assert_eq!(invoke(&["models", "default"]).1, out);
+    let (code, out, err) = invoke(&["models", "gemini", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["providers"][0]["default_model"],
+        "gemini-2.5-pro"
+    );
+    let (code, out, err) = invoke(&["run", "-m", "mock/mock", "--quiet", "hello"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("hello"));
+}
+
+#[test]
+fn custom_login_requires_an_explicit_destination_and_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let make = |extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ris"));
+        cmd.current_dir(tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("other"))
+            .args(["--config", "settings.toml", "auth", "login", "internal"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    assert!(!make(&["--api-key", "fake"]).status.success());
+    assert!(
+        !make(&["--base-url", "https://localhost.invalid", "--model", "test"])
+            .status
+            .success()
+    );
+    assert!(!tmp.path().join("auth.json").exists());
+    let out = make(&["--base-url", "http://[::1]:11434/v1", "--model", "test"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(!tmp.path().join("auth.json").exists());
+    assert!(make(&["--api-key", "dummy-rotate"]).status.success());
+    assert!(tmp.path().join("auth.json").exists());
+    assert!(!tmp.path().join("other/ris/auth.json").exists());
+}
+
+#[test]
+fn environment_keys_override_saved_keys_but_are_not_persisted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ris"))
+            .current_dir(tmp.path())
+            .env("OPENAI_API_KEY", "environment-only")
+            .args(["--config", "local.toml", "auth"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        invoke(&["login", "openai", "--api-key", "stored-only"])
+            .status
+            .success()
+    );
+    let out = invoke(&["status", "openai", "--json"]);
+    assert!(out.status.success());
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json[0]["source"], "env:OPENAI_API_KEY");
+    assert!(
+        !std::fs::read_to_string(tmp.path().join("auth.json"))
+            .unwrap()
+            .contains("environment-only")
+    );
+    assert!(invoke(&["logout", "openai"]).status.success());
+    let out = invoke(&["status", "openai", "--json"]);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json[0]["stored"], false);
+    assert_eq!(json[0]["status"], "configured");
+}
+
+#[test]
+fn retired_cli_forms_are_rejected_before_loading_configuration() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["login"][..],
+        &["login", "--list"],
+        &["auth", "login", "--list"],
+        &["logout"],
+        &["--provider", "openai", "--model", "gpt-5"],
+        &["run", "--provider", "mock", "demo"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_ris"))
+            .current_dir(tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+    }
+    assert!(!tmp.path().join("ris").exists());
+}
+
+#[test]
+fn help_scopes_flags_and_does_not_print_tokens_or_create_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let help = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_ris"))
+            .current_dir(tmp.path())
+            .env("RIS_HOME", tmp.path().join("state"))
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env("RIS_TOKEN", "private-help-sentinel")
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{args:?}"
+        );
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(!text.contains("private-help-sentinel") && !text.contains('\x1b'));
+        text
+    };
+    for cmd in ["run", "attach"] {
+        assert!(help(&[cmd, "--help"]).contains("RIS_TOKEN"));
+        assert!(help(&[cmd, "-h"]).contains("--token"));
+    }
+    let status = help(&["auth", "status", "--help"]);
+    assert!(status.contains("--config") && status.contains("--json"));
+    for arg in ["--yolo", "--api-key", "--resume", "--sandbox"] {
+        assert!(!status.contains(arg));
+    }
+    let login = help(&["auth", "login", "--help"]);
+    assert_eq!(login, help(&["help", "auth", "login"]));
+    for arg in ["--api-key-stdin", "--base-url", "--model"] {
+        assert!(login.contains(arg));
+    }
+    assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
 }

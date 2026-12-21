@@ -2,10 +2,26 @@ use async_trait::async_trait;
 use ris_protocol::*;
 use tokio::sync::mpsc::UnboundedSender;
 
+pub type Prompt<'a> = dyn FnMut(&str, bool) -> Result<String, String> + 'a;
+
 /// Everything the TUI needs from a runtime. Implemented locally over
 /// `AgentRuntime` and remotely over the HTTP/SSE client.
 #[async_trait]
 pub trait TuiHost: Send + Sync {
+    fn manages_providers(&self) -> bool {
+        false
+    }
+
+    fn connect(
+        &self,
+        _provider: Option<String>,
+        _prompt: &mut Prompt<'_>,
+    ) -> Result<String, String> {
+        Err("Remote providers are managed on the server. Use /model to select one.".into())
+    }
+    fn save_default(&self, _provider: &str, _model: &str) -> Result<(), String> {
+        Err("Remote defaults are managed on the server.".into())
+    }
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String>;
     async fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, String>;
     async fn create_session(&self) -> Result<SessionSnapshot, String>;
@@ -43,6 +59,10 @@ pub trait TuiHost: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub enum TuiAction {
+    SaveDefault {
+        provider: String,
+        model: String,
+    },
     Submit {
         session_id: SessionId,
         req: SubmitRequest,
@@ -98,6 +118,7 @@ pub enum TuiAction {
 
 #[derive(Debug)]
 pub enum ActionResult {
+    SavedDefault(Result<(), String>),
     Submit(Result<SubmitOutcome, String>),
     Snapshot {
         snapshot: Box<SessionSnapshot>,

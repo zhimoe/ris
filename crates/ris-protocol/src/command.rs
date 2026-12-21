@@ -253,9 +253,43 @@ pub struct ModelsResponse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProviderModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     pub id: String,
     pub kind: String,
     pub models: Vec<crate::model::ModelInfo>,
+}
+
+impl ProviderModels {
+    pub fn preferred_model(&self) -> Option<&str> {
+        self.default_model
+            .as_deref()
+            .or_else(|| self.models.first().map(|m| m.id.as_str()))
+    }
+}
+
+/// Explicitly configured IDs take precedence over these shorthand names.
+pub fn provider_alias(raw: &str) -> &str {
+    match raw {
+        "google" | "google-gemini" | "google_gemini" => "gemini",
+        "claude" => "anthropic",
+        other => other,
+    }
+}
+
+/// Only split the first slash, and only for a known provider. A model ID
+/// may itself include slashes (e.g. OpenRouter).
+pub fn split_model_ref(raw: &str, known: impl Fn(&str) -> bool) -> (Option<&str>, &str) {
+    if let Some((id, model)) = raw.split_once('/') {
+        if known(id) {
+            return (Some(id), model);
+        }
+        let alias = provider_alias(id);
+        if known(alias) {
+            return (Some(alias), model);
+        }
+    }
+    (None, raw)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

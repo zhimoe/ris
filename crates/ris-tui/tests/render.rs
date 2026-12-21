@@ -55,6 +55,7 @@ fn snapshot_with(items: Vec<Item>, todos: Vec<TodoItem>, running: bool) -> Sessi
 fn models_response() -> ModelsResponse {
     ModelsResponse {
         providers: vec![ProviderModels {
+            default_model: None,
             id: "anthropic".into(),
             kind: "anthropic".into(),
             models: vec![ModelInfo {
@@ -214,7 +215,7 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
     app_snapshot.meta.cwd = "/tmp/project".into();
     let (mut app, mut terminal, mut cache) = harness(app_snapshot, 124, 38);
     let text = render(&mut app, &mut terminal, &mut cache);
-    assert!(text.contains("RIS"), "{text}");
+    assert!(text.contains("✦ Ris"), "{text}");
     assert!(text.contains("Fix the parser"), "{text}");
     assert!(
         text.contains("● default · claude-opus-5-5 · /tmp/project (main)"),
@@ -519,17 +520,19 @@ fn slash_commands_palette_pickers_and_input_modes() {
             .any(|a| matches!(a, TuiAction::Rewind { entry_id, .. } if entry_id.0 == "item_user1"))
     );
 
-    // /provider picker lists providers and switches on Enter; `/provider <id> <model>`
+    // /provider alias lists models and switches on Enter; `/provider <id> <model>`
     // and `/model <provider>/<custom-model>` switch directly.
     let (mut prov_app, mut pt, mut pc) = harness(snapshot_with(vec![], vec![], false), 100, 30);
     prov_app.handle_result(ris_tui::ActionResult::Models(Ok(ModelsResponse {
         providers: vec![
             ProviderModels {
+                default_model: None,
                 id: "deepseek".into(),
                 kind: "openai_chat".into(),
                 models: vec![ModelInfo::simple("deepseek-chat", 128_000)],
             },
             ProviderModels {
+                default_model: None,
                 id: "gemini".into(),
                 kind: "gemini".into(),
                 models: vec![ModelInfo::simple("gemini-2.5-pro", 1_048_576)],
@@ -539,9 +542,9 @@ fn slash_commands_palette_pickers_and_input_modes() {
         default_model: Some("deepseek-chat".into()),
     })));
     prov_app.run_command("provider", "");
-    assert!(matches!(prov_app.overlay, Some(Overlay::Providers(_))));
+    assert!(matches!(prov_app.overlay, Some(Overlay::Models(_))));
     let text = render(&mut prov_app, &mut pt, &mut pc);
-    assert!(text.contains("Providers"), "{text}");
+    assert!(text.contains("Models"), "{text}");
     assert!(text.contains("deepseek"), "{text}");
     assert!(text.contains("gemini"), "{text}");
     // Select second provider (gemini) and press Enter.
@@ -809,4 +812,119 @@ fn statusline_degrades_without_overflow() {
             "width {width}: cost must not appear in statusline: {footer}"
         );
     }
+}
+
+#[test]
+fn connection_aliases_bypass_history_and_model_controls_are_distinct() {
+    let (mut app, _, _) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+    let history = app.input.history.clone();
+    for input in ["/login openai", "/connect openai forbidden-key", "/models"] {
+        app.input.set_text(input);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        match input {
+            "/login openai" => assert_eq!(app.connect_request.take().as_deref(), Some("openai")),
+            "/models" => assert!(matches!(app.overlay, Some(Overlay::Models(_)))),
+            _ => assert!(app.connect_request.is_none()),
+        }
+        if input != "/models" {
+            assert_eq!(app.input.history, history);
+        }
+    }
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    let actions = app.take_actions();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::SaveDefault { .. }))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::SetModel { .. }))
+    );
+    app.providers[0].default_model = Some("named-default".into());
+    app.run_command("providers", "anthropic");
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a,TuiAction::SetModel{model,..} if model=="named-default"))
+    );
+}
+
+#[test]
+fn welcome_and_topic_help_adapt_to_available_space() {
+    for (width, height) in [(20, 8), (36, 12), (58, 18), (79, 24), (110, 32), (144, 42)] {
+        let (mut app, mut terminal, mut cache) =
+            harness(snapshot_with(vec![], vec![], false), width, height);
+        let screen = render(&mut app, &mut terminal, &mut cache);
+
+        assert!(
+            screen.contains(concat!("v", env!("CARGO_PKG_VERSION"))),
+            "{screen}"
+        );
+        assert_eq!(screen.matches("Shortcuts").count(), 1, "{screen}");
+        assert!(screen.contains("/help"), "{screen}");
+        if width >= 79 {
+            assert!(screen.contains("/help · /connect · /model · /sessions"));
+            assert!(screen.contains(&"─".repeat(width as usize - 2)));
+        }
+        app.run_command("help", "model");
+        let help = render(&mut app, &mut terminal, &mut cache);
+
+        assert!(help.contains("/model"), "{help}");
+        if width >= 58 {
+            assert!(help.contains("Ctrl+D"), "{help}");
+        }
+    }
+}
+
+#[test]
+fn slash_and_palette_follow_selection_and_exact_match_wins() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 70, 17);
+    app.input.set_text("/mode");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.overlay, Some(Overlay::Modes(_))));
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    for palette in [false, true] {
+        if palette {
+            app.input.clear();
+            app.handle_key(key(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        } else {
+            app.input.set_text("/");
+        }
+        for _ in 1..ris_tui::command::COMMANDS.len() {
+            app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let text = render(&mut app, &mut terminal, &mut cache);
+        assert!(text.contains("▸ /quit"), "{text}");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    }
+    app.run_command("quit", "unexpected");
+    assert!(!app.should_quit);
+    app.run_command("help", "models");
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        text.contains("/connect") && text.contains("/model"),
+        "{text}"
+    );
+}
+
+#[test]
+fn remote_views_do_not_offer_local_connection_actions() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 26);
+    app.manages_providers = false;
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("/status") && !text.contains("/connect"));
+    app.input.set_text("/con");
+    assert!(
+        !app.slash_suggestions()
+            .iter()
+            .any(|cmd| cmd.name == "connect")
+    );
+    app.input.clear();
+    app.run_command("help", "models");
+    assert!(!render(&mut app, &mut terminal, &mut cache).contains("/connect"));
+    app.run_command("model", "");
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(!text.contains("Ctrl+D") && !text.contains("Ctrl+N"));
 }
