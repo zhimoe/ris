@@ -373,7 +373,7 @@ impl Tool for ReadTool {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Path relative to the workspace root (or an absolute path inside the workspace or a loaded skill's directory)."},
-                    "select": {"type":"string","description":"Extract JSON by path, index or slice, e.g. [4].title or data[0:5].title, instead of line ranges."},
+                    "select": {"type":"string","description":"Extract JSON by path, slice, or projection (e.g. '[4].title', 'a,b', 'data[0:5].[a,b]', or 'data[0:5].{alias:path}') instead of line ranges."},
                     "offset": {"type": "integer", "description": "1-based first line to return.", "minimum": 1},
                     "limit": {"type": "integer", "description": "Maximum number of lines (default 2000).", "minimum": 1}
                 },
@@ -433,9 +433,15 @@ impl Tool for ReadTool {
             }
             let root: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| ToolError::Failed(format!("invalid JSON in {rel}: {e}")))?;
-            let selected = super::web::select_json_path(&root, sel).ok_or_else(|| {
-                ToolError::Failed("JSON selector did not match. Try [4].title or data[0:5]".into())
-            })?;
+            let Some(selected) = super::web::select_json_path(&root, sel) else {
+                let structure = super::web::describe_json_structure(&root);
+                let mut msg = format!("JSON selector `{sel}` did not match. Structure: {structure}");
+                if bytes.len() <= 1024 {
+                    let compact = serde_json::to_string(&root).unwrap_or_default();
+                    msg.push_str(&format!(". Content: {compact}"));
+                }
+                return Err(ToolError::Failed(msg));
+            };
             let out = selected.to_string();
             if out.len() > MAX_READ_BYTES {
                 return Err(ToolError::Failed(
