@@ -2397,3 +2397,41 @@ async fn switching_to_plan_during_ask_user_does_not_deadlock_and_blocks_subseque
             if output.as_deref().unwrap_or("").contains("plan_boundary")
     ));
 }
+
+#[tokio::test]
+async fn repeated_fetch_failures_prompt_recovery_then_reset() {
+    let ws = tempfile::tempdir().unwrap();
+    let fetch = |url: &str| {
+        ScriptedTurn::new()
+            .with_tool("web_fetch", json!({"url":url}))
+            .with_stop(StopReason::ToolUse)
+    };
+    // Reject unsupported schemes locally, without relying on the network.
+    let (rt, mock) = setup(
+        ws.path(),
+        vec![
+            fetch("ftp://one.invalid"),
+            fetch("ftp://two.invalid"),
+            ScriptedTurn::new()
+                .with_tool("ls", json!({"path":"."}))
+                .with_stop(StopReason::ToolUse),
+            ScriptedTurn::text("done"),
+        ],
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("check sources")).await.unwrap();
+    let (_, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    let seen: Vec<_> = mock
+        .requests()
+        .iter()
+        .map(|r| {
+            r.system
+                .iter()
+                .any(|s| s.contains("Multiple fetches failed"))
+        })
+        .collect();
+    assert_eq!(seen, [false, false, true, false]);
+}

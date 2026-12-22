@@ -320,6 +320,7 @@ async fn run_turn_inner(
     let mut total_usage = Usage::default();
     let mut cost_usd = 0.0f64;
     let mut final_text: Option<String> = None;
+    let mut web_failures = 0usize;
     let mut compact_failures = 0u32;
     let mut emergency_compactions = 0u32;
     let mut stop_blocks = 0u32;
@@ -440,7 +441,10 @@ async fn run_turn_inner(
                     }
                     msgs
                 };
-                let system = assemble_system(&shared, &meta, &extra_sections);
+                let mut system = assemble_system(&shared, &meta, &extra_sections);
+                if let Some(hint) = web_recovery_hint(web_failures) {
+                    system.push(hint.into());
+                }
                 let estimate = estimate_tokens_messages(&system, &messages);
                 let used = if from_provider && reported > 0 {
                     reported
@@ -706,7 +710,18 @@ async fn run_turn_inner(
             timing.note_first_tool();
             timing.tool_calls += outcome.tool_calls.len() as u32;
             let tool_started = Instant::now();
+            let web_only = outcome
+                .tool_calls
+                .iter()
+                .all(|call| call.name == "web_fetch");
+            let count = outcome.tool_calls.len();
             let batch = execute_tool_batch(&shared, &control, outcome.tool_calls).await;
+            // Only consecutive failed fetch batches count. Never block a user-provided URL.
+            web_failures = if web_only && !batch.had_useful_result && !batch.cancelled {
+                web_failures.saturating_add(count)
+            } else {
+                0
+            };
             timing.add_tool(tool_started.elapsed());
             timing.approval_wait += batch.approval_wait;
             if batch.had_useful_result {
@@ -1170,6 +1185,18 @@ impl TurnControl {
 // ---------------------------------------------------------------------------
 // Tool execution
 // ---------------------------------------------------------------------------
+
+fn web_recovery_hint(failures: usize) -> Option<&'static str> {
+    match failures {
+        0 | 1 => None,
+        2 | 3 => Some(
+            "Multiple fetches failed. Before giving up, consider an independent public API or feed maintained by the publisher. A failed page does not rule out other public feeds. Stop guessing mirror URLs. Respect access restrictions.",
+        ),
+        _ => Some(
+            "Repeated web failures. Do not probe more speculative URLs or retry denied calls through shell. Use a verified alternate source or a URL requested by the user. If none is available, report what could not be verified.",
+        ),
+    }
+}
 
 struct ToolBatchResult {
     cancelled: bool,
@@ -2151,5 +2178,17 @@ pub async fn run_subagent(
             format!("{other:?}").to_lowercase(),
             report.error.unwrap_or_else(|| "no details".into())
         )),
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    #[test]
+    fn web_recovery_escalates_only_after_repeated_failures() {
+        use super::web_recovery_hint;
+        assert_eq!(web_recovery_hint(0), None);
+        assert_eq!(web_recovery_hint(1), None);
+        assert!(web_recovery_hint(2).unwrap().contains("mirror"));
+        assert!(web_recovery_hint(4).unwrap().contains("verified"));
     }
 }

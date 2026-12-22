@@ -441,7 +441,10 @@ pub fn build_body(cfg: &OpenAiChatConfig, req: &ModelRequest) -> Value {
                         obj.insert("content".into(), json!(text));
                     }
                 }
-                if cfg.reasoning_replay && !reasoning.is_empty() {
+                if cfg.reasoning_replay
+                    && !reasoning.is_empty()
+                    && (!is_deepseek_thinking_model(&req.model) || !req.tools.is_empty())
+                {
                     obj.insert("reasoning_content".into(), json!(reasoning));
                 }
                 messages.push(Value::Object(obj));
@@ -831,6 +834,14 @@ mod tests {
         assert_eq!(msgs[1]["content"], "hi");
         assert_eq!(msgs[2]["role"], "assistant");
         assert_eq!(msgs[2]["reasoning_content"], "think");
+        let mut plain = req.clone();
+        plain.model = "deepseek-flash".into();
+        plain.tools.clear();
+        assert!(
+            build_body(&cfg, &plain)["messages"][2]
+                .get("reasoning_content")
+                .is_none()
+        );
         assert_eq!(
             msgs[2]["tool_calls"][0]["function"]["arguments"],
             "{\"path\":\"x\"}"

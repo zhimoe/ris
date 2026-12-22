@@ -27,7 +27,7 @@ impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Fetch a public HTTP(S) URL and return structured JSON (with optional path/slice selection) or readable text from HTML. Use for APIs, documentation, release notes, issues and other web references.".into(),
+            description: "Fetch a known public URL. Prefer official APIs over guessed mirrors. For JSON select just the requested fields. Stop once fresh evidence is sufficient.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -137,9 +137,20 @@ impl Tool for WebFetchTool {
         }
         let raw = String::from_utf8_lossy(&bytes);
         let fetched_at = chrono::Utc::now().to_rfc3339();
-        if status.as_u16() == 401 || status.as_u16() == 403 {
+        if !status.is_success() {
+            let hint = match status.as_u16() {
+                401 | 403 => {
+                    "This URL requires access. For live data, prefer a distinct public first-party API or public web feed over third-party mirrors. Do not retry this URL via shell or change credentials."
+                }
+                404 | 410 => {
+                    "Path unavailable. Discover a published endpoint before trying another URL."
+                }
+                429 => "Rate limited. Respect Retry-After and avoid parallel retries.",
+                500..=599 => "Upstream failure. Prefer an independent verified source.",
+                _ => "Check the URL and response status before retrying.",
+            };
             let content = format!(
-                "URL: {}\nStatus: {}\nContent-Type: {}\n\n{}\n[hint] Source returned HTTP {} (unauthorized/forbidden). Try another legitimate public source instead of retrying unchanged.",
+                "URL: {}\nStatus: {}\nContent-Type: {}\n\n{}\n[hint] {}",
                 parsed,
                 status.as_u16(),
                 if content_type.is_empty() {
@@ -147,8 +158,8 @@ impl Tool for WebFetchTool {
                 } else {
                     &content_type
                 },
-                ris_protocol::truncate_chars(raw.trim(), max_chars.min(2_000)),
-                status.as_u16()
+                ris_protocol::truncate_chars(raw.trim(), max_chars.min(512)),
+                hint
             );
             return Ok(ToolOutcome::error(content, presentation));
         }
