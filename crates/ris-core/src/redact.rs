@@ -245,6 +245,7 @@ mod tests {
                 progress: None,
                 duration_ms: None,
                 file_changes: vec![],
+                images: vec![],
             },
             None,
         );

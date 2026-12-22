@@ -151,6 +151,10 @@ impl SessionStore for MemoryStore {
         Ok(path)
     }
 
+    fn spill_dir(&self, id: &SessionId) -> Option<PathBuf> {
+        Some(self.spill_root.join("spill").join(id.as_str()))
+    }
+
     async fn load_runtime_state(&self, id: &SessionId) -> Result<SessionRuntimeState, StoreError> {
         let inner = self.inner.lock().unwrap();
         if !inner.sessions.contains_key(id.as_str()) {

@@ -52,6 +52,8 @@ pub struct ToolOutput {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation: Option<ToolPresentation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::content::InputImage>,
 }
 
 /// UI presentation metadata returned alongside a tool result.

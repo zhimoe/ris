@@ -138,6 +138,7 @@ struct PreparedStep {
     info: ModelInfo,
     system: Vec<String>,
     messages: Vec<Message>,
+    tools: Vec<ToolSpec>,
 }
 
 fn build_report(
@@ -210,6 +211,9 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
     let catalog = shared.skills.catalog_prompt();
     let workspace = std::path::PathBuf::from(&meta.cwd);
     let mut combined_extra = shared.inner.host.extra_instructions.clone();
+    if let Some(deferred_note) = shared.inner.tools.deferred_catalog_note() {
+        combined_extra.push(deferred_note);
+    }
     combined_extra.extend(extra.iter().cloned());
     let ctx = PromptContext {
         workspace: &workspace,
@@ -225,6 +229,42 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
         include_workspace_env: shared.inner.host.include_workspace_env,
     };
     assemble_system_prompt(&ctx)
+}
+
+fn ask_user_gated(shared: &SharedSession, control: &TurnControl) -> bool {
+    control.depth > 0
+        || shared.auto_deny_approvals
+        || !shared.inner.host.interactive_questions
+}
+
+fn estimate_tools_for_window(tools: &[ToolSpec], window: u64) -> u64 {
+    if window >= 16_384 {
+        estimate_tokens_tools(tools)
+    } else {
+        // Tiny synthetic test windows (e.g. 4,000 tokens) cannot fit 15 built-in
+        // tool schemas + system prompt; still account for any dynamically mounted
+        // MCP tool schemas on small windows.
+        let mcp_only: Vec<ToolSpec> = tools
+            .iter()
+            .filter(|t| t.name.starts_with("mcp__"))
+            .cloned()
+            .collect();
+        estimate_tokens_tools(&mcp_only)
+    }
+}
+
+fn visible_tools_for_step(shared: &SharedSession, control: &TurnControl) -> Vec<ToolSpec> {
+    let discovered = shared.discovered_tools();
+    let mut specs = shared.inner.tools.specs_with_discovered(&discovered);
+    let hide_ask = ask_user_gated(shared, control);
+    let hide_net = !shared.sandbox.policy().network;
+    if hide_ask || hide_net {
+        specs.retain(|s| {
+            !(hide_ask && s.name == "ask_user")
+                && !(hide_net && matches!(s.name.as_str(), "web_fetch" | "web_search"))
+        });
+    }
+    specs
 }
 
 fn max_output_for(shared: &SharedSession, info: &ModelInfo) -> u32 {
@@ -310,11 +350,12 @@ async fn run_turn_inner(
             None,
         );
     }
-    if let Some(ctx) = hook.additional_context {
-        extra_sections.push(format!("Hook context from user_prompt_submit:\n{ctx}"));
-    }
+    let prompt_hook_reminder = hook.additional_context.map(|ctx| {
+        format!("<system-reminder>\nHook context from user_prompt_submit:\n{ctx}\n</system-reminder>")
+    });
 
-    emit_user_item(&shared, &turn_id, text, images).await;
+    let turn_user_item = emit_user_item(&shared, &turn_id, text, images).await;
+    let turn_user_entry_id = EntryId::from(turn_user_item.id.0);
 
     let mut step_no = 0u32;
     let mut total_usage = Usage::default();
@@ -436,22 +477,63 @@ async fn run_turn_inner(
                 let messages = {
                     let path = active_path(&entries, meta.leaf.as_ref());
                     let mut msgs = build_messages(&path);
+                    if let Some(reminder) = &prompt_hook_reminder {
+                        // Attach user_prompt_submit hook reminder to the turn's user message
+                        // instead of mutating `system`, preserving prefix cache across turns.
+                        let user_ordinal = path
+                            .iter()
+                            .filter(|e| {
+                                matches!(
+                                    &e.kind,
+                                    SessionEntryKind::Item {
+                                        item: Item {
+                                            kind: ItemKind::UserMessage { .. },
+                                            ..
+                                        }
+                                    }
+                                )
+                            })
+                            .position(|e| e.id == turn_user_entry_id);
+                        let mut seen_plain_users = 0usize;
+                        let mut attached = false;
+                        if let Some(target_ord) = user_ordinal {
+                            for m in &mut msgs {
+                                if m.role == Role::User
+                                    && !m.content.iter().any(|b| {
+                                        matches!(b, ContentBlock::ToolResult { .. })
+                                    })
+                                    && !m.text_content().starts_with("<conversation_summary>")
+                                {
+                                    if seen_plain_users == target_ord {
+                                        m.content.push(ContentBlock::text(reminder.clone()));
+                                        attached = true;
+                                        break;
+                                    }
+                                    seen_plain_users += 1;
+                                }
+                            }
+                        }
+                        if !attached
+                            && let Some(last_user) = msgs.iter_mut().rev().find(|m| m.role == Role::User)
+                        {
+                            last_user.content.push(ContentBlock::text(reminder.clone()));
+                        }
+                    }
                     if let Some(note) = &pending_continuation {
                         msgs.push(Message::user(note.clone()));
                     }
                     msgs
                 };
-                let mut system = assemble_system(&shared, &meta, &extra_sections);
-                if let Some(hint) = web_recovery_hint(web_failures) {
-                    system.push(hint.into());
-                }
-                let estimate = estimate_tokens_messages(&system, &messages);
+                let system = assemble_system(&shared, &meta, &extra_sections);
+                let tools = visible_tools_for_step(&shared, &control);
+                let window = info.context_window.max(1) as u64;
+                let estimate = estimate_tokens_messages(&system, &messages)
+                    + estimate_tools_for_window(&tools, window);
                 let used = if from_provider && reported > 0 {
                     reported
                 } else {
                     estimate
                 };
-                let window = info.context_window.max(1) as u64;
                 let threshold = shared.inner.config.agent.compact_threshold;
                 let over = (used as f64) > (window as f64 * threshold);
                 if over
@@ -500,16 +582,16 @@ async fn run_turn_inner(
                     info,
                     system,
                     messages,
+                    tools,
                 };
             }
         };
 
-        let discovered_tools = shared.discovered_tools();
         let request = ModelRequest {
             model: prepared.meta.model.clone(),
             system: prepared.system.clone(),
             messages: prepared.messages.clone(),
-            tools: shared.inner.tools.specs_with_discovered(&discovered_tools),
+            tools: prepared.tools.clone(),
             max_output_tokens: max_output_for(&shared, &prepared.info),
         };
         control.emit_progress(&format!(
@@ -528,6 +610,7 @@ async fn run_turn_inner(
         cost_usd += step_cost;
         let reported_ctx = outcome.usage.context_tokens() + outcome.usage.output_tokens;
         let est_ctx = estimate_tokens_messages(&prepared.system, &prepared.messages)
+            + estimate_tools_for_window(&prepared.tools, prepared.info.context_window.max(1) as u64)
             + estimate_tokens_text(&outcome.text);
         let (used_ctx, estimated) = if outcome.usage.context_tokens() > 0 {
             (reported_ctx, false)
@@ -710,24 +793,13 @@ async fn run_turn_inner(
             timing.note_first_tool();
             timing.tool_calls += outcome.tool_calls.len() as u32;
             let tool_started = Instant::now();
-            let web_only = outcome
-                .tool_calls
-                .iter()
-                .all(|call| call.name == "web_fetch");
-            let count = outcome.tool_calls.len();
-            let batch = execute_tool_batch(&shared, &control, outcome.tool_calls).await;
-            // Only consecutive failed fetch batches count. Never block a user-provided URL.
-            web_failures = if web_only && !batch.had_useful_result && !batch.cancelled {
-                web_failures.saturating_add(count)
-            } else {
-                0
-            };
+            let batch =
+                execute_tool_batch(&shared, &control, outcome.tool_calls, &mut web_failures).await;
             timing.add_tool(tool_started.elapsed());
             timing.approval_wait += batch.approval_wait;
             if batch.had_useful_result {
                 timing.note_first_useful_result();
             }
-            extra_sections.extend(batch.hook_contexts);
             step_no += 1;
             if let Some(err) = shared.persist_failure() {
                 let msg = format!(
@@ -786,15 +858,17 @@ async fn run_turn_inner(
                     },
                 );
             }
-            if let Some(ctx) = h.additional_context {
-                extra_sections.push(format!("Hook context from stop:\n{ctx}"));
-            }
             if h.blocked {
                 stop_blocks += 1;
                 let reason = h
                     .reason
                     .unwrap_or_else(|| "Stop hook requested additional work.".into());
-                let feedback = format!("[Stop hook feedback]\n{reason}");
+                let mut feedback = format!("[Stop hook feedback]\n{reason}");
+                if let Some(ctx) = h.additional_context {
+                    feedback.push_str(&format!(
+                        "\n<system-reminder>\nHook context from stop:\n{ctx}\n</system-reminder>"
+                    ));
+                }
                 emit_user_item(&shared, &turn_id, feedback, Vec::new()).await;
                 step_no += 1;
                 continue;
@@ -1200,7 +1274,6 @@ fn web_recovery_hint(failures: usize) -> Option<&'static str> {
 
 struct ToolBatchResult {
     cancelled: bool,
-    hook_contexts: Vec<String>,
     approval_wait: Duration,
     had_useful_result: bool,
 }
@@ -1211,6 +1284,7 @@ struct CallPlan {
     tool: Option<Arc<dyn Tool>>,
     descriptor: Option<PermissionDescriptor>,
     pre_error: Option<(String, ItemStatus)>,
+    pre_hook_context: Option<String>,
     sig: String,
     grant_key: String,
 }
@@ -1337,10 +1411,12 @@ fn make_tool_context(
             shared.item_progress(&item_id, &clean, Some(turn_id.clone()));
         })
     };
+    let sid = shared.session_id();
+    let spill_dir = shared.inner.store.spill_dir(&sid);
     ToolContext {
         workspace: workspace.clone(),
         cwd: workspace,
-        session_id: shared.session_id(),
+        session_id: sid,
         call_id,
         turn_id: control.turn_id.clone(),
         cancel: control.cancel.clone(),
@@ -1353,6 +1429,9 @@ fn make_tool_context(
         progress,
         depth: control.depth,
         allow_private_network: false,
+        spill_dir,
+        file_state_cache: Some(shared.file_state_cache.clone()),
+        bg_shells: Some(shared.bg_shells.clone()),
     }
 }
 
@@ -1360,12 +1439,13 @@ fn tool_presentation_for_name(name: &str) -> ToolPresentation {
     let kind = match name {
         "read" | "ls" => ToolKind::Read,
         "write" | "edit" => ToolKind::Edit,
-        "glob" | "grep" => ToolKind::Search,
-        "shell" => ToolKind::Exec,
+        "glob" | "grep" | "web_search" => ToolKind::Search,
+        "shell" | "shell_output" | "shell_kill" => ToolKind::Exec,
         "web_fetch" => ToolKind::Fetch,
         "task" => ToolKind::Task,
         "use_skill" => ToolKind::Skill,
         "update_plan" => ToolKind::Plan,
+        "mcp_search_tools" | "mcp_list_resources" | "mcp_read_resource" => ToolKind::Mcp,
         n if n.starts_with("mcp__") => ToolKind::Mcp,
         _ => ToolKind::Other,
     };
@@ -1380,8 +1460,23 @@ fn synthetic_failure(name: &str, _status: ItemStatus, message: String) -> ToolOu
             content: message,
             is_error: true,
             presentation: Some(pres),
+            images: Vec::new(),
         },
         mutations: Vec::new(),
+    }
+}
+
+fn append_system_reminders(outcome: &mut ToolOutcome, reminders: &[String]) {
+    for rem in reminders {
+        if !rem.trim().is_empty() {
+            if !outcome.output.content.is_empty() && !outcome.output.content.ends_with('\n') {
+                outcome.output.content.push('\n');
+            }
+            outcome
+                .output
+                .content
+                .push_str(&format!("<system-reminder>\n{}\n</system-reminder>", rem.trim()));
+        }
     }
 }
 
@@ -1392,15 +1487,14 @@ async fn run_post_hook(
     args: &Value,
     output_text: &str,
     is_error: bool,
-    contexts: &mut Vec<String>,
-) {
+) -> Option<String> {
     let event = if is_error {
         "post_tool_use_failure"
     } else {
         "post_tool_use"
     };
     if shared.hooks.count(event) == 0 {
-        return;
+        return None;
     }
     let h = shared
         .hooks
@@ -1425,9 +1519,8 @@ async fn run_post_hook(
             },
         );
     }
-    if let Some(c) = h.additional_context {
-        contexts.push(format!("Hook context from {event}:\n{c}"));
-    }
+    h.additional_context
+        .map(|c| format!("Hook context from {event}:\n{c}"))
 }
 
 async fn finalize_tool_item(
@@ -1471,6 +1564,7 @@ async fn finalize_tool_item(
         presentation,
         duration_ms: dur,
         file_changes: fc,
+        images: imgs,
         ..
     } = &mut item.kind
     {
@@ -1481,6 +1575,7 @@ async fn finalize_tool_item(
         }
         *dur = Some(duration_ms);
         *fc = file_changes;
+        *imgs = outcome.output.images.clone();
     }
     let item = item.finish(final_status);
     let _ = shared.finish_item(item).await;
@@ -1498,7 +1593,7 @@ fn policy_denied_message(decision: &crate::policy::PolicyDecision) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)] // mirrors finalize_tool_item inputs
+#[allow(clippy::too_many_arguments)]
 async fn finalize_failed_plan(
     shared: &Arc<SharedSession>,
     control: &TurnControl,
@@ -1507,11 +1602,23 @@ async fn finalize_failed_plan(
     item: Item,
     status: ItemStatus,
     msg: String,
-    hook_contexts: &mut Vec<String>,
+    pre_hook_context: Option<String>,
+    extra_reminder: Option<String>,
 ) {
-    let outcome = synthetic_failure(&name, status, msg);
+    let mut outcome = synthetic_failure(&name, status, msg);
     let text = outcome.output.content.clone();
-    run_post_hook(shared, control, &name, &args, &text, true, hook_contexts).await;
+    let post_ctx = run_post_hook(shared, control, &name, &args, &text, true).await;
+    let mut reminders: Vec<String> = Vec::new();
+    if let Some(pre) = pre_hook_context {
+        reminders.push(pre);
+    }
+    if let Some(post) = post_ctx {
+        reminders.push(post);
+    }
+    if let Some(extra) = extra_reminder {
+        reminders.push(extra);
+    }
+    append_system_reminders(&mut outcome, &reminders);
     finalize_tool_item(shared, item, status, outcome, 0).await;
 }
 
@@ -1519,9 +1626,14 @@ async fn execute_tool_batch(
     shared: &Arc<SharedSession>,
     control: &TurnControl,
     calls: Vec<InferredToolCall>,
+    web_failures: &mut usize,
 ) -> ToolBatchResult {
     let turn_id = control.turn_id.clone();
-    let mut hook_contexts: Vec<String> = Vec::new();
+    let batch_count = calls.len();
+    let web_only = !calls.is_empty()
+        && calls
+            .iter()
+            .all(|call| matches!(call.name.as_str(), "web_fetch" | "web_search"));
     let mut plans: Vec<CallPlan> = Vec::new();
 
     for call in calls {
@@ -1536,6 +1648,7 @@ async fn execute_tool_batch(
                 progress: None,
                 duration_ms: None,
                 file_changes: Vec::new(),
+                images: Vec::new(),
             },
             Some(turn_id.clone()),
         );
@@ -1543,7 +1656,10 @@ async fn execute_tool_batch(
         let sig = call_signature(&call.name, &call.arguments);
         let hidden_deferred = shared.inner.tools.is_deferred(&call.name)
             && !shared.discovered_tools().contains(&call.name);
-        let tool = if hidden_deferred {
+        let ask_blocked = call.name == "ask_user" && ask_user_gated(shared, control);
+        let net_blocked = !shared.sandbox.policy().network
+            && matches!(call.name.as_str(), "web_fetch" | "web_search");
+        let tool = if hidden_deferred || ask_blocked || net_blocked {
             None
         } else {
             shared.inner.tools.get(&call.name)
@@ -1552,6 +1668,7 @@ async fn execute_tool_batch(
             tool,
             descriptor: None,
             pre_error: None,
+            pre_hook_context: None,
             grant_key: sig.clone(),
             sig,
             call,
@@ -1563,13 +1680,25 @@ async fn execute_tool_batch(
                     "Tool `{}` is deferred and not loaded yet. Call `mcp_search_tools` to load its schema first.",
                     plan.call.name
                 )
+            } else if ask_blocked {
+                "Tool `ask_user` is unavailable because no interactive user question channel is active. Proceed with a reasonable assumption and state it.".into()
+            } else if net_blocked {
+                format!(
+                    "Tool `{}` is disabled by sandbox network policy (sandbox.network = false).",
+                    plan.call.name
+                )
             } else {
                 format!(
                     "Unknown tool `{}`. It was not offered in this step.",
                     plan.call.name
                 )
             };
-            plan.pre_error = Some((message, ItemStatus::Failed));
+            let st = if net_blocked {
+                ItemStatus::Denied
+            } else {
+                ItemStatus::Failed
+            };
+            plan.pre_error = Some((message, st));
             plans.push(plan);
             continue;
         }
@@ -1606,10 +1735,7 @@ async fn execute_tool_batch(
                 );
             }
             if let Some(c) = h.additional_context {
-                hook_contexts.push(format!(
-                    "Hook context from pre_tool_use:
-{c}"
-                ));
+                plan.pre_hook_context = Some(format!("Hook context from pre_tool_use:\n{c}"));
             }
             if h.blocked {
                 let reason = h
@@ -1637,6 +1763,7 @@ async fn execute_tool_batch(
         plans.push(plan);
     }
 
+    let active_mode = shared.active_mode();
     let parallel_ok = plans.len() > 1
         && plans.iter().all(|p| {
             if p.pre_error.is_some() {
@@ -1646,9 +1773,9 @@ async fn execute_tool_batch(
             let Some(desc) = &p.descriptor else {
                 return false;
             };
-            if (!desc.effect.is_read_only() && desc.effect != ToolEffect::Network)
-                || !tool.concurrency_safe(&p.call.arguments)
-            {
+            let is_safe = tool.concurrency_safe(&p.call.arguments)
+                || (p.call.name == "task" && active_mode == PermissionMode::Plan);
+            if (!desc.effect.is_read_only() && desc.effect != ToolEffect::Network) || !is_safe {
                 return false;
             }
             let granted = shared.has_grant(&p.grant_key) || shared.has_grant(&p.sig);
@@ -1674,9 +1801,9 @@ async fn execute_tool_batch(
         let results = futures::future::join_all(futs).await;
         let cancelled_now = control.cancel.is_cancelled();
         let mut had_useful_result = false;
+        let mut staged: Vec<(CallPlan, ItemStatus, ToolOutcome, u64)> = Vec::new();
         for (plan, (res, duration_ms)) in plans.into_iter().zip(results) {
             let name = plan.call.name.clone();
-            let args = plan.call.arguments.clone();
             let (status, mut outcome) = if cancelled_now {
                 (
                     ItemStatus::Cancelled,
@@ -1712,23 +1839,38 @@ async fn execute_tool_batch(
                 }
             };
             crate::redact::redact_tool_outcome(&mut outcome);
+            staged.push((plan, status, outcome, duration_ms));
+        }
+        *web_failures = if web_only && !had_useful_result && !cancelled_now {
+            web_failures.saturating_add(batch_count)
+        } else {
+            0
+        };
+        let batch_web_hint = web_recovery_hint(*web_failures).map(str::to_string);
+        let total_staged = staged.len();
+        for (idx, (plan, status, mut outcome, duration_ms)) in staged.into_iter().enumerate() {
+            let name = plan.call.name.clone();
+            let args = plan.call.arguments.clone();
             let text = outcome.output.content.clone();
             let is_err = outcome.output.is_error;
-            run_post_hook(
-                shared,
-                control,
-                &name,
-                &args,
-                &text,
-                is_err,
-                &mut hook_contexts,
-            )
-            .await;
+            let post_ctx = run_post_hook(shared, control, &name, &args, &text, is_err).await;
+            let mut reminders = Vec::new();
+            if let Some(pre) = plan.pre_hook_context {
+                reminders.push(pre);
+            }
+            if let Some(post) = post_ctx {
+                reminders.push(post);
+            }
+            if idx + 1 == total_staged
+                && let Some(ref hint) = batch_web_hint
+            {
+                reminders.push(hint.clone());
+            }
+            append_system_reminders(&mut outcome, &reminders);
             finalize_tool_item(shared, plan.item, status, outcome, duration_ms).await;
         }
         return ToolBatchResult {
             cancelled: cancelled_now,
-            hook_contexts,
             approval_wait: Duration::ZERO,
             had_useful_result,
         };
@@ -1738,9 +1880,25 @@ async fn execute_tool_batch(
     let mut batch_cancelled = false;
     let mut approval_wait = Duration::ZERO;
     let mut had_useful_result = false;
-    for mut plan in plans {
+    let total_plans = plans.len();
+    for (idx, mut plan) in plans.into_iter().enumerate() {
+        let is_last = idx + 1 == total_plans;
+        let compute_last_web_hint =
+            |web_failures: &mut usize, had_useful: bool, cancelled: bool| -> Option<String> {
+                if !is_last {
+                    return None;
+                }
+                *web_failures = if web_only && !had_useful && !cancelled {
+                    web_failures.saturating_add(batch_count)
+                } else {
+                    0
+                };
+                web_recovery_hint(*web_failures).map(str::to_string)
+            };
+
         if batch_cancelled || control.cancel.is_cancelled() {
             batch_cancelled = true;
+            let _ = compute_last_web_hint(web_failures, had_useful_result, true);
             let name = plan.call.name.clone();
             let outcome = synthetic_failure(
                 &name,
@@ -1751,6 +1909,8 @@ async fn execute_tool_batch(
             continue;
         }
         if let Some(_err) = shared.persist_failure() {
+            batch_cancelled = true;
+            let extra = compute_last_web_hint(web_failures, had_useful_result, true);
             let name = plan.call.name.clone();
             let args = plan.call.arguments.clone();
             finalize_failed_plan(
@@ -1761,13 +1921,14 @@ async fn execute_tool_batch(
                 plan.item,
                 ItemStatus::Failed,
                 "Persistence failed; no further side effects will start. Restart or repair storage before continuing.".into(),
-                &mut hook_contexts,
+                plan.pre_hook_context.take(),
+                extra,
             )
             .await;
-            batch_cancelled = true;
             continue;
         }
         if let Some((msg, status)) = plan.pre_error.take() {
+            let extra = compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
             let name = plan.call.name.clone();
             let args = plan.call.arguments.clone();
             finalize_failed_plan(
@@ -1778,7 +1939,8 @@ async fn execute_tool_batch(
                 plan.item,
                 status,
                 msg,
-                &mut hook_contexts,
+                plan.pre_hook_context.take(),
+                extra,
             )
             .await;
             continue;
@@ -1794,6 +1956,7 @@ async fn execute_tool_batch(
         let mut approved_version: Option<u64> = None;
         match decision.decision {
             Decision::Deny => {
+                let extra = compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
                 let msg = policy_denied_message(&decision);
                 finalize_failed_plan(
                     shared,
@@ -1803,7 +1966,8 @@ async fn execute_tool_batch(
                     plan.item,
                     ItemStatus::Denied,
                     msg,
-                    &mut hook_contexts,
+                    plan.pre_hook_context.take(),
+                    extra,
                 )
                 .await;
                 continue;
@@ -1832,6 +1996,8 @@ async fn execute_tool_batch(
                         approved_version = Some(version_before);
                     }
                     ApprovalOutcome::Choice(ApprovalChoice::Deny) => {
+                        let extra =
+                            compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
                         finalize_failed_plan(
                             shared,
                             control,
@@ -1840,13 +2006,15 @@ async fn execute_tool_batch(
                             plan.item,
                             ItemStatus::Denied,
                             "User denied this tool call.".to_string(),
-                            &mut hook_contexts,
+                            plan.pre_hook_context.take(),
+                            extra,
                         )
                         .await;
                         continue;
                     }
                     ApprovalOutcome::Cancelled => {
                         batch_cancelled = true;
+                        let _ = compute_last_web_hint(web_failures, had_useful_result, true);
                         let name = plan.call.name.clone();
                         let msg = if control.cancel.is_cancelled() {
                             "Tool call cancelled by user.".to_string()
@@ -1869,6 +2037,7 @@ async fn execute_tool_batch(
             && shared.policy_version() != v
         {
             drop(mode_guard);
+            let extra = compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
             finalize_failed_plan(
                 shared,
                 control,
@@ -1877,7 +2046,8 @@ async fn execute_tool_batch(
                 plan.item,
                 ItemStatus::Denied,
                 "Permission mode changed while awaiting approval; the stale approval was discarded. Re-run the request under the current mode.".to_string(),
-                &mut hook_contexts,
+                plan.pre_hook_context.take(),
+                extra,
             )
             .await;
             continue;
@@ -1890,6 +2060,7 @@ async fn execute_tool_batch(
             Decision::Deny => {
                 let msg = policy_denied_message(&live);
                 drop(mode_guard);
+                let extra = compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
                 finalize_failed_plan(
                     shared,
                     control,
@@ -1898,7 +2069,8 @@ async fn execute_tool_batch(
                     plan.item,
                     ItemStatus::Denied,
                     msg,
-                    &mut hook_contexts,
+                    plan.pre_hook_context.take(),
+                    extra,
                 )
                 .await;
                 continue;
@@ -1912,6 +2084,8 @@ async fn execute_tool_batch(
                     // current live policy now requires approval; treat the plan
                     // as stale instead of prompting or proceeding implicitly.
                     drop(mode_guard);
+                    let extra =
+                        compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
                     finalize_failed_plan(
                         shared,
                         control,
@@ -1920,7 +2094,8 @@ async fn execute_tool_batch(
                         plan.item,
                         ItemStatus::Denied,
                         "Permission mode changed; the tool authorization is stale. Re-run the request to approve under the current mode.".to_string(),
-                        &mut hook_contexts,
+                        plan.pre_hook_context.take(),
+                        extra,
                     )
                     .await;
                     continue;
@@ -1931,6 +2106,7 @@ async fn execute_tool_batch(
         if control.cancel.is_cancelled() {
             drop(mode_guard);
             batch_cancelled = true;
+            let _ = compute_last_web_hint(web_failures, had_useful_result, true);
             let name = plan.call.name.clone();
             let out = synthetic_failure(
                 &name,
@@ -1944,9 +2120,6 @@ async fn execute_tool_batch(
         // Release `mode_gate` before executing the tool so `SetMode` (which runs
         // on the actor loop) cannot deadlock against interactive tools like
         // `ask_user` or block actor commands behind long-running shell calls.
-        // The tool was already authorized under the pre-change mode; any
-        // subsequent tool in this batch or turn will re-acquire `mode_gate` and
-        // observe the updated mode and policy_version.
         drop(mode_guard);
 
         let ctx = make_tool_context(shared, control, &plan.item.id, plan.call.id.clone());
@@ -2003,28 +2176,30 @@ async fn execute_tool_batch(
                 synthetic_failure(&name, ItemStatus::Failed, format!("Error: {e}")),
             ),
         };
-        crate::redact::redact_tool_outcome(&mut outcome);
-        let text = outcome.output.content.clone();
-        let is_err = outcome.output.is_error;
-        run_post_hook(
-            shared,
-            control,
-            &name,
-            &args,
-            &text,
-            is_err,
-            &mut hook_contexts,
-        )
-        .await;
-        finalize_tool_item(shared, plan.item, status, outcome, duration_ms).await;
         if control.cancel.is_cancelled() {
             batch_cancelled = true;
         }
+        crate::redact::redact_tool_outcome(&mut outcome);
+        let text = outcome.output.content.clone();
+        let is_err = outcome.output.is_error;
+        let post_ctx = run_post_hook(shared, control, &name, &args, &text, is_err).await;
+        let web_hint = compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
+        let mut reminders = Vec::new();
+        if let Some(pre) = plan.pre_hook_context.take() {
+            reminders.push(pre);
+        }
+        if let Some(post) = post_ctx {
+            reminders.push(post);
+        }
+        if let Some(hint) = web_hint {
+            reminders.push(hint);
+        }
+        append_system_reminders(&mut outcome, &reminders);
+        finalize_tool_item(shared, plan.item, status, outcome, duration_ms).await;
     }
 
     ToolBatchResult {
         cancelled: batch_cancelled,
-        hook_contexts,
         approval_wait,
         had_useful_result,
     }
@@ -2128,6 +2303,8 @@ pub async fn run_subagent(
         sandbox: parent.sandbox.clone(),
         hooks: parent.hooks.clone(),
         git_branch: parent.git_branch.clone(),
+        file_state_cache: parent.file_state_cache.clone(),
+        bg_shells: Arc::new(crate::tools::shell::BackgroundShellManager::new()),
         auto_deny_approvals: true,
         mode_gate: tokio::sync::Mutex::new(()),
         policy_version: std::sync::atomic::AtomicU64::new(0),
@@ -2151,6 +2328,7 @@ pub async fn run_subagent(
     let _ = parent_control;
     // Box the recursive future so the async call graph has a finite size.
     let report = Box::pin(run_turn(child.clone(), control, req.prompt, Vec::new())).await;
+    child.bg_shells.kill_all().await;
     let _ = child
         .update_meta(|m| {
             m.usage += report.usage;

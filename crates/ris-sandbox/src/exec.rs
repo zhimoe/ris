@@ -2,13 +2,55 @@ use crate::SandboxError;
 use crate::policy::SandboxPolicy;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const DEFAULT_OUTPUT_CAP: usize = 4 * 1024 * 1024;
+const BG_BUFFER_CAP: usize = 2 * 1024 * 1024;
+
+/// Provider API keys and Ris auth tokens stripped from child process environments
+/// by default on Unix, macOS, and Windows.
+const STRIPPED_SECRET_ENV_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENERATIVE_AI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "KIMI_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "COHERE_API_KEY",
+    "CEREBRAS_API_KEY",
+    "SILICONFLOW_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "ZHIPU_API_KEY",
+    "MINIMAX_API_KEY",
+    "ARK_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "RIS_API_KEY",
+    "RIS_TOKEN",
+    "RIS_SERVER_TOKEN",
+];
+
+pub fn is_stripped_secret_env(key: &str) -> bool {
+    STRIPPED_SECRET_ENV_KEYS
+        .iter()
+        .any(|secret| key.eq_ignore_ascii_case(secret))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ExecRequest {
@@ -130,15 +172,12 @@ pub async fn read_capped<R: AsyncRead + Unpin>(reader: R, cap: usize) -> (Vec<u8
     (out, truncated)
 }
 
-/// Run a process, optionally wrapped by a sandbox launcher prefix
-/// (`(program, leading_args)` prepended before the actual command).
-pub(crate) async fn run_process(
+fn build_tokio_command(
     request: &ExecRequest,
     policy: &SandboxPolicy,
     launcher: Option<(&str, Vec<String>)>,
-    cancel: Option<CancellationToken>,
-) -> Result<ExecOutput, SandboxError> {
-    let started = Instant::now();
+    default_env: &[(&str, String)],
+) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(request.program.clone());
     #[cfg(windows)]
     {
@@ -173,6 +212,24 @@ pub(crate) async fn run_process(
     cmd.current_dir(&cwd);
     if request.clear_env {
         cmd.env_clear();
+    } else {
+        // Strip provider API keys and secret tokens from inherited child environment.
+        for (k, _) in std::env::vars_os() {
+            if let Some(ks) = k.to_str()
+                && is_stripped_secret_env(ks)
+            {
+                cmd.env_remove(&k);
+            }
+        }
+    }
+    for (k, v) in default_env {
+        if !request
+            .env
+            .iter()
+            .any(|(rk, _)| rk.eq_ignore_ascii_case(k))
+        {
+            cmd.env(k, v);
+        }
     }
     for (k, v) in &request.env {
         cmd.env(k, v);
@@ -197,6 +254,29 @@ pub(crate) async fn run_process(
             });
         }
     }
+    cmd
+}
+
+/// Run a process, optionally wrapped by a sandbox launcher prefix
+/// (`(program, leading_args)` prepended before the actual command).
+pub(crate) async fn run_process(
+    request: &ExecRequest,
+    policy: &SandboxPolicy,
+    launcher: Option<(&str, Vec<String>)>,
+    cancel: Option<CancellationToken>,
+) -> Result<ExecOutput, SandboxError> {
+    run_process_with_env(request, policy, launcher, &[], cancel).await
+}
+
+pub(crate) async fn run_process_with_env(
+    request: &ExecRequest,
+    policy: &SandboxPolicy,
+    launcher: Option<(&str, Vec<String>)>,
+    default_env: &[(&str, String)],
+    cancel: Option<CancellationToken>,
+) -> Result<ExecOutput, SandboxError> {
+    let started = Instant::now();
+    let mut cmd = build_tokio_command(request, policy, launcher, default_env);
 
     let mut child = cmd
         .spawn()
@@ -317,14 +397,323 @@ pub(crate) async fn run_process(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Background processes
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct BgOutputSnapshot {
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub killed: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+struct StreamRing {
+    buf: Vec<u8>,
+    /// Absolute byte offset corresponding to `buf[0]`.
+    base_offset: usize,
+    /// Current consumer cursor (absolute offset).
+    read_cursor: usize,
+    truncated: bool,
+}
+
+impl StreamRing {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            base_offset: 0,
+            read_cursor: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= BG_BUFFER_CAP {
+            let drop_before = chunk.len() - BG_BUFFER_CAP;
+            self.base_offset += self.buf.len() + drop_before;
+            self.buf.clear();
+            self.buf.extend_from_slice(&chunk[drop_before..]);
+            self.truncated = true;
+        } else {
+            if self.buf.len() + chunk.len() > BG_BUFFER_CAP {
+                let overflow = self.buf.len() + chunk.len() - BG_BUFFER_CAP;
+                self.buf.drain(..overflow);
+                self.base_offset += overflow;
+                self.truncated = true;
+            }
+            self.buf.extend_from_slice(chunk);
+        }
+        if self.read_cursor < self.base_offset {
+            self.read_cursor = self.base_offset;
+        }
+    }
+
+    fn has_unread(&self) -> bool {
+        self.read_cursor < self.base_offset + self.buf.len()
+    }
+
+    fn take_string(&mut self, from_start: bool) -> String {
+        let start_abs = if from_start {
+            self.base_offset
+        } else {
+            self.read_cursor.max(self.base_offset)
+        };
+        let rel_start = start_abs.saturating_sub(self.base_offset).min(self.buf.len());
+        self.read_cursor = self.base_offset + self.buf.len();
+        String::from_utf8_lossy(&self.buf[rel_start..]).into_owned()
+    }
+}
+
+struct BgState {
+    stdout: StreamRing,
+    stderr: StreamRing,
+    finished: bool,
+    killed: bool,
+    exit_code: Option<i32>,
+    started: Instant,
+    finished_at: Option<Instant>,
+}
+
+pub struct BackgroundProcess {
+    pid: Option<u32>,
+    state: Arc<Mutex<BgState>>,
+    notify: Arc<Notify>,
+    cancel: CancellationToken,
+}
+
+impl BackgroundProcess {
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.state.lock().unwrap().finished
+    }
+
+    pub fn snapshot(&self, from_start: bool) -> BgOutputSnapshot {
+        let mut st = self.state.lock().unwrap();
+        let stdout = st.stdout.take_string(from_start);
+        let stderr = st.stderr.take_string(from_start);
+        let truncated = st.stdout.truncated || st.stderr.truncated;
+        let elapsed = st
+            .finished_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(st.started)
+            .as_millis() as u64;
+        BgOutputSnapshot {
+            running: !st.finished,
+            exit_code: st.exit_code,
+            killed: st.killed,
+            stdout,
+            stderr,
+            truncated,
+            duration_ms: elapsed,
+        }
+    }
+
+    pub async fn wait_and_snapshot(&self, wait_ms: u64, from_start: bool) -> BgOutputSnapshot {
+        if wait_ms > 0 {
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            loop {
+                let notified = self.notify.notified();
+                {
+                    let st = self.state.lock().unwrap();
+                    if st.finished
+                        || (!from_start && (st.stdout.has_unread() || st.stderr.has_unread()))
+                    {
+                        break;
+                    }
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                if tokio::time::timeout(deadline - now, notified)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+        self.snapshot(from_start)
+    }
+
+    pub async fn kill(&self) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.finished {
+                return;
+            }
+            st.killed = true;
+        }
+        self.cancel.cancel();
+        kill_tree(self.pid).await;
+        // Wait briefly for reaper task to record terminal status.
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                let notified = self.notify.notified();
+                if self.state.lock().unwrap().finished {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for BackgroundProcess {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let should_kill = !self.state.lock().unwrap().finished;
+        if should_kill {
+            kill_tree_sync(self.pid);
+        }
+    }
+}
+
+pub(crate) async fn spawn_background_with_env(
+    request: &ExecRequest,
+    policy: &SandboxPolicy,
+    launcher: Option<(&str, Vec<String>)>,
+    default_env: &[(&str, String)],
+) -> Result<BackgroundProcess, SandboxError> {
+    let mut cmd = build_tokio_command(request, policy, launcher, default_env);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| SandboxError::Spawn(format!("{}: {e}", request.program)))?;
+    let pid = child.id();
+
+    if let Some(stdin_text) = &request.stdin
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let data = stdin_text.clone().into_bytes();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&data).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
+
+    let state = Arc::new(Mutex::new(BgState {
+        stdout: StreamRing::new(),
+        stderr: StreamRing::new(),
+        finished: false,
+        killed: false,
+        exit_code: None,
+        started: Instant::now(),
+        finished_at: None,
+    }));
+    let notify = Arc::new(Notify::new());
+    let cancel = CancellationToken::new();
+
+    if let Some(mut stdout) = child.stdout.take() {
+        let state = state.clone();
+        let notify = notify.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    r = stdout.read(&mut buf) => match r {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            state.lock().unwrap().stdout.push(&buf[..n]);
+                            notify.notify_waiters();
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let state = state.clone();
+        let notify = notify.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 8192];
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    r = stderr.read(&mut buf) => match r {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            state.lock().unwrap().stderr.push(&buf[..n]);
+                            notify.notify_waiters();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let notify = notify.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let status = tokio::select! {
+                res = child.wait() => res.ok(),
+                _ = cancel.cancelled() => {
+                    kill_tree(pid).await;
+                    tokio::time::timeout(Duration::from_secs(2), child.wait())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                }
+            };
+            {
+                let mut st = state.lock().unwrap();
+                st.exit_code = status.and_then(|s| s.code());
+                st.finished = true;
+                st.finished_at = Some(Instant::now());
+            }
+            notify.notify_waiters();
+        });
+    }
+
+    Ok(BackgroundProcess {
+        pid,
+        state,
+        notify,
+        cancel,
+    })
+}
+
 #[cfg(unix)]
-async fn kill_tree(pid: Option<u32>) {
+fn kill_tree_sync(pid: Option<u32>) {
     if let Some(pid) = pid {
         let pgid = pid as i32;
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
             libc::kill(pgid, libc::SIGKILL);
         }
+    }
+}
+
+#[cfg(windows)]
+fn kill_tree_sync(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+async fn kill_tree(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        kill_tree_sync(Some(pid));
         // Give the OS a moment to reap the process.
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -396,6 +785,74 @@ mod tests {
         assert_eq!(out.stderr.trim(), "err");
         assert!(!out.timed_out);
         assert!(!out.success());
+    }
+
+    #[tokio::test]
+    async fn strips_provider_api_keys_from_child_environment() {
+        assert!(is_stripped_secret_env("OPENAI_API_KEY"));
+        assert!(is_stripped_secret_env("openai_api_key"));
+        assert!(is_stripped_secret_env("ANTHROPIC_API_KEY"));
+        assert!(is_stripped_secret_env("GEMINI_API_KEY"));
+        assert!(is_stripped_secret_env("DEEPSEEK_API_KEY"));
+        assert!(is_stripped_secret_env("OPENROUTER_API_KEY"));
+        assert!(is_stripped_secret_env("XAI_API_KEY"));
+        assert!(is_stripped_secret_env("MOONSHOT_API_KEY"));
+        assert!(is_stripped_secret_env("RIS_API_KEY"));
+        assert!(is_stripped_secret_env("RIS_SERVER_TOKEN"));
+        assert!(!is_stripped_secret_env("PATH"));
+        assert!(!is_stripped_secret_env("RIS_WORKSPACE"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::danger_full_access(dir.path());
+        // Spawn a parent shell with secret env vars set, which in turn runs our test binary?
+        // Even simpler: verify `build_tokio_command` env overrides remove keys present in std::env,
+        // and verify explicit `request.env` still passes non-secret variables cleanly.
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", "sk-should-never-leak-to-child");
+            std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-should-never-leak");
+            std::env::set_var("RIS_API_KEY", "ris-secret-should-never-leak");
+        }
+        let req = ExecRequest::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s|%s|%s|%s' \"$OPENAI_API_KEY\" \"$ANTHROPIC_API_KEY\" \"$RIS_API_KEY\" \"$SAFE_VAR\"",
+            ])
+            .env("SAFE_VAR", "kept");
+        let out = run_process(&req, &policy, None, None).await.unwrap();
+        unsafe {
+            std::env::remove_var("OPENAI_API_KEY");
+            std::env::remove_var("ANTHROPIC_API_KEY");
+            std::env::remove_var("RIS_API_KEY");
+        }
+        assert_eq!(out.stdout, "|||kept");
+    }
+
+    #[tokio::test]
+    async fn background_process_streams_incrementally_and_kills_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SandboxPolicy::danger_full_access(dir.path());
+        let req = ExecRequest::new("/bin/sh").args([
+            "-c",
+            "echo line1; sleep 0.2; echo line2; sleep 10",
+        ]);
+        let bg = spawn_background_with_env(&req, &policy, None, &[])
+            .await
+            .unwrap();
+        let snap1 = bg.wait_and_snapshot(1500, false).await;
+        assert!(snap1.running);
+        assert!(snap1.stdout.contains("line1"), "snap1: {snap1:?}");
+
+        let snap2 = bg.wait_and_snapshot(1500, false).await;
+        // Incremental read does not repeat line1 if line2 arrived separately; full read has both.
+        let full = bg.snapshot(true);
+        assert!(full.stdout.contains("line1") && full.stdout.contains("line2"), "full: {full:?}");
+        let _ = snap2;
+
+        bg.kill().await;
+        assert!(!bg.is_running());
+        let final_snap = bg.snapshot(false);
+        assert!(final_snap.killed);
+        assert!(!final_snap.running);
     }
 
     #[tokio::test]

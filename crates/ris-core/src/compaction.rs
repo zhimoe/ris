@@ -1,4 +1,6 @@
-//! Context compaction: structured summary checkpoint appended to the session.
+//! Context compaction: structured summary checkpoint appended to the session,
+//! enriched with bounded hot-file excerpts, active background shell task IDs,
+//! and previously loaded skill reminders to prevent post-compaction amnesia.
 
 use crate::context::{
     COMPACTION_SYSTEM_PROMPT, build_messages, choose_split_index, estimate_entries_range_tokens,
@@ -6,15 +8,126 @@ use crate::context::{
 };
 use crate::runtime::RuntimeError;
 use crate::shared::SharedSession;
+use crate::tools::head_tail_bytes;
 use ris_protocol::*;
 use ris_provider::collect_completion;
 use std::sync::Arc;
+
+const MAX_HOT_FILES: usize = 4;
+const MAX_BYTES_PER_HOT_FILE: usize = 4_000;
+const MAX_TOTAL_HOT_BYTES: usize = 16_000;
 
 #[derive(Clone, Debug)]
 pub struct CompactionOutcome {
     pub item_id: ItemId,
     pub tokens_before: u32,
     pub tokens_after: u32,
+}
+
+fn collect_invoked_skills(path: &[&SessionEntry]) -> Vec<String> {
+    let mut skills: Vec<String> = Vec::new();
+    for entry in path {
+        let SessionEntryKind::Item { item } = &entry.kind else {
+            continue;
+        };
+        if let ItemKind::ToolCall {
+            name,
+            arguments,
+            is_error: false,
+            ..
+        } = &item.kind
+            && name == "use_skill"
+            && let Some(skill_name) = arguments
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && !skills.iter().any(|existing| existing == skill_name)
+        {
+            skills.push(skill_name.to_string());
+        }
+    }
+    skills
+}
+
+fn build_post_compaction_restoration(
+    shared: &SharedSession,
+    path: &[&SessionEntry],
+    window: u64,
+) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+
+    // 1. Previously invoked skills (with explicit anti-re-execution warning).
+    let invoked_skills = collect_invoked_skills(path);
+    if !invoked_skills.is_empty() {
+        sections.push(format!(
+            "### Previously loaded skills\nSkills already loaded earlier in this session: {}. Do NOT re-execute completed one-off setup steps from these skills; call `use_skill` again only if you need to re-read their reference instructions.",
+            invoked_skills.join(", ")
+        ));
+    }
+
+    // 2. Active background shell tasks.
+    let active_bg = shared.bg_shells.active_task_summaries();
+    if !active_bg.is_empty() {
+        let mut bg_block = String::from(
+            "### Active background shell tasks\nThese background tasks are still running in this session (use `shell_output` to inspect or `shell_kill` to stop — do NOT spawn duplicate servers/watchers):",
+        );
+        for (task_id, status, cmd) in active_bg {
+            bg_block.push_str(&format!("\n- `{task_id}` ({status}): `{cmd}`"));
+        }
+        sections.push(bg_block);
+    }
+
+    // 3. Up to 4 most recently read/edited hot workspace files (bounded up to 16 KB total,
+    // proportionally scaled on tiny synthetic test context windows).
+    let total_budget = ((window as usize).saturating_sub(2_500) / 3).min(MAX_TOTAL_HOT_BYTES);
+    if total_budget >= 128 {
+        let workspace = shared.workspace();
+        let hot_files = shared
+            .file_state_cache
+            .recent_hot_files(&workspace, MAX_HOT_FILES);
+        let mut remaining = total_budget;
+        let mut file_blocks: Vec<String> = Vec::new();
+        for cached in hot_files {
+            if remaining < 128 {
+                break;
+            }
+            let Ok(bytes) = std::fs::read(&cached.canonical_path) else {
+                continue;
+            };
+            if bytes.is_empty() || bytes.iter().take(4096).any(|b| *b == 0) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let file_budget = MAX_BYTES_PER_HOT_FILE.min(remaining);
+            let (excerpt, omitted) = head_tail_bytes(text.trim_end(), file_budget);
+            remaining = remaining.saturating_sub(excerpt.len());
+            let note = if omitted > 0 {
+                format!(" truncated=\"true\" omitted_bytes=\"{omitted}\"")
+            } else {
+                String::new()
+            };
+            file_blocks.push(format!(
+                "<hot_file path=\"{}\"{note}>\n{}\n</hot_file>",
+                cached.rel_path, excerpt
+            ));
+        }
+        if !file_blocks.is_empty() {
+            sections.push(format!(
+                "### Recently touched workspace files (current on-disk state)\n{}",
+                file_blocks.join("\n")
+            ));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<restored_session_state>\n{}\n</restored_session_state>",
+            sections.join("\n\n")
+        ))
+    }
 }
 
 /// Compact the conversation if there is compactable history before the chosen
@@ -114,7 +227,7 @@ pub async fn compact_session(
         }
     }
 
-    let Some((summary_text, summary_usage)) = summary else {
+    let Some((mut summary_text, summary_usage)) = summary else {
         let msg = format!(
             "Context compaction failed: {}. Conversation history was left unchanged.",
             last_err.unwrap_or_else(|| "unknown error".into())
@@ -127,6 +240,16 @@ pub async fn compact_session(
         let _ = shared.finish_item(item.finish(ItemStatus::Failed)).await;
         return Err(RuntimeError::Internal(msg));
     };
+
+    // Attach bounded hot-file excerpts, active background tasks, and loaded skill reminders.
+    if let Some(restored) = build_post_compaction_restoration(shared, &path[..split_idx], window) {
+        let candidate = format!("{summary_text}\n\n{restored}");
+        let candidate_est =
+            estimate_entries_range_tokens(&path, split_idx, path.len()) + estimate_tokens_text(&candidate) + 32;
+        if candidate_est < tokens_before as u64 {
+            summary_text = candidate;
+        }
+    }
 
     // Account for the summarization call in session usage.
     let summary_cost = info.cost_usd(&summary_usage);

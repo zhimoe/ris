@@ -83,6 +83,7 @@ pub(crate) async fn run_local(
 ) -> i32 {
     let runtime = match ris_core::RuntimeBuilder::new(cfg)
         .tool_preset(preset)
+        .interactive_questions(false)
         .build()
         .await
     {
@@ -530,6 +531,7 @@ fn render_text_event(
                     println!();
                     *at_line_start = true;
                 }
+                let summary_owned: String;
                 let summary = match name.as_str() {
                     "read" | "write" | "edit" | "ls" => {
                         arguments.get("path").and_then(|p| p.as_str()).unwrap_or("")
@@ -538,15 +540,48 @@ fn render_text_event(
                         .get("command")
                         .and_then(|p| p.as_str())
                         .unwrap_or(""),
+                    "shell_output" | "shell_kill" => arguments
+                        .get("task_id")
+                        .or_else(|| arguments.get("taskId"))
+                        .and_then(|p| p.as_str())
+                        .unwrap_or(""),
                     "grep" | "glob" => arguments
                         .get("pattern")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or(""),
+                    "web_search" => arguments
+                        .get("query")
                         .and_then(|p| p.as_str())
                         .unwrap_or(""),
                     "task" => arguments
                         .get("description")
                         .and_then(|p| p.as_str())
                         .unwrap_or(""),
-                    "web_fetch" => arguments.get("url").and_then(|p| p.as_str()).unwrap_or(""),
+                    "web_fetch" => {
+                        if let Some(u) = arguments
+                            .get("url")
+                            .and_then(|p| p.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            u
+                        } else if let Some(arr) =
+                            arguments.get("urls").and_then(|p| p.as_array())
+                            && let Some(first) = arr.first().and_then(|v| v.as_str())
+                        {
+                            if arr.len() > 1 {
+                                summary_owned = format!("{first} (+{} more)", arr.len() - 1);
+                                summary_owned.as_str()
+                            } else {
+                                first
+                            }
+                        } else {
+                            ""
+                        }
+                    }
+                    "mcp_read_resource" => arguments
+                        .get("uri")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or(""),
                     _ => "",
                 };
                 eprintln!(

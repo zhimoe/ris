@@ -409,16 +409,26 @@ pub fn build_body(cfg: &AnthropicConfig, req: &ModelRequest) -> Value {
     });
 
     if !req.system.is_empty() {
-        let mut blocks: Vec<Value> = req
+        let non_empty: Vec<&String> = req
             .system
             .iter()
             .filter(|s| !s.trim().is_empty())
+            .collect();
+        let mut blocks: Vec<Value> = non_empty
+            .iter()
             .map(|s| json!({"type": "text", "text": s}))
             .collect();
-        if let Some(last) = blocks.last_mut() {
-            last["cache_control"] = json!({"type": "ephemeral"});
-        }
+        // Place an ephemeral cache breakpoint on the static prefix boundary
+        // (IDENTITY + Project instructions + Available skills) AND on the final
+        // system block (when volatile sections follow), keeping total request
+        // breakpoints <= 4 (2 system + 1 tools + 1 messages).
         if !blocks.is_empty() {
+            let static_end = static_system_prefix_end(&non_empty);
+            blocks[static_end]["cache_control"] = json!({"type": "ephemeral"});
+            let last_idx = blocks.len() - 1;
+            if last_idx != static_end {
+                blocks[last_idx]["cache_control"] = json!({"type": "ephemeral"});
+            }
             body["system"] = Value::Array(blocks);
         }
     }
@@ -448,6 +458,21 @@ pub fn build_body(cfg: &AnthropicConfig, req: &ModelRequest) -> Value {
         body["fallbacks"] = json!("default");
     }
     body
+}
+
+fn static_system_prefix_end(sections: &[&String]) -> usize {
+    let mut end = 0usize;
+    for (idx, s) in sections.iter().enumerate().skip(1) {
+        let trimmed = s.trim_start();
+        if trimmed.starts_with("# Project instructions")
+            || trimmed.starts_with("# Available skills")
+        {
+            end = idx;
+        } else {
+            break;
+        }
+    }
+    end
 }
 
 fn tools_to_wire(tools: &[ToolSpec]) -> Vec<Value> {
@@ -1003,6 +1028,51 @@ mod tests {
         assert_eq!(msgs[2]["content"][0]["type"], "tool_result");
         assert_eq!(msgs[2]["content"][0]["tool_use_id"], "toolu_1");
         assert_eq!(msgs[2]["content"][1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn places_cache_breakpoints_on_static_prefix_and_tail_within_four_limit() {
+        fn count_cache_controls(v: &Value) -> usize {
+            match v {
+                Value::Object(map) => {
+                    let here = usize::from(map.contains_key("cache_control"));
+                    here + map.values().map(count_cache_controls).sum::<usize>()
+                }
+                Value::Array(arr) => arr.iter().map(count_cache_controls).sum(),
+                _ => 0,
+            }
+        }
+        let cfg = base_cfg();
+        let req = ModelRequest {
+            model: "claude-opus-5-5".into(),
+            system: vec![
+                "You are Ris...".into(),
+                "# Project instructions\n\nUse Rust 2024.".into(),
+                "# Available skills\n\n- deploy".into(),
+                "## Environment\n- Date: 2026-12-22".into(),
+                "Current mode: AUTO".into(),
+            ],
+            messages: vec![Message::user("hello")],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read file".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            max_output_tokens: 1024,
+        };
+        let body = build_body(&cfg, &req);
+        // Static prefix ends at index 2 (# Available skills), final system block is index 4.
+        assert_eq!(body["system"][2]["cache_control"]["type"], "ephemeral");
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert!(body["system"][1].get("cache_control").is_none());
+        assert!(body["system"][3].get("cache_control").is_none());
+        assert_eq!(body["system"][4]["cache_control"]["type"], "ephemeral");
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        assert_eq!(count_cache_controls(&body), 4);
     }
 
     #[test]

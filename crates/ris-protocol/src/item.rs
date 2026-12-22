@@ -78,6 +78,8 @@ pub enum ItemKind {
         duration_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         file_changes: Vec<FileChange>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<InputImage>,
     },
     Compaction {
         summary: String,
@@ -221,6 +223,7 @@ mod tests {
                 added: 1,
                 removed: 0,
             }],
+            images: vec![],
         };
         let item = Item::new(kind, Some(TurnId::from("turn_x"))).finish(ItemStatus::Completed);
         let v = serde_json::to_value(&item).unwrap();

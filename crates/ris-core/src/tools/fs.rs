@@ -3,16 +3,184 @@ use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
-use ris_protocol::{PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec};
+use ris_protocol::{
+    InputImage, PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec,
+};
 use ris_skills::SkillRegistry;
+use ris_store::sha256_hex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_READ_LINES: usize = 2000;
 const MAX_READ_BYTES: usize = 50_000;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_GREP_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// FileStateCache
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CachedFileState {
+    pub canonical_path: PathBuf,
+    pub rel_path: String,
+    pub sha256: String,
+    pub mtime_ns: Option<u128>,
+    pub is_partial: bool,
+    pub is_image: bool,
+    pub last_touched_seq: u64,
+}
+
+/// Session-scoped thread-safe map tracking read and edited files to enforce
+/// Read-Before-Edit, Read-Before-Overwrite, external-modification staleness
+/// detection, and post-compaction hot-file restoration.
+#[derive(Default, Debug)]
+pub struct FileStateCache {
+    entries: Mutex<HashMap<PathBuf, CachedFileState>>,
+    seq: AtomicU64,
+}
+
+fn mtime_to_ns(mtime: Option<SystemTime>) -> Option<u128> {
+    mtime.and_then(|t| t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos()))
+}
+
+impl FileStateCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clone_snapshot(&self) -> Self {
+        let map = self.entries.lock().unwrap().clone();
+        let cur = self.seq.load(Ordering::Relaxed);
+        Self {
+            entries: Mutex::new(map),
+            seq: AtomicU64::new(cur),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub fn record_read(
+        &self,
+        canonical_path: PathBuf,
+        rel_path: String,
+        bytes: &[u8],
+        mtime: Option<SystemTime>,
+        is_partial: bool,
+        is_image: bool,
+    ) {
+        let sha256 = sha256_hex(bytes);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut map = self.entries.lock().unwrap();
+        let keep_full = map
+            .get(&canonical_path)
+            .is_some_and(|prev| !prev.is_partial && prev.sha256 == sha256);
+        map.insert(
+            canonical_path.clone(),
+            CachedFileState {
+                canonical_path,
+                rel_path,
+                sha256,
+                mtime_ns: mtime_to_ns(mtime),
+                is_partial: is_partial && !keep_full,
+                is_image,
+                last_touched_seq: seq,
+            },
+        );
+    }
+
+    pub fn record_write(
+        &self,
+        canonical_path: PathBuf,
+        rel_path: String,
+        bytes: &[u8],
+        mtime: Option<SystemTime>,
+    ) {
+        let sha256 = sha256_hex(bytes);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.entries.lock().unwrap().insert(
+            canonical_path.clone(),
+            CachedFileState {
+                canonical_path,
+                rel_path,
+                sha256,
+                mtime_ns: mtime_to_ns(mtime),
+                is_partial: false,
+                is_image: false,
+                last_touched_seq: seq,
+            },
+        );
+    }
+
+    pub fn check_can_edit(
+        &self,
+        canonical_path: &Path,
+        rel: &str,
+        current_bytes: &[u8],
+    ) -> Result<(), ToolError> {
+        let cached = self.entries.lock().unwrap().get(canonical_path).cloned();
+        let Some(state) = cached else {
+            return Err(ToolError::Failed(format!(
+                "`{rel}` has not been read yet in this session; call `read` on `{rel}` before editing it"
+            )));
+        };
+        let current_sha = sha256_hex(current_bytes);
+        if current_sha != state.sha256 {
+            return Err(ToolError::Failed(format!(
+                "`{rel}` was modified externally since it was last read; call `read` on `{rel}` again before editing"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn check_can_overwrite(
+        &self,
+        canonical_path: &Path,
+        rel: &str,
+        current_bytes: &[u8],
+    ) -> Result<(), ToolError> {
+        let cached = self.entries.lock().unwrap().get(canonical_path).cloned();
+        let Some(state) = cached else {
+            return Err(ToolError::Failed(format!(
+                "`{rel}` already exists and has not been read in this session; call `read` on `{rel}` before overwriting it with `write` (or use `edit` after reading)"
+            )));
+        };
+        let current_sha = sha256_hex(current_bytes);
+        if current_sha != state.sha256 {
+            return Err(ToolError::Failed(format!(
+                "`{rel}` was modified externally since it was last read; call `read` on `{rel}` again before overwriting"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return up to `max_files` most recently read/edited workspace text files.
+    pub fn recent_hot_files(&self, workspace: &Path, max_files: usize) -> Vec<CachedFileState> {
+        let ws = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        let mut items: Vec<CachedFileState> = self
+            .entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| !e.is_image && e.canonical_path.starts_with(&ws))
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.last_touched_seq));
+        items.truncate(max_files);
+        items
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Path safety
@@ -118,7 +286,11 @@ pub fn resolve_workspace_path(
 /// Allow read-only access to files bundled inside a discovered skill's
 /// directory (references, scripts, assets). Paths are canonicalized first, so
 /// `..` and symlinks escaping the skill directory are still rejected.
-fn resolve_skill_read_path(skills: &SkillRegistry, input: &str) -> Option<(PathBuf, String)> {
+fn resolve_skill_read_path(
+    skills: &SkillRegistry,
+    input: &str,
+    allow_dir: bool,
+) -> Option<(PathBuf, String)> {
     let raw = input.trim();
     if raw.is_empty() || raw.contains('\0') {
         return None;
@@ -132,7 +304,7 @@ fn resolve_skill_read_path(skills: &SkillRegistry, input: &str) -> Option<(PathB
         return None;
     }
     let canon = candidate.canonicalize().ok()?;
-    if !canon.is_file() {
+    if !canon.is_file() && !(allow_dir && canon.is_dir()) {
         return None;
     }
     for skill in skills.skills() {
@@ -158,11 +330,92 @@ fn resolve_skill_read_path(skills: &SkillRegistry, input: &str) -> Option<(PathB
     None
 }
 
-/// Resolve a read path inside the workspace or inside a loaded skill bundle.
-fn resolve_read_path(ctx: &ToolContext, input: &str) -> Result<(PathBuf, String), ToolError> {
+/// Allow read-only access (`read` and `grep`) to session spill files emitted by
+/// `shell` (`[full output: <path>]`). Canonicalized first so symlinks or `..`
+/// cannot escape `spill_dir`.
+fn resolve_spill_read_path(
+    spill_dir: Option<&Path>,
+    input: &str,
+    allow_dir: bool,
+) -> Option<(PathBuf, String)> {
+    let root = spill_dir?.canonicalize().ok()?;
+    let raw = input.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let candidate = if let Some(rest) = raw.strip_prefix("~/") {
+        crate::config::home_dir()?.join(rest)
+    } else {
+        PathBuf::from(raw)
+    };
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let canon = candidate.canonicalize().ok()?;
+    if !canon.starts_with(&root) {
+        return None;
+    }
+    if !canon.is_file() && !(allow_dir && canon.is_dir()) {
+        return None;
+    }
+    let rel = canon
+        .strip_prefix(&root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let label = if rel.is_empty() {
+        "spill:".to_string()
+    } else {
+        format!("spill:{rel}")
+    };
+    Some((canon, label))
+}
+
+/// Resolve a read path inside the workspace, a loaded skill bundle, or the
+/// session's read-only spill directory. Returns `(full_path, label, in_workspace)`.
+fn resolve_read_path(ctx: &ToolContext, input: &str) -> Result<(PathBuf, String, bool), ToolError> {
+    match resolve_workspace_path(&ctx.workspace, input) {
+        Ok((full, rel)) => Ok((full, rel, true)),
+        Err(workspace_err) => resolve_skill_read_path(&ctx.skills, input, false)
+            .or_else(|| resolve_spill_read_path(ctx.spill_dir.as_deref(), input, false))
+            .map(|(full, label)| (full, label, false))
+            .ok_or(workspace_err),
+    }
+}
+
+fn resolve_grep_path(ctx: &ToolContext, input: &str) -> Result<(PathBuf, String), ToolError> {
     match resolve_workspace_path(&ctx.workspace, input) {
         Ok(path) => Ok(path),
-        Err(workspace_err) => resolve_skill_read_path(&ctx.skills, input).ok_or(workspace_err),
+        Err(workspace_err) => resolve_skill_read_path(&ctx.skills, input, true)
+            .or_else(|| resolve_spill_read_path(ctx.spill_dir.as_deref(), input, true))
+            .ok_or(workspace_err),
+    }
+}
+
+fn detect_image_media_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn parse_image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match media_type {
+        "image/png" if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" => {
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            Some((w, h))
+        }
+        "image/gif" if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") =>
+        {
+            let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+            let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+            Some((w, h))
+        }
+        _ => None,
     }
 }
 
@@ -368,11 +621,11 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read a text file from the workspace (or a loaded skill's bundled resources) with line numbers. Use offset (1-based line) and limit to page through large files. Always read a file before editing it.".into(),
+            description: "Read a text file or image (.png, .jpg, .jpeg, .gif, .webp) from the workspace (or a loaded skill's resources or a session spill file). Text files include line numbers; use offset (1-based line) and limit to page through large files, or `select` on JSON files. Always read an existing file before editing or overwriting it. Do NOT re-read a file after edit or write to verify — edit/write fails on error and tracks file state for you.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Path relative to the workspace root (or an absolute path inside the workspace or a loaded skill's directory)."},
+                    "path": {"type": "string", "description": "Path relative to the workspace root (or an absolute path inside the workspace, a loaded skill's directory, or a session spill file)."},
                     "select": {"type":"string","description":"Extract JSON by path, slice, or projection (e.g. '[4].title', 'a,b', 'data[0:5].[a,b]', or 'data[0:5].{alias:path}') instead of line ranges."},
                     "offset": {"type": "integer", "description": "1-based first line to return.", "minimum": 1},
                     "limit": {"type": "integer", "description": "Maximum number of lines (default 2000).", "minimum": 1}
@@ -398,7 +651,7 @@ impl Tool for ReadTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: ReadArgs = parse_args(&args)?;
-        let (full, rel) = resolve_read_path(ctx, &args.path)?;
+        let (full, rel, in_workspace) = resolve_read_path(ctx, &args.path)?;
         if full.is_dir() {
             return Err(ToolError::Failed(format!(
                 "`{rel}` is a directory; use the ls tool"
@@ -406,6 +659,40 @@ impl Tool for ReadTool {
         }
         let meta = std::fs::metadata(&full)
             .map_err(|_| ToolError::Failed(format!("file not found: `{rel}`")))?;
+
+        // Multimodal image inspection (.png, .jpg, .jpeg, .gif, .webp).
+        if let Some(media_type) = detect_image_media_type(&full) {
+            if meta.len() > MAX_IMAGE_BYTES {
+                return Err(ToolError::Failed(format!(
+                    "image `{rel}` is too large ({} bytes; max 8 MiB)",
+                    meta.len()
+                )));
+            }
+            let bytes = std::fs::read(&full)
+                .map_err(|e| ToolError::Failed(format!("cannot read `{rel}`: {e}")))?;
+            if in_workspace && let Some(cache) = &ctx.file_state_cache {
+                cache.record_read(
+                    full.clone(),
+                    rel.clone(),
+                    &bytes,
+                    meta.modified().ok(),
+                    false,
+                    true,
+                );
+            }
+            let dims = parse_image_dimensions(media_type, &bytes)
+                .map(|(w, h)| format!("{w}x{h}, "))
+                .unwrap_or_default();
+            let img = InputImage::from_bytes(media_type, &bytes);
+            let caption = format!(
+                "Read image `{rel}` ({media_type}, {dims}{} bytes).",
+                bytes.len()
+            );
+            let pres = ToolPresentation::new(ToolKind::Read, format!("Read {rel}"))
+                .with_summary(format!("{media_type} ({} bytes)", bytes.len()));
+            return Ok(ToolOutcome::ok(caption, pres).with_images(vec![img]));
+        }
+
         if meta.len() > MAX_FILE_BYTES {
             return Err(ToolError::Failed(format!(
                 "file `{rel}` is too large ({} bytes)",
@@ -433,6 +720,16 @@ impl Tool for ReadTool {
             }
             let root: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| ToolError::Failed(format!("invalid JSON in {rel}: {e}")))?;
+            if in_workspace && let Some(cache) = &ctx.file_state_cache {
+                cache.record_read(
+                    full.clone(),
+                    rel.clone(),
+                    &bytes,
+                    meta.modified().ok(),
+                    true,
+                    false,
+                );
+            }
             let Some(selected) = super::web::select_json_path(&root, sel) else {
                 let structure = super::web::describe_json_structure(&root);
                 let mut msg = format!("JSON selector `{sel}` did not match. Structure: {structure}");
@@ -459,6 +756,16 @@ impl Tool for ReadTool {
         let total = lines.len();
         let presentation = ToolPresentation::new(ToolKind::Read, format!("Read {rel}"));
         if total == 0 {
+            if in_workspace && let Some(cache) = &ctx.file_state_cache {
+                cache.record_read(
+                    full,
+                    rel,
+                    &bytes,
+                    meta.modified().ok(),
+                    false,
+                    false,
+                );
+            }
             return Ok(ToolOutcome::ok(
                 "(empty file)",
                 presentation.with_summary("empty"),
@@ -486,20 +793,45 @@ impl Tool for ReadTool {
             shown += 1;
         }
         let shown_end = start + shown;
-        let more = shown_end < total;
-        if more {
-            let reason = if truncated_by_bytes {
-                "byte limit"
-            } else {
-                "line limit"
-            };
+        let more = shown_end < total || lines.iter().skip(start).take(shown).any(|l| l.chars().count() > 2000);
+        let is_partial = offset > 1 || more;
+        if in_workspace && let Some(cache) = &ctx.file_state_cache {
+            cache.record_read(
+                full.clone(),
+                rel.clone(),
+                &bytes,
+                meta.modified().ok(),
+                is_partial,
+                false,
+            );
+        }
+        if shown_end < total {
+            let _ = truncated_by_bytes;
             out.push_str(&format!(
                 "[{} lines shown of {}; use offset={} to continue]",
                 shown,
                 total,
                 shown_end + 1
             ));
-            let _ = reason;
+        }
+        if more {
+            let trimmed_start = bytes
+                .iter()
+                .copied()
+                .find(|b| !b.is_ascii_whitespace());
+            let looks_json = rel.to_ascii_lowercase().ends_with(".json")
+                || matches!(trimmed_start, Some(b'{' | b'['));
+            if looks_json
+                && let Ok(root) = serde_json::from_slice::<Value>(&bytes)
+            {
+                let structure = super::web::describe_json_structure(&root);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "[JSON structure: {structure}; pass `select` to extract specific fields or slices]"
+                ));
+            }
         }
         let summary = format!("lines {}-{} of {}", start + 1, shown_end, total);
         Ok(ToolOutcome::ok(
@@ -526,7 +858,7 @@ impl Tool for WriteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write".into(),
-            description: "Create or overwrite a file with the given content. Parent directories are created. Prefer edit for small changes to existing files.".into(),
+            description: "Create a new file or overwrite an existing file with the given content. Parent directories are created. Existing files MUST be read first with `read` before overwriting; prefer `edit` for small changes to existing files. Do NOT re-read a file after edit or write to verify — edit/write fails on error and tracks file state for you.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -568,15 +900,21 @@ impl Tool for WriteTool {
             return Err(ToolError::Failed(format!("`{rel}` is a directory")));
         }
         let before: Option<Vec<u8>> = if full.exists() {
-            Some(
-                std::fs::read(&full)
-                    .map_err(|e| ToolError::Failed(format!("cannot read `{rel}`: {e}")))?,
-            )
+            let existing = std::fs::read(&full)
+                .map_err(|e| ToolError::Failed(format!("cannot read `{rel}`: {e}")))?;
+            if let Some(cache) = &ctx.file_state_cache {
+                cache.check_can_overwrite(&full, &rel, &existing)?;
+            }
+            Some(existing)
         } else {
             None
         };
         let after = args.content.as_bytes().to_vec();
         if before.as_deref() == Some(after.as_slice()) {
+            if let Some(cache) = &ctx.file_state_cache {
+                let mtime = std::fs::metadata(&full).ok().and_then(|m| m.modified().ok());
+                cache.record_write(full, rel.clone(), &after, mtime);
+            }
             let pres = ToolPresentation::new(ToolKind::Edit, format!("Write {rel}"))
                 .with_summary("unchanged");
             return Ok(ToolOutcome::ok(
@@ -590,6 +928,11 @@ impl Tool for WriteTool {
             .unwrap_or_default();
         let (diff, added, removed) = diff_texts(&rel, &old_text, &args.content);
         atomic_write(&full, &after)?;
+        if let Some(cache) = &ctx.file_state_cache {
+            let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
+            let mtime = std::fs::metadata(&canon).ok().and_then(|m| m.modified().ok());
+            cache.record_write(canon, rel.clone(), &after, mtime);
+        }
         let pres = ToolPresentation::new(ToolKind::Edit, format!("Write {rel}"))
             .with_summary(format!("+{added} -{removed}"))
             .with_diff(diff);
@@ -645,7 +988,7 @@ impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit".into(),
-            description: "Replace exact text in an existing file. Provide path plus either old_text/new_text or an edits array of {old_text,new_text} applied in order. Each old_text must match uniquely unless replace_all is true. Returns a diff.".into(),
+            description: "Replace exact text in an existing file (must have been read first with `read`). Provide path plus either old_text/new_text or an edits array of {old_text,new_text} applied in order. Each old_text must match uniquely unless replace_all is true. Returns a diff. Do NOT re-read a file after edit or write to verify — edit/write fails on error and tracks file state for you.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -703,6 +1046,9 @@ impl Tool for EditTool {
         }
         let before = std::fs::read(&full)
             .map_err(|e| ToolError::Failed(format!("cannot read `{rel}`: {e}")))?;
+        if let Some(cache) = &ctx.file_state_cache {
+            cache.check_can_edit(&full, &rel, &before)?;
+        }
         let original = String::from_utf8(before.clone())
             .map_err(|_| ToolError::Failed(format!("`{rel}` is not valid UTF-8 text")))?;
 
@@ -817,6 +1163,10 @@ impl Tool for EditTool {
             };
         }
         if current == original {
+            if let Some(cache) = &ctx.file_state_cache {
+                let mtime = std::fs::metadata(&full).ok().and_then(|m| m.modified().ok());
+                cache.record_write(full, rel.clone(), &before, mtime);
+            }
             let pres = ToolPresentation::new(ToolKind::Edit, format!("Edit {rel}"))
                 .with_summary("unchanged");
             return Ok(ToolOutcome::ok(
@@ -829,6 +1179,11 @@ impl Tool for EditTool {
         let (diff, added, removed) = diff_texts(&rel, &original, &current);
         let after = current.into_bytes();
         atomic_write(&full, &after)?;
+        if let Some(cache) = &ctx.file_state_cache {
+            let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
+            let mtime = std::fs::metadata(&canon).ok().and_then(|m| m.modified().ok());
+            cache.record_write(canon, rel.clone(), &after, mtime);
+        }
         let pres = ToolPresentation::new(ToolKind::Edit, format!("Edit {rel}"))
             .with_summary(format!("+{added} -{removed}"))
             .with_diff(diff);
@@ -1083,12 +1438,12 @@ impl Tool for GrepTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".into(),
-            description: "Search file contents with a regular expression. Returns `path:line: text` matches, respecting .gitignore. Filter files with the optional glob parameter.".into(),
+            description: "Search file contents (in the workspace, loaded skills, or session spill files) with a regular expression. Returns `path:line: text` matches, respecting .gitignore. Filter files with the optional glob parameter.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Regular expression to search for."},
-                    "path": {"type": "string", "description": "Directory or file to search (default workspace root)."},
+                    "path": {"type": "string", "description": "Directory or file to search (default workspace root; also accepts session spill file paths)."},
                     "glob": {"type": "string", "description": "Only search files matching this glob, e.g. `*.rs` or `**/*.ts`."},
                     "case_insensitive": {"type": "boolean", "description": "Case-insensitive search (default false)."},
                     "max_results": {"type": "integer", "description": "Maximum matching lines to return (default 200, max 500).", "minimum": 1, "maximum": 500}
@@ -1114,8 +1469,7 @@ impl Tool for GrepTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: GrepArgs = parse_args(&args)?;
-        let (base, rel_base) =
-            resolve_workspace_path(&ctx.workspace, args.path.as_deref().unwrap_or("."))?;
+        let (base, rel_base) = resolve_grep_path(ctx, args.path.as_deref().unwrap_or("."))?;
         if !base.exists() {
             return Err(ToolError::Failed(format!("path not found: `{rel_base}`")));
         }
@@ -1148,7 +1502,7 @@ impl Tool for GrepTool {
             let Ok(meta) = std::fs::metadata(path) else {
                 return Ok(true);
             };
-            if meta.len() > 2 * 1024 * 1024 || meta.len() == 0 {
+            if meta.len() > MAX_GREP_FILE_BYTES || meta.len() == 0 {
                 return Ok(true);
             }
             if let Some(m) = &file_glob {
@@ -1183,8 +1537,6 @@ impl Tool for GrepTool {
         };
 
         if base.is_file() {
-            let files = std::fs::read_dir(base.parent().unwrap_or(&base)).ok();
-            drop(files);
             let display = base
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1252,7 +1604,10 @@ mod tests {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
-    struct NullHost;
+    struct NullHost {
+        spill_dir: Option<PathBuf>,
+    }
+
     #[async_trait]
     impl ToolHost for NullHost {
         async fn set_todos(&self, _todos: Vec<TodoItem>) -> Result<(), String> {
@@ -1269,8 +1624,15 @@ mod tests {
         async fn ask_user(&self, _q: String, _o: Vec<String>) -> Result<String, String> {
             Ok(String::new())
         }
-        async fn spill(&self, name: &str, _d: &[u8]) -> Result<String, String> {
-            Ok(format!("/tmp/{name}"))
+        async fn spill(&self, name: &str, data: &[u8]) -> Result<String, String> {
+            let dir = self
+                .spill_dir
+                .clone()
+                .unwrap_or_else(std::env::temp_dir);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let p = dir.join(name);
+            std::fs::write(&p, data).map_err(|e| e.to_string())?;
+            Ok(p.display().to_string())
         }
     }
 
@@ -1284,10 +1646,13 @@ mod tests {
             cancel: CancellationToken::new(),
             sandbox: create_sandbox(SandboxPolicy::workspace_write(ws)),
             skills: Arc::new(SkillRegistry::default()),
-            host: Arc::new(NullHost),
+            host: Arc::new(NullHost { spill_dir: None }),
             progress: Arc::new(|_| {}),
             depth: 0,
             allow_private_network: false,
+            spill_dir: None,
+            file_state_cache: None,
+            bg_shells: None,
         }
     }
 
@@ -1369,6 +1734,208 @@ mod tests {
             std::fs::read_to_string(ws.path().join("dup.txt")).unwrap(),
             "y y\n"
         );
+    }
+
+    #[tokio::test]
+    async fn file_state_cache_enforces_read_before_edit_overwrite_and_staleness() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("existing.txt"), "alpha\nbeta\n").unwrap();
+        let mut c = ctx(ws.path());
+        c.file_state_cache = Some(Arc::new(FileStateCache::new()));
+
+        // 1. Editing an unread existing file is rejected.
+        let err = EditTool
+            .execute(
+                json!({"path": "existing.txt", "old_text": "alpha", "new_text": "ALPHA"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("has not been read"), "{err}");
+
+        // 2. Overwriting an unread existing file with `write` is rejected.
+        let err = WriteTool
+            .execute(json!({"path": "existing.txt", "content": "clobber\n"}), &c)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        // 3. Creating a brand-new file with `write` succeeds directly AND updates cache!
+        WriteTool
+            .execute(json!({"path": "new.txt", "content": "v1\n"}), &c)
+            .await
+            .unwrap();
+        // Immediate edit on newly created file succeeds without redundant re-read!
+        EditTool
+            .execute(
+                json!({"path": "new.txt", "old_text": "v1", "new_text": "v2"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("new.txt")).unwrap(),
+            "v2\n"
+        );
+
+        // 4. Reading `existing.txt` unlocks `edit`, and chained edits continue working.
+        ReadTool
+            .execute(json!({"path": "existing.txt"}), &c)
+            .await
+            .unwrap();
+        EditTool
+            .execute(
+                json!({"path": "existing.txt", "old_text": "alpha", "new_text": "ALPHA"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        EditTool
+            .execute(
+                json!({"path": "existing.txt", "old_text": "beta", "new_text": "BETA"}),
+                &c,
+            )
+            .await
+            .unwrap();
+
+        // 5. External modification on disk triggers staleness protection until re-read.
+        std::fs::write(ws.path().join("existing.txt"), "externally changed\n").unwrap();
+        let stale_edit = EditTool
+            .execute(
+                json!({"path": "existing.txt", "old_text": "externally", "new_text": "NO"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            stale_edit.to_string().contains("modified externally"),
+            "{stale_edit}"
+        );
+        let stale_write = WriteTool
+            .execute(json!({"path": "existing.txt", "content": "clobber\n"}), &c)
+            .await
+            .unwrap_err();
+        assert!(
+            stale_write.to_string().contains("modified externally"),
+            "{stale_write}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_spill_output_is_readable_and_greppable_but_never_writable() {
+        let ws = tempfile::tempdir().unwrap();
+        let spill_tmp = tempfile::tempdir().unwrap();
+        let mut c = ctx(ws.path());
+        c.spill_dir = Some(spill_tmp.path().to_path_buf());
+        c.host = Arc::new(NullHost {
+            spill_dir: Some(spill_tmp.path().to_path_buf()),
+        });
+
+        let shell_out = crate::tools::shell::ShellTool
+            .execute(
+                json!({"command": "for i in $(seq 1 3000); do echo \"spill-row-$i-payload-xxxxxxxxxxxx\"; done"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(!shell_out.output.is_error);
+        let marker = "[full output: ";
+        let pos = shell_out
+            .output
+            .content
+            .find(marker)
+            .expect("expected [full output: <path>] in spilled shell output");
+        let after = &shell_out.output.content[pos + marker.len()..];
+        let spill_path = after.split(']').next().unwrap().trim().to_string();
+
+        // `read` with offset & limit reads the spilled log outside the workspace!
+        let page = ReadTool
+            .execute(
+                json!({"path": spill_path, "offset": 1500, "limit": 5}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(
+            page.output.content.contains("spill-row-1500-payload"),
+            "{}",
+            page.output.content
+        );
+
+        // `grep` searches the spilled log outside the workspace!
+        let grep = GrepTool
+            .execute(
+                json!({"pattern": "spill-row-1502-payload", "path": spill_path}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(
+            grep.output.content.contains(":1502: spill-row-1502-payload"),
+            "{}",
+            grep.output.content
+        );
+
+        // `write` and `edit` MUST reject the spill path as outside the workspace!
+        let write_err = WriteTool
+            .execute(json!({"path": spill_path, "content": "tamper"}), &c)
+            .await
+            .unwrap_err();
+        assert!(write_err.to_string().contains("outside the workspace"));
+        let edit_err = EditTool
+            .execute(
+                json!({"path": spill_path, "old_text": "spill-row-1", "new_text": "tamper"}),
+                &c,
+            )
+            .await
+            .unwrap_err();
+        assert!(edit_err.to_string().contains("outside the workspace"));
+    }
+
+    #[tokio::test]
+    async fn read_returns_multimodal_base64_image_blocks_for_supported_formats() {
+        let ws = tempfile::tempdir().unwrap();
+        let c = ctx(ws.path());
+        // Minimal valid 1x1 PNG header + IEND
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR len + type
+            0x00, 0x00, 0x00, 0x02, // width = 2
+            0x00, 0x00, 0x00, 0x03, // height = 3
+            0x08, 0x02, 0x00, 0x00, 0x00,
+        ];
+        std::fs::write(ws.path().join("shot.png"), png_bytes).unwrap();
+        let out = ReadTool
+            .execute(json!({"path": "shot.png"}), &c)
+            .await
+            .unwrap();
+        assert!(!out.output.is_error);
+        assert!(out.output.content.contains("image/png"));
+        assert!(out.output.content.contains("2x3"));
+        assert_eq!(out.output.images.len(), 1);
+        assert_eq!(out.output.images[0].media_type, "image/png");
+        assert!(!out.output.images[0].data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_truncated_json_appends_top_level_structure_summary() {
+        let ws = tempfile::tempdir().unwrap();
+        let c = ctx(ws.path());
+        let items: Vec<Value> = (0..120)
+            .map(|i| json!({"id": i, "title": format!("Item {i}"), "status": "active"}))
+            .collect();
+        let body = serde_json::to_string_pretty(&json!({"total": 120, "records": items})).unwrap();
+        std::fs::write(ws.path().join("large.json"), body).unwrap();
+        let out = ReadTool
+            .execute(json!({"path": "large.json", "limit": 20}), &c)
+            .await
+            .unwrap();
+        assert!(
+            out.output.content.contains("[JSON structure: object {"),
+            "{}",
+            out.output.content
+        );
+        assert!(out.output.content.contains("records (array[120]"));
     }
 
     #[tokio::test]
@@ -1473,6 +2040,7 @@ mod tests {
             .unwrap();
         assert!(limited.output.content.contains("truncated"));
     }
+
     #[tokio::test]
     async fn read_allows_loaded_skill_resources_and_blocks_other_home_files() {
         let ws = tempfile::tempdir().unwrap();
@@ -1521,6 +2089,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("outside the workspace"), "{err}");
     }
+
     #[tokio::test]
     async fn read_json_field_without_dumping_body() {
         let ws = tempfile::tempdir().unwrap();
@@ -1544,6 +2113,7 @@ mod tests {
             );
         }
     }
+
     #[tokio::test]
     async fn edit_reports_actionable_diagnostics_and_handles_crlf_and_noop() {
         let ws = tempfile::tempdir().unwrap();

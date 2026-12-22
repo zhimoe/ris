@@ -93,6 +93,8 @@ pub struct PolicyEngine {
     deny: Vec<Rule>,
     workspace: PathBuf,
     protected_roots: Vec<PathBuf>,
+    sensitive_read_roots: Vec<PathBuf>,
+    sensitive_read_files: Vec<PathBuf>,
     pub warnings: Vec<String>,
 }
 
@@ -117,24 +119,42 @@ impl PolicyEngine {
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf());
         let mut protected_roots = Vec::new();
+        let mut sensitive_read_roots = Vec::new();
+        let mut sensitive_read_files = Vec::new();
         if let Some(home) = crate::config::home_dir() {
             for rel in [
                 ".ssh",
                 ".aws",
                 ".gnupg",
+                ".kube",
+                ".netrc",
                 ".ris",
                 ".config/ris",
                 ".config/gh",
             ] {
-                protected_roots.push(home.join(rel));
+                protected_roots.push(lexical_normalize(&home.join(rel)));
+            }
+            for rel in [".ssh", ".aws", ".gnupg", ".kube"] {
+                sensitive_read_roots.push(lexical_normalize(&home.join(rel)));
+            }
+            for rel in [".netrc", ".config/ris/auth.json", ".ris/auth.json"] {
+                sensitive_read_files.push(lexical_normalize(&home.join(rel)));
             }
         }
+        sensitive_read_files.push(lexical_normalize(
+            &crate::config::config_home_dir().join("auth.json"),
+        ));
+        sensitive_read_files.push(lexical_normalize(
+            &crate::config::default_data_dir().join("auth.json"),
+        ));
         Self {
             mode,
             allow: allow_rules,
             deny: deny_rules,
             workspace,
             protected_roots,
+            sensitive_read_roots,
+            sensitive_read_files,
             warnings,
         }
     }
@@ -160,7 +180,26 @@ impl PolicyEngine {
                 Some("Plan mode is read-only; switch mode to run this tool."),
             );
         }
-        // 2. Protected paths. File tools describe a concrete target path;
+        // 2a. Sensitive credential paths (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube,
+        // ~/.netrc, Ris auth.json): blocked for BOTH reads and writes across
+        // shell commands and file tools.
+        let sensitive_reason = match desc.effect {
+            ToolEffect::Exec => self.shell_sensitive_credential_reason(&desc.summary),
+            _ => desc
+                .target
+                .as_deref()
+                .and_then(|target| self.sensitive_credential_path_reason(target)),
+        };
+        if let Some(reason) = sensitive_reason {
+            return PolicyDecision::new(
+                Decision::Deny,
+                "protected_path",
+                Some("sensitive_credential"),
+                Some(&reason),
+            );
+        }
+
+        // 2b. Write-protected paths. File tools describe a concrete target path;
         // shell commands are scanned for write-like operations that target a
         // protected path (read-only commands mentioning `.git/` stay allowed).
         if !desc.effect.is_read_only() {
@@ -269,20 +308,123 @@ impl PolicyEngine {
         )
     }
 
+    /// Reject any shell command that references sensitive credential stores
+    /// (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, Ris `auth.json`),
+    /// whether reading (`cat`, `<`, `grep`, `python`) or writing.
+    fn shell_sensitive_credential_reason(&self, command: &str) -> Option<String> {
+        for segment in command.split([';', '&', '|', '\n']) {
+            for tok in segment.split_whitespace() {
+                if let Some(reason) = self.shell_token_sensitive_reason(tok) {
+                    return Some(reason);
+                }
+                // Also inspect input/output redirection targets glued to `<` or `>`.
+                let stripped = tok
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .trim_start_matches(['<', '>', '|']);
+                if stripped != tok
+                    && !stripped.is_empty()
+                    && let Some(reason) = self.shell_token_sensitive_reason(stripped)
+                {
+                    return Some(reason);
+                }
+            }
+        }
+        None
+    }
+
+    fn shell_token_sensitive_reason(&self, token: &str) -> Option<String> {
+        let cleaned = clean_shell_path_token(token)?;
+        self.sensitive_credential_path_reason(cleaned)
+    }
+
+    fn sensitive_credential_path_reason(&self, raw_target: &str) -> Option<String> {
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Check explicit home/env-variable patterns independent of current $HOME.
+        let slash_norm = trimmed.replace('\\', "/");
+        let lower = slash_norm.to_ascii_lowercase();
+        for prefix in ["~/", "$home/", "${home}/"] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                let first = rest.split('/').next().unwrap_or("");
+                if matches!(first, ".ssh" | ".aws" | ".gnupg" | ".kube" | ".netrc") {
+                    return Some(format!(
+                        "accessing sensitive credential path `~/{first}` is blocked"
+                    ));
+                }
+                if rest == ".config/ris/auth.json"
+                    || rest == ".ris/auth.json"
+                    || rest.ends_with("/ris/auth.json")
+                {
+                    return Some(
+                        "accessing Ris credential store `auth.json` is blocked".to_string(),
+                    );
+                }
+            }
+        }
+        if matches!(
+            lower.as_str(),
+            "~/.ssh" | "~/.aws" | "~/.gnupg" | "~/.kube" | "~/.netrc"
+                | "$home/.ssh" | "$home/.aws" | "$home/.gnupg" | "$home/.kube" | "$home/.netrc"
+                | "${home}/.ssh" | "${home}/.aws" | "${home}/.gnupg" | "${home}/.kube" | "${home}/.netrc"
+        ) {
+            return Some(format!(
+                "accessing sensitive credential path `{trimmed}` is blocked"
+            ));
+        }
+        if lower.ends_with("/.config/ris/auth.json")
+            || lower.ends_with("/.ris/auth.json")
+            || lower.ends_with("/ris/auth.json")
+        {
+            return Some("accessing Ris credential store `auth.json` is blocked".to_string());
+        }
+
+        let expanded = expand_home_token(trimmed);
+        let abs = if expanded.is_absolute() {
+            expanded
+        } else {
+            self.workspace.join(expanded)
+        };
+        let norm = lexical_normalize(&abs);
+        for root in &self.sensitive_read_roots {
+            if norm.starts_with(root) {
+                return Some(format!(
+                    "accessing sensitive credential path `{}` is blocked",
+                    root.display()
+                ));
+            }
+        }
+        for file in &self.sensitive_read_files {
+            if &norm == file {
+                return Some(format!(
+                    "accessing sensitive credential file `{}` is blocked",
+                    file.display()
+                ));
+            }
+        }
+        None
+    }
+
     /// Shell-aware protected path check: only reject commands that perform a
     /// write-like operation (redirection, mutating command, `sed -i`, `-delete`)
     /// touching `.git` or a protected home directory. Commands like
     /// `cat .git/HEAD` or `grep -r --exclude-dir=.git` remain allowed.
     fn shell_protected_write_reason(&self, command: &str) -> Option<String> {
-        let lower = command.to_ascii_lowercase();
-        for segment in lower.split([';', '&', '|', '\n']) {
+        for segment in command.split([';', '&', '|', '\n']) {
             let tokens: Vec<&str> = segment.split_whitespace().collect();
             if tokens.is_empty() {
                 continue;
             }
-            let cmd = tokens[0].rsplit('/').next().unwrap_or(tokens[0]);
+            let cmd = tokens[0]
+                .rsplit('/')
+                .next()
+                .unwrap_or(tokens[0])
+                .to_ascii_lowercase();
+            let lower_tokens: Vec<String> =
+                tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
             let mutating = matches!(
-                cmd,
+                cmd.as_str(),
                 "rm" | "mv"
                     | "cp"
                     | "tee"
@@ -293,9 +435,14 @@ impl PolicyEngine {
                     | "truncate"
                     | "ln"
             ) || (cmd == "sed"
-                && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i")))
-                || (cmd == "perl" && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i")))
-                || tokens.contains(&"-delete");
+                && lower_tokens
+                    .iter()
+                    .any(|t| t == "-i" || t.starts_with("-i")))
+                || (cmd == "perl"
+                    && lower_tokens
+                        .iter()
+                        .any(|t| t == "-i" || t.starts_with("-i")))
+                || lower_tokens.iter().any(|t| t == "-delete");
             let mut protected_reason: Option<String> = None;
             let mut redirects_to_protected = false;
             for (i, tok) in tokens.iter().enumerate() {
@@ -318,28 +465,11 @@ impl PolicyEngine {
     }
 
     fn shell_token_protected_reason(&self, token: &str) -> Option<String> {
-        let cleaned = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '\'' | '"' | '`' | '(' | ')' | ';' | ',' | ':' | '[' | ']' | '{' | '}'
-            )
-        });
-        if cleaned.is_empty() {
-            return None;
-        }
-        let path_part = cleaned
-            .rsplit_once('=')
-            .map(|(_, rhs)| rhs)
-            .unwrap_or(cleaned);
+        let path_part = clean_shell_path_token(token)?;
         if let Some(reason) = self.protected_path_reason(path_part) {
             return Some(reason);
         }
-        // Home-relative protected roots (`~/.ssh`, `~/.aws`, `~/.config/ris`, …).
-        let expanded = if let Some(rest) = path_part.strip_prefix("~/") {
-            crate::config::home_dir()?.join(rest)
-        } else {
-            PathBuf::from(path_part)
-        };
+        let expanded = expand_home_token(path_part);
         if expanded.is_absolute() {
             let norm = lexical_normalize(&expanded);
             for root in &self.protected_roots {
@@ -356,18 +486,19 @@ impl PolicyEngine {
 
     fn protected_path_reason(&self, target: &str) -> Option<String> {
         let rel = target.trim_start_matches("./");
-        if rel == ".git"
-            || rel.starts_with(".git/")
-            || rel.contains("/.git/")
-            || rel.ends_with("/.git")
+        let rel_lower = rel.to_ascii_lowercase();
+        if rel_lower == ".git"
+            || rel_lower.starts_with(".git/")
+            || rel_lower.contains("/.git/")
+            || rel_lower.ends_with("/.git")
         {
             return Some("writing inside `.git` metadata is blocked".into());
         }
-        let p = Path::new(target);
-        let abs = if p.is_absolute() {
-            p.to_path_buf()
+        let expanded = expand_home_token(target);
+        let abs = if expanded.is_absolute() {
+            expanded
         } else {
-            self.workspace.join(p)
+            self.workspace.join(expanded)
         };
         let norm = lexical_normalize(&abs);
         for root in &self.protected_roots {
@@ -380,6 +511,45 @@ impl PolicyEngine {
         }
         None
     }
+}
+
+fn clean_shell_path_token(token: &str) -> Option<&str> {
+    let cleaned = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | '(' | ')' | ';' | ',' | ':' | '[' | ']'
+        )
+    });
+    if cleaned.is_empty() {
+        return None;
+    }
+    let path_part = cleaned
+        .rsplit_once('=')
+        .map(|(_, rhs)| {
+            rhs.trim_matches(|c: char| matches!(c, '\'' | '"' | '`'))
+        })
+        .unwrap_or(cleaned);
+    if path_part.is_empty() {
+        None
+    } else {
+        Some(path_part)
+    }
+}
+
+fn expand_home_token(path_part: &str) -> PathBuf {
+    if let Some(home) = crate::config::home_dir() {
+        if path_part == "~" || path_part == "$HOME" || path_part == "${HOME}" {
+            return home;
+        }
+        if let Some(rest) = path_part
+            .strip_prefix("~/")
+            .or_else(|| path_part.strip_prefix("$HOME/"))
+            .or_else(|| path_part.strip_prefix("${HOME}/"))
+        {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path_part)
 }
 
 fn redirect_target<'a>(token: &'a str, next: Option<&'a str>) -> Option<&'a str> {
@@ -543,7 +713,7 @@ pub fn call_signature(tool: &str, args: &Value) -> String {
 /// `limit=10` to `limit=5` or `max_chars` re-prompts), grants are scoped to the
 /// resource and operation boundary the user understands while keeping risky or
 /// credentialed operations exact:
-/// - Public HTTPS read-only network fetches (`web_fetch`): scoped to the HTTPS origin.
+/// - Public HTTPS read-only network fetches (`web_fetch`): scoped to the HTTPS origin(s).
 /// - Workspace file reads/writes: scoped to the tool + target parent directory.
 /// - Shell commands: high-risk/destructive or chained commands stay exact; simple
 ///   commands scope to program (+ git/cargo subcommand).
@@ -587,6 +757,28 @@ pub fn session_grant_key(tool: &str, args: &Value, desc: &PermissionDescriptor) 
     }
 }
 
+fn parse_single_public_https_origin(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if crate::tools::web::is_private_host(&host) {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("https://{host}:{port}")),
+        None => Some(format!("https://{host}")),
+    }
+}
+
 fn public_https_origin(args: &Value) -> Option<String> {
     // Reject non-GET/HEAD methods or custom headers/auth from origin-wide reuse.
     if let Some(method) = args.get("method").and_then(|v| v.as_str())
@@ -601,19 +793,33 @@ fn public_https_origin(args: &Value) -> Option<String> {
     {
         return None;
     }
-    let raw_url = args.get("url").and_then(|v| v.as_str())?.trim();
-    let parsed = url::Url::parse(raw_url).ok()?;
-    if parsed.scheme() != "https" {
+    let mut origins: Vec<String> = Vec::new();
+    if let Some(u_val) = args.get("url")
+        && !u_val.is_null()
+    {
+        let raw = u_val.as_str()?.trim();
+        if !raw.is_empty() {
+            origins.push(parse_single_public_https_origin(raw)?);
+        }
+    }
+    if let Some(urls_val) = args.get("urls")
+        && !urls_val.is_null()
+    {
+        let arr = urls_val.as_array()?;
+        for item in arr {
+            let raw = item.as_str()?.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            origins.push(parse_single_public_https_origin(raw)?);
+        }
+    }
+    if origins.is_empty() {
         return None;
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    match parsed.port() {
-        Some(port) => Some(format!("https://{host}:{port}")),
-        None => Some(format!("https://{host}")),
-    }
+    origins.sort();
+    origins.dedup();
+    Some(origins.join(","))
 }
 
 fn target_scope_dir(target: Option<&str>) -> Option<String> {
@@ -767,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_protected_paths_allow_reads_but_block_writes() {
+    fn shell_protected_paths_allow_git_reads_but_block_writes_and_credential_reads() {
         let ws = tempfile::tempdir().unwrap();
         let p = PolicyEngine::new(PermissionMode::Yolo, &[], &[], ws.path());
         for cmd in [
@@ -801,6 +1007,43 @@ mod tests {
             );
             assert_eq!(d.provenance.stage, "protected_path", "{cmd}");
         }
+
+        // Sensitive credential reads via shell AND read tool are blocked even in Auto & Yolo!
+        let auto = PolicyEngine::new(PermissionMode::Default, &[], &[], ws.path());
+        for cmd in [
+            "cat ~/.ssh/id_rsa",
+            "head -n 5 $HOME/.aws/credentials",
+            "cat ${HOME}/.gnupg/secring.gpg",
+            "cat ~/.kube/config",
+            "cat ~/.netrc",
+            "cat ~/.config/ris/auth.json",
+            "cat ~/.ris/auth.json",
+            "grep api_key <~/.config/ris/auth.json",
+        ] {
+            for engine in [&auto, &p] {
+                let d = engine.evaluate("shell", &desc(ToolEffect::Exec, cmd), true);
+                assert!(
+                    matches!(d.decision, Decision::Deny),
+                    "credential read via shell must be denied: {cmd} -> {d:?}"
+                );
+                assert_eq!(d.provenance.stage, "protected_path", "{cmd}");
+            }
+        }
+        for target in [
+            "~/.ssh/id_rsa",
+            "~/.aws/credentials",
+            "~/.gnupg/trustdb.gpg",
+            "~/.kube/config",
+            "~/.netrc",
+            "~/.config/ris/auth.json",
+        ] {
+            let d = auto.evaluate("read", &desc(ToolEffect::ReadOnly, target), true);
+            assert!(
+                matches!(d.decision, Decision::Deny),
+                "credential read via read tool must be denied: {target} -> {d:?}"
+            );
+        }
+
         // Ordinary redirections and normal shell writes stay allowed under Yolo.
         let d = p.evaluate(
             "shell",
@@ -860,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn session_grant_key_scopes_https_origin_and_keeps_risky_calls_exact() {
+    fn session_grant_key_scopes_https_origin_for_url_and_urls_and_keeps_risky_calls_exact() {
         let net_desc = desc(
             ToolEffect::Network,
             "https://api.zhihu.com/topstory/hot-lists/total?limit=10",
@@ -875,6 +1118,36 @@ mod tests {
             &serde_json::json!({"url": "https://api.zhihu.com/topstory/hot-lists/total?limit=5", "max_chars": 20000}),
             &net_desc,
         );
+        let k_urls_same_origin = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"urls": ["https://api.zhihu.com/a", "https://api.zhihu.com/b"], "select": "data[0]"}),
+            &net_desc,
+        );
+        assert_eq!(k1, k2);
+        assert_eq!(k1, k_urls_same_origin);
+
+        // Multi-origin `urls` produces a deterministic order-independent HTTPS origin grant key.
+        let k_multi_a = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"urls": ["https://b.example.com/1", "https://a.example.com/2"]}),
+            &net_desc,
+        );
+        let k_multi_b = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"urls": ["https://a.example.com/other", "https://b.example.com/other"], "max_chars": 5000}),
+            &net_desc,
+        );
+        assert_eq!(k_multi_a, k_multi_b);
+        assert!(k_multi_a.starts_with("net_origin:web_fetch:https://a.example.com,https://b.example.com"));
+
+        // Any HTTP or private host in `urls` falls back to exact call signature.
+        let k_mixed_http = session_grant_key(
+            "web_fetch",
+            &serde_json::json!({"urls": ["https://a.example.com/1", "http://b.example.com/2"]}),
+            &net_desc,
+        );
+        assert!(!k_mixed_http.starts_with("net_origin:"));
+
         let k_other_origin = session_grant_key(
             "web_fetch",
             &serde_json::json!({"url": "https://example.com/api"}),
@@ -885,7 +1158,6 @@ mod tests {
             &serde_json::json!({"url": "https://api.zhihu.com/me", "headers": {"Authorization": "Bearer x"}}),
             &net_desc,
         );
-        assert_eq!(k1, k2);
         assert_ne!(k1, k_other_origin);
         assert_ne!(k1, k_auth);
 

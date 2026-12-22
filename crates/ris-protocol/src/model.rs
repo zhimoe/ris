@@ -211,6 +211,17 @@ pub fn estimate_tokens_messages(system: &[String], messages: &[Message]) -> u64 
     total
 }
 
+pub fn estimate_tokens_tools(tools: &[ToolSpec]) -> u64 {
+    let mut total = 0u64;
+    for t in tools {
+        total += estimate_tokens_text(&t.name)
+            + estimate_tokens_text(&t.description)
+            + estimate_tokens_text(&t.input_schema.to_string())
+            + 12;
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

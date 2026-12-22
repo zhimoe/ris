@@ -76,6 +76,7 @@ pub struct HostOptions {
     pub discover_local_instructions: bool,
     pub enable_git_context: bool,
     pub include_workspace_env: bool,
+    pub interactive_questions: bool,
     pub sandbox_override: Option<Arc<dyn ris_sandbox::Sandbox>>,
     pub event_hook: Option<EventHook>,
     pub artifact_quota_bytes: u64,
@@ -102,6 +103,7 @@ impl HostOptions {
             discover_local_instructions: coding_like,
             enable_git_context: matches!(preset, ToolPreset::Coding),
             include_workspace_env: workspace_like,
+            interactive_questions: true,
             sandbox_override: None,
             event_hook: None,
             artifact_quota_bytes: DEFAULT_ARTIFACT_QUOTA_BYTES,
@@ -153,11 +155,18 @@ impl RuntimeBuilder {
         let prev_extra = std::mem::take(&mut self.host.extra_instructions);
         let prev_sandbox = self.host.sandbox_override.take();
         let prev_hook = self.host.event_hook.take();
+        let prev_interactive = self.host.interactive_questions;
         self.host = HostOptions::for_preset(preset);
         self.host.system_prompt_override = prev_prompt;
         self.host.extra_instructions = prev_extra;
         self.host.sandbox_override = prev_sandbox;
         self.host.event_hook = prev_hook;
+        self.host.interactive_questions = prev_interactive;
+        self
+    }
+
+    pub fn interactive_questions(mut self, enabled: bool) -> Self {
+        self.host.interactive_questions = enabled;
         self
     }
 
@@ -669,11 +678,19 @@ impl AgentRuntime {
                 if deferred_servers.get(&t.server).copied().unwrap_or(false) {
                     tools.register_deferred(t.server.clone(), adapter);
                 } else {
-                    tools.register(adapter);
+                    tools.register_eager_mcp(adapter);
                 }
             }
             if tools.has_deferred() {
                 tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
+            }
+            if mcp.has_resources() {
+                tools.register(Arc::new(crate::tools::mcp::McpListResourcesTool {
+                    manager: mcp.clone(),
+                }));
+                tools.register(Arc::new(crate::tools::mcp::McpReadResourceTool {
+                    manager: mcp.clone(),
+                }));
             }
         }
         let max_sessions = config.server.max_sessions;
@@ -1645,6 +1662,9 @@ async fn spawn_actor(
     };
 
     let path = active_path(&entries, meta.leaf.as_ref());
+    let file_state_cache = Arc::new(crate::tools::fs::FileStateCache::new());
+    hydrate_file_state_cache(&file_state_cache, &workspace, &path);
+    let bg_shells = Arc::new(crate::tools::shell::BackgroundShellManager::new());
     let items: Vec<Item> = path.iter().filter_map(|e| e.as_item()).collect();
     let messages = build_messages(&path);
     let est = ris_protocol::estimate_tokens_messages(&[], &messages);
@@ -1705,6 +1725,8 @@ async fn spawn_actor(
         sandbox,
         hooks,
         git_branch: branch,
+        file_state_cache,
+        bg_shells,
         auto_deny_approvals: false,
         mode_gate: tokio::sync::Mutex::new(()),
         policy_version: std::sync::atomic::AtomicU64::new(0),
@@ -1930,6 +1952,7 @@ async fn actor_loop(
                         at.questions.cancel_all();
                         at.task.abort();
                     }
+                    shared.bg_shells.kill_all().await;
                     break;
                 }
                 Outcome::Finished(res) => {
@@ -1955,7 +1978,10 @@ async fn actor_loop(
                         break;
                     }
                 }
-                None => break,
+                None => {
+                    shared.bg_shells.kill_all().await;
+                    break;
+                }
             }
         }
     }
@@ -2414,6 +2440,7 @@ async fn handle_command(
                 at.questions.cancel_all();
                 at.task.abort();
             }
+            shared.bg_shells.kill_all().await;
             let _ = reply.send(());
             return true;
         }
@@ -2568,6 +2595,62 @@ fn current_turn(active: &Option<ActiveTurn>) -> Option<TurnId> {
     active.as_ref().map(|a| a.turn_id.clone())
 }
 
+fn hydrate_file_state_cache(
+    cache: &crate::tools::fs::FileStateCache,
+    workspace: &Path,
+    path: &[&SessionEntry],
+) {
+    for entry in path {
+        let SessionEntryKind::Item { item } = &entry.kind else {
+            continue;
+        };
+        let ItemKind::ToolCall {
+            name,
+            arguments,
+            is_error: false,
+            file_changes,
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        if !matches!(name.as_str(), "read" | "write" | "edit") {
+            continue;
+        }
+        let Some(raw_path) = arguments.get("path").and_then(|p| p.as_str()) else {
+            continue;
+        };
+        let Ok((full, rel)) = crate::tools::fs::resolve_workspace_path(workspace, raw_path) else {
+            continue;
+        };
+        if !full.is_file() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&full) else {
+            continue;
+        };
+        if let Some(expected_after) = file_changes
+            .iter()
+            .find(|fc| fc.path == rel)
+            .and_then(|fc| fc.after_hash.as_deref())
+            && sha256_hex(&bytes) != expected_after
+        {
+            // File was modified externally on disk after this persisted mutation;
+            // leave unseeded (or stale) so staleness protection catches it.
+            continue;
+        }
+        let mtime = std::fs::metadata(&full).ok().and_then(|m| m.modified().ok());
+        if name == "read" {
+            let is_partial = arguments.get("offset").is_some()
+                || arguments.get("limit").is_some()
+                || arguments.get("select").is_some();
+            cache.record_read(full, rel, &bytes, mtime, is_partial, false);
+        } else {
+            cache.record_write(full, rel, &bytes, mtime);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rewind
 // ---------------------------------------------------------------------------
@@ -2625,6 +2708,12 @@ async fn rewind_session(
         };
         st.reported_context_tokens = 0;
         st.context_from_provider = false;
+    }
+    {
+        shared.file_state_cache.clear();
+        let st = shared.state.lock().unwrap();
+        let path2 = active_path(&st.entries, st.meta.leaf.as_ref());
+        hydrate_file_state_cache(&shared.file_state_cache, Path::new(&st.meta.cwd), &path2);
     }
     shared.emit(None, EventPayload::ResyncRequired { oldest_seq: 0 });
     shared.emit(None, EventPayload::Notice {

@@ -2424,14 +2424,395 @@ async fn repeated_fetch_failures_prompt_recovery_then_reset() {
     rt.submit(&sid, submit_req("check sources")).await.unwrap();
     let (_, done) = collect_turn(&mut sub).await;
     assert_eq!(done.status, TurnStatus::Completed);
-    let seen: Vec<_> = mock
-        .requests()
-        .iter()
-        .map(|r| {
-            r.system
-                .iter()
-                .any(|s| s.contains("Multiple fetches failed"))
-        })
-        .collect();
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 4);
+    // KV cache invariant: `system` MUST NEVER mutate mid-turn on fetch failures!
+    let sys0 = &reqs[0].system;
+    for r in &reqs[1..] {
+        assert_eq!(&r.system, sys0, "system prompt mutated mid-turn and busted KV cache");
+    }
+    // Instead, `<system-reminder>` is attached to the failing tool result on step 3 (reqs[2]),
+    // and NOT attached to the subsequent `ls` tool result on step 4 (reqs[3]).
+    let latest_tool_result_has_hint = |r: &ModelRequest| -> bool {
+        r.messages
+            .last()
+            .and_then(|m| {
+                m.content.iter().rev().find_map(|b| match b {
+                    ContentBlock::ToolResult { content, .. } => Some(
+                        content.contains("<system-reminder>")
+                            && content.contains("Multiple fetches failed"),
+                    ),
+                    _ => None,
+                })
+            })
+            .unwrap_or(false)
+    };
+    let seen: Vec<bool> = reqs.iter().map(latest_tool_result_has_hint).collect();
     assert_eq!(seen, [false, false, true, false]);
+}
+
+#[tokio::test]
+async fn hook_contexts_attach_as_system_reminders_without_mutating_system_prompt() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("hello.txt"), "hello\n").unwrap();
+    let no_cfg = ws.path().join("none.toml");
+    let mut cfg = RuntimeConfig::load(
+        ws.path(),
+        &CliOverrides {
+            provider: Some("mock".into()),
+            model: Some("mock".into()),
+            data_dir: Some(ws.path().join(".ris-data").display().to_string()),
+            config_file: Some(no_cfg.display().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.hooks = vec![
+        HookConfig {
+            event: "pre_tool_use".into(),
+            matcher: Some("read".into()),
+            command: r#"printf '{"additional_context":"PRE_READ_REMINDER"}'"#.into(),
+            timeout_ms: 3000,
+        },
+        HookConfig {
+            event: "post_tool_use".into(),
+            matcher: Some("read".into()),
+            command: r#"printf '{"additional_context":"POST_READ_REMINDER"}'"#.into(),
+            timeout_ms: 3000,
+        },
+    ];
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new()
+            .with_tool("read", json!({"path": "hello.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+    ]);
+    let rt = AgentRuntime::new_with_providers(cfg, vec![mock.clone()])
+        .await
+        .unwrap();
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("read hello.txt")).await.unwrap();
+    let (_, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].system, reqs[1].system, "hook context must not mutate system");
+    let tool_msg = reqs[1].messages.last().unwrap();
+    let has_both = tool_msg.content.iter().any(|b| match b {
+        ContentBlock::ToolResult { content, .. } => {
+            content.contains("<system-reminder>")
+                && content.contains("PRE_READ_REMINDER")
+                && content.contains("POST_READ_REMINDER")
+        }
+        _ => false,
+    });
+    assert!(has_both, "expected <system-reminder> on tool result: {tool_msg:?}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn ask_user_and_network_tools_are_gated_by_context_and_parallel_readonly_tasks_run() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.txt"), "A=1\n").unwrap();
+    std::fs::write(ws.path().join("b.txt"), "B=2\n").unwrap();
+
+    // 1. Subagents (`depth > 0`) do NOT have `ask_user` in `ModelRequest.tools`,
+    // and two `task(read_only: true)` calls execute concurrently in one batch!
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool(
+                "task",
+                json!({"description": "check a", "prompt": "read a.txt", "read_only": true}),
+            )
+            .with_tool(
+                "task",
+                json!({"description": "check b", "prompt": "read b.txt", "read_only": true}),
+            )
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn {
+            items: vec![ScriptItem::Delay(120), ScriptItem::Text("A is 1".into())],
+            ..Default::default()
+        },
+        ScriptedTurn {
+            items: vec![ScriptItem::Delay(120), ScriptItem::Text("B is 2".into())],
+            ..Default::default()
+        },
+        ScriptedTurn::text("Combined A=1 and B=2"),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("explore in parallel"))
+        .await
+        .unwrap();
+    let (_, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{done:?}");
+    let reqs = mock.requests();
+    // Parent (reqs[0]) has `ask_user` mounted in interactive session.
+    assert!(reqs[0].tools.iter().any(|t| t.name == "ask_user"));
+    // Subagents (reqs[1], reqs[2]) MUST NOT have `ask_user` mounted!
+    assert!(!reqs[1].tools.iter().any(|t| t.name == "ask_user"));
+    assert!(!reqs[2].tools.iter().any(|t| t.name == "ask_user"));
+    rt.shutdown().await;
+
+    // 2. Headless `interactive_questions(false)` and `sandbox.network = false`
+    // omit `ask_user`, `web_fetch`, and `web_search` from `ModelRequest.tools`.
+    let mut cfg = build_config(ws.path(), |c| {
+        c.sandbox.network = false;
+    })
+    .await;
+    cfg.sandbox.network = false;
+    let mock2 = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock2.push_turns(vec![ScriptedTurn::text("headless offline ok")]);
+    let rt2 = ris_core::RuntimeBuilder::new(cfg)
+        .provider(mock2.clone())
+        .interactive_questions(false)
+        .build()
+        .await
+        .unwrap();
+    let sid2 = new_session(&rt2, PermissionMode::Default).await.meta.id;
+    let mut sub2 = rt2.subscribe(&sid2, None).await.unwrap();
+    rt2.submit(&sid2, submit_req("status")).await.unwrap();
+    let (_, done2) = collect_turn(&mut sub2).await;
+    assert_eq!(done2.status, TurnStatus::Completed);
+    let offered: Vec<String> = mock2.requests()[0]
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(!offered.contains(&"ask_user".to_string()), "{offered:?}");
+    assert!(!offered.contains(&"web_fetch".to_string()), "{offered:?}");
+    assert!(!offered.contains(&"web_search".to_string()), "{offered:?}");
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_compaction_restores_hot_files_active_bg_shells_and_invoked_skills_plus_image_read() {
+    let ws = tempfile::tempdir().unwrap();
+    let skill_dir = ws.path().join(".ris/skills/db-migrate");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: db-migrate\ndescription: Run DB migrations\n---\nRun migration steps once.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("schema.sql"),
+        "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL);\n",
+    )
+    .unwrap();
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00,
+    ];
+    std::fs::write(ws.path().join("ui.png"), png_bytes).unwrap();
+
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("use_skill", json!({"name": "db-migrate"}))
+            .with_tool("read", json!({"path": "schema.sql"}))
+            .with_tool("read", json!({"path": "ui.png"}))
+            .with_tool(
+                "shell",
+                json!({"command": "echo watcher-up; sleep 20", "run_in_background": true}),
+            )
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("Prepared migration context and inspected screenshot."),
+        // Turn 2 before manual compaction so `choose_split_index` has compactable history before Turn 2.
+        ScriptedTurn::text("Ready for next phase."),
+        // Manual compaction summary call:
+        ScriptedTurn::text("## Goal\nMigrate users table.\n## Next step\nApply migration."),
+        // Post-compaction turn:
+        ScriptedTurn::text("Continuing with restored state."),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let sid = new_session(&rt, PermissionMode::Yolo).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    rt.submit(&sid, submit_req("start migration")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+
+    // Verify multimodal `read("ui.png")` delivered a `ContentBlock::Image` to the model!
+    let step2_req = &mock.requests()[1];
+    let saw_image = step2_req.messages.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { media_type, .. } if media_type == "image/png"))
+    });
+    assert!(saw_image, "expected ContentBlock::Image from ReadTool on ui.png");
+
+    rt.submit(&sid, submit_req("phase two")).await.unwrap();
+    let _ = collect_completed(&mut sub).await;
+
+    // Compact session manually.
+    rt.compact(&sid).await.unwrap();
+
+    rt.submit(&sid, submit_req("continue after compact"))
+        .await
+        .unwrap();
+    let _ = collect_completed(&mut sub).await;
+
+    let final_req = mock.requests().last().unwrap().clone();
+    let summary_msg = final_req.messages[0].text_content();
+    assert!(
+        summary_msg.contains("<restored_session_state>"),
+        "missing restored_session_state: {summary_msg}"
+    );
+    assert!(
+        summary_msg.contains("db-migrate") && summary_msg.contains("Do NOT re-execute"),
+        "missing invoked skill anti-re-execution note: {summary_msg}"
+    );
+    assert!(
+        summary_msg.contains("bg_1") && summary_msg.contains("running"),
+        "missing active background shell task ID: {summary_msg}"
+    );
+    assert!(
+        summary_msg.contains("schema.sql") && summary_msg.contains("CREATE TABLE users"),
+        "missing hot-file excerpt for schema.sql: {summary_msg}"
+    );
+
+    // Shutdown cleans up background shell tasks automatically.
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_resources_deferred_catalog_and_partitioned_tool_ordering() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16_384];
+                let mut total = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut buf[total..]).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    total += n;
+                    let text = String::from_utf8_lossy(&buf[..total]);
+                    if let Some(hdr_end) = text.find("\r\n\r\n") {
+                        let hdrs = &text[..hdr_end];
+                        let content_len = hdrs
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        let body_start = hdr_end + 4;
+                        if total >= body_start + content_len {
+                            let body_slice = &buf[body_start..body_start + content_len];
+                            let req: serde_json::Value =
+                                serde_json::from_slice(body_slice).unwrap_or_default();
+                            match ris_mcp::mock_server::handle_message(&req) {
+                                Some(resp) => {
+                                    let resp_str = resp.to_string();
+                                    let http = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        resp_str.len(),
+                                        resp_str
+                                    );
+                                    let _ = sock.write_all(http.as_bytes()).await;
+                                }
+                                None => {
+                                    let _ = sock
+                                        .write_all(
+                                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let ws = tempfile::tempdir().unwrap();
+    let mcp_url = format!("http://{addr}/mcp");
+    let mut eager_cfg = ris_mcp::McpServerConfig::http(&mcp_url);
+    eager_cfg.deferred = false;
+    let mut deferred_cfg = ris_mcp::McpServerConfig::http(&mcp_url);
+    deferred_cfg.deferred = true;
+
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("mcp_list_resources", json!({"server": "alpha"}))
+            .with_tool("mcp_read_resource", json!({"uri": "mock://readme", "server": "alpha"}))
+            .with_tool("mcp_search_tools", json!({"query": "echo"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("Read MCP resource and discovered deferred tool."),
+    ];
+    let (rt, mock) = setup_with_models(
+        ws.path(),
+        scripts,
+        vec![ModelInfo::simple("mock", 128_000)],
+        |cfg| {
+            cfg.mcp_servers = vec![
+                ("alpha".into(), eager_cfg),
+                ("aardvark".into(), deferred_cfg),
+            ];
+        },
+    )
+    .await;
+
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("inspect mcp")).await.unwrap();
+    let (_, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{done:?}");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+
+    // 1. System prompt includes deferred MCP server/tool catalog note so model knows what to search.
+    let sys_joined = reqs[0].system.join("\n");
+    assert!(
+        sys_joined.contains("aardvark") && sys_joined.contains("mcp__aardvark__echo"),
+        "missing deferred MCP catalog note in system: {sys_joined}"
+    );
+    assert_eq!(reqs[0].system, reqs[1].system, "system remained invariant after mcp_search_tools");
+
+    // 2. Partitioned tool ordering: built-in tools (including `mcp_list_resources`,
+    // `mcp_read_resource`, `write`) form a fixed prefix BEFORE eager `mcp__alpha__*`,
+    // and newly discovered `mcp__aardvark__echo` is appended at the TAIL of `reqs[1].tools`!
+    let step1_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+    let step2_names: Vec<&str> = reqs[1].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(step1_names.contains(&"mcp_list_resources"));
+    assert!(step1_names.contains(&"mcp_read_resource"));
+    assert!(
+        step2_names.starts_with(&step1_names),
+        "discovering deferred MCP tool must append at tail without shifting prefix!\nstep1={step1_names:?}\nstep2={step2_names:?}"
+    );
+    assert_eq!(step2_names.last(), Some(&"mcp__aardvark__echo"));
+
+    // 3. Verify `mcp_read_resource` returned `"mock resource content"`.
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let read_res_ok = snap.items.iter().any(|i| match &i.kind {
+        ItemKind::ToolCall { name, output, .. } if name == "mcp_read_resource" => {
+            output.as_deref().unwrap_or("").contains("mock resource content")
+        }
+        _ => false,
+    });
+    assert!(read_res_ok, "expected mcp_read_resource output");
+    rt.shutdown().await;
 }

@@ -72,6 +72,7 @@ pub fn build_messages(path: &[&SessionEntry]) -> Vec<Message> {
 
     let mut assistant_blocks: Vec<ContentBlock> = Vec::new();
     let mut tool_results: Vec<ContentBlock> = Vec::new();
+    let mut tool_attachments: Vec<ContentBlock> = Vec::new();
 
     for idx in indices {
         let SessionEntryKind::Item { item } = &path[idx].kind else {
@@ -79,7 +80,12 @@ pub fn build_messages(path: &[&SessionEntry]) -> Vec<Message> {
         };
         match &item.kind {
             ItemKind::UserMessage { text, images } => {
-                flush_assistant(&mut assistant_blocks, &mut tool_results, &mut messages);
+                flush_assistant(
+                    &mut assistant_blocks,
+                    &mut tool_results,
+                    &mut tool_attachments,
+                    &mut messages,
+                );
                 let mut blocks: Vec<ContentBlock> = Vec::new();
                 for img in images {
                     blocks.push(ContentBlock::Image {
@@ -99,8 +105,13 @@ pub fn build_messages(path: &[&SessionEntry]) -> Vec<Message> {
                 model,
                 ..
             } => {
-                if !tool_results.is_empty() {
-                    flush_assistant(&mut assistant_blocks, &mut tool_results, &mut messages);
+                if !tool_results.is_empty() || !tool_attachments.is_empty() {
+                    flush_assistant(
+                        &mut assistant_blocks,
+                        &mut tool_results,
+                        &mut tool_attachments,
+                        &mut messages,
+                    );
                 }
                 if redacted.is_some() || !text.is_empty() || signature.is_some() {
                     assistant_blocks.push(ContentBlock::Thinking {
@@ -112,8 +123,13 @@ pub fn build_messages(path: &[&SessionEntry]) -> Vec<Message> {
                 }
             }
             ItemKind::AgentMessage { text } => {
-                if !tool_results.is_empty() {
-                    flush_assistant(&mut assistant_blocks, &mut tool_results, &mut messages);
+                if !tool_results.is_empty() || !tool_attachments.is_empty() {
+                    flush_assistant(
+                        &mut assistant_blocks,
+                        &mut tool_results,
+                        &mut tool_attachments,
+                        &mut messages,
+                    );
                 }
                 if !text.trim().is_empty() {
                     assistant_blocks.push(ContentBlock::Text { text: text.clone() });
@@ -125,6 +141,7 @@ pub fn build_messages(path: &[&SessionEntry]) -> Vec<Message> {
                 arguments,
                 output,
                 is_error,
+                images,
                 ..
             } => {
                 let input = if arguments.is_object() {
@@ -143,17 +160,29 @@ pub fn build_messages(path: &[&SessionEntry]) -> Vec<Message> {
                     is_error: *is_error,
                     name: Some(name.clone()),
                 });
+                for img in images {
+                    tool_attachments.push(ContentBlock::Image {
+                        media_type: img.media_type.clone(),
+                        data: img.data.clone(),
+                    });
+                }
             }
             ItemKind::Compaction { .. } | ItemKind::Error { .. } => {}
         }
     }
-    flush_assistant(&mut assistant_blocks, &mut tool_results, &mut messages);
+    flush_assistant(
+        &mut assistant_blocks,
+        &mut tool_results,
+        &mut tool_attachments,
+        &mut messages,
+    );
     messages
 }
 
 fn flush_assistant(
     assistant_blocks: &mut Vec<ContentBlock>,
     tool_results: &mut Vec<ContentBlock>,
+    tool_attachments: &mut Vec<ContentBlock>,
     messages: &mut Vec<Message>,
 ) {
     if !assistant_blocks.is_empty() {
@@ -162,8 +191,10 @@ fn flush_assistant(
             std::mem::take(assistant_blocks),
         ));
     }
-    if !tool_results.is_empty() {
-        messages.push(Message::new(Role::User, std::mem::take(tool_results)));
+    if !tool_results.is_empty() || !tool_attachments.is_empty() {
+        let mut combined = std::mem::take(tool_results);
+        combined.extend(std::mem::take(tool_attachments));
+        messages.push(Message::new(Role::User, combined));
     }
 }
 
@@ -187,11 +218,13 @@ pub fn estimate_item_tokens(item: &Item) -> u64 {
             name,
             arguments,
             output,
+            images,
             ..
         } => {
             estimate_tokens_text(name)
                 + estimate_tokens_text(&arguments.to_string())
                 + output.as_deref().map(estimate_tokens_text).unwrap_or(0)
+                + images.len() as u64 * 1_200
                 + 16
         }
         ItemKind::Compaction { summary, .. } => estimate_tokens_text(summary) + 16,
@@ -373,6 +406,7 @@ mod tests {
                 progress: None,
                 duration_ms: None,
                 file_changes: vec![],
+                images: vec![],
             }),
             entry(ItemKind::ToolCall {
                 call_id: CallId::from("call_2"),
@@ -384,6 +418,7 @@ mod tests {
                 progress: None,
                 duration_ms: None,
                 file_changes: vec![],
+                images: vec![],
             }),
             entry(ItemKind::AgentMessage {
                 text: "Done: a says hello. b was missing.".into(),

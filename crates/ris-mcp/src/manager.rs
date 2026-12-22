@@ -237,6 +237,58 @@ impl McpManager {
         client.read_resource(uri).await
     }
 
+    pub fn has_resources(&self) -> bool {
+        self.clients
+            .read()
+            .unwrap()
+            .values()
+            .any(|s| !s.resources.is_empty())
+    }
+
+    pub fn resources(&self, server_filter: Option<&str>) -> Vec<(String, McpResource)> {
+        let map = self.clients.read().unwrap();
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            if let Some(filter) = server_filter
+                && !name.eq_ignore_ascii_case(filter.trim())
+            {
+                continue;
+            }
+            for r in &map[name].resources {
+                out.push((name.clone(), r.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn resolve_resource_server(&self, uri: &str) -> Result<String, McpError> {
+        let map = self.clients.read().unwrap();
+        let mut matches: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| s.resources.iter().any(|r| r.uri == uri))
+            .map(|(name, _)| name.clone())
+            .collect();
+        matches.sort();
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => {
+                if map.len() == 1 {
+                    Ok(map.keys().next().unwrap().clone())
+                } else {
+                    Err(McpError::NotConnected(format!(
+                        "resource `{uri}` was not found in advertised MCP resources; specify `server` explicitly"
+                    )))
+                }
+            }
+            _ => Err(McpError::Unsupported(format!(
+                "resource `{uri}` is advertised by multiple servers ({}); specify `server` explicitly",
+                matches.join(", ")
+            ))),
+        }
+    }
+
     pub async fn get_prompt(
         &self,
         server: &str,

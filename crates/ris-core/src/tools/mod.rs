@@ -6,14 +6,14 @@ pub mod web;
 
 use async_trait::async_trait;
 use ris_protocol::{
-    CallId, PermissionDescriptor, SessionId, TodoItem, ToolOutput, ToolPresentation, ToolPreset,
-    ToolSpec, TurnId,
+    CallId, InputImage, PermissionDescriptor, SessionId, TodoItem, ToolOutput, ToolPresentation,
+    ToolPreset, ToolSpec, TurnId,
 };
 use ris_sandbox::Sandbox;
 use ris_skills::SkillRegistry;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,12 @@ pub struct ToolContext {
     pub progress: ProgressFn,
     pub depth: u32,
     pub allow_private_network: bool,
+    /// Optional read-only directory holding session spill outputs (`[full output: ...]`).
+    pub spill_dir: Option<PathBuf>,
+    /// Optional session-scoped file state cache enforcing read-before-edit/overwrite.
+    pub file_state_cache: Option<Arc<fs::FileStateCache>>,
+    /// Optional session-scoped background shell process manager.
+    pub bg_shells: Option<Arc<shell::BackgroundShellManager>>,
 }
 
 impl ToolContext {
@@ -99,6 +105,7 @@ impl ToolOutcome {
                 content: content.into(),
                 is_error: false,
                 presentation: Some(presentation),
+                images: Vec::new(),
             },
             mutations: Vec::new(),
         }
@@ -110,6 +117,7 @@ impl ToolOutcome {
                 content: content.into(),
                 is_error: true,
                 presentation: Some(presentation),
+                images: Vec::new(),
             },
             mutations: Vec::new(),
         }
@@ -117,6 +125,11 @@ impl ToolOutcome {
 
     pub fn with_mutations(mut self, mutations: Vec<FileMutationData>) -> Self {
         self.mutations = mutations;
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<InputImage>) -> Self {
+        self.output.images = images;
         self
     }
 }
@@ -156,9 +169,27 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError>;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolTier {
+    Builtin,
+    EagerMcp,
+    DeferredMcp(String),
+}
+
+impl ToolTier {
+    fn rank(&self) -> u8 {
+        match self {
+            ToolTier::Builtin => 0,
+            ToolTier::EagerMcp => 1,
+            ToolTier::DeferredMcp(_) => 2,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: HashMap<String, Arc<dyn Tool>>,
+    tiers: HashMap<String, ToolTier>,
     /// Deferred tools (name -> server) whose schemas are hidden until the model
     /// discovers them via `mcp_search_tools`.
     deferred: HashMap<String, String>,
@@ -169,16 +200,32 @@ impl ToolRegistry {
         Self::default()
     }
 
+    /// Register a built-in (or host-provided) tool in the invariant prefix tier.
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
         self.deferred.remove(&name);
+        self.tiers.insert(name.clone(), ToolTier::Builtin);
         self.tools.insert(name, tool);
     }
 
-    /// Register a tool whose schema is withheld until discovered.
+    /// Register an eager MCP tool in the middle tier (after built-ins, before
+    /// session-discovered deferred MCP tools).
+    pub fn register_eager_mcp(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.spec().name;
+        self.deferred.remove(&name);
+        self.tiers.insert(name.clone(), ToolTier::EagerMcp);
+        self.tools.insert(name, tool);
+    }
+
+    /// Register a deferred MCP tool whose schema is withheld until discovered,
+    /// and placed at the tail tier when loaded so built-in and eager MCP prefix
+    /// caches are never invalidated mid-session.
     pub fn register_deferred(&mut self, server: impl Into<String>, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
-        self.deferred.insert(name.clone(), server.into());
+        let server = server.into();
+        self.deferred.insert(name.clone(), server.clone());
+        self.tiers
+            .insert(name.clone(), ToolTier::DeferredMcp(server));
         self.tools.insert(name, tool);
     }
 
@@ -204,15 +251,50 @@ impl ToolRegistry {
         !self.deferred.is_empty()
     }
 
-    /// Model-facing specs in a stable (name-sorted) order for prompt caching.
+    /// Concise catalog note listing deferred MCP servers and their tool names so
+    /// the model knows what is discoverable via `mcp_search_tools`.
+    pub fn deferred_catalog_note(&self) -> Option<String> {
+        if self.deferred.is_empty() {
+            return None;
+        }
+        let mut by_server: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (tool_name, server_name) in &self.deferred {
+            by_server
+                .entry(server_name.as_str())
+                .or_default()
+                .push(tool_name.as_str());
+        }
+        let mut out = String::from(
+            "## Deferred MCP tools\nThe following MCP servers have deferred tools (call `mcp_search_tools` to load schemas before calling them):",
+        );
+        for (srv, mut tool_names) in by_server {
+            tool_names.sort_unstable();
+            out.push_str(&format!("\n- `{srv}`: {}", tool_names.join(", ")));
+        }
+        Some(out)
+    }
+
+    fn tier_rank(&self, name: &str) -> u8 {
+        self.tiers
+            .get(name)
+            .map(ToolTier::rank)
+            .unwrap_or(0)
+    }
+
+    /// Model-facing specs in partitioned (Builtin -> EagerMcp -> DeferredMcp) order.
     pub fn specs(&self) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self.tools.values().map(|t| t.spec()).collect();
-        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs.sort_by(|a, b| {
+            self.tier_rank(&a.name)
+                .cmp(&self.tier_rank(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         specs
     }
 
-    /// Visible specs for a step: ordinary tools plus deferred tools that were
-    /// already discovered in this session.
+    /// Visible specs for a step: built-in tools sorted alphabetically, followed
+    /// by eager MCP tools sorted alphabetically, followed by discovered deferred
+    /// MCP tools sorted alphabetically at the tail.
     pub fn specs_with_discovered(&self, discovered: &HashSet<String>) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self
             .tools
@@ -220,7 +302,11 @@ impl ToolRegistry {
             .filter(|(name, _)| !self.deferred.contains_key(*name) || discovered.contains(*name))
             .map(|(_, t)| t.spec())
             .collect();
-        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs.sort_by(|a, b| {
+            self.tier_rank(&a.name)
+                .cmp(&self.tier_rank(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         specs
     }
 
@@ -299,6 +385,7 @@ impl ToolRegistry {
                 r.register(Arc::new(fs::GlobTool));
                 r.register(Arc::new(fs::GrepTool));
                 r.register(Arc::new(web::WebFetchTool));
+                r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::AskUserTool));
                 r.register(Arc::new(misc::TaskTool));
             }
@@ -309,7 +396,10 @@ impl ToolRegistry {
                 r.register(Arc::new(fs::LsTool));
                 r.register(Arc::new(fs::GlobTool));
                 r.register(Arc::new(shell::ShellTool));
+                r.register(Arc::new(shell::ShellOutputTool));
+                r.register(Arc::new(shell::ShellKillTool));
                 r.register(Arc::new(web::WebFetchTool));
+                r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::UpdatePlanTool));
                 r.register(Arc::new(misc::UseSkillTool));
                 r.register(Arc::new(misc::TaskTool));
@@ -323,7 +413,10 @@ impl ToolRegistry {
                 r.register(Arc::new(fs::GlobTool));
                 r.register(Arc::new(fs::GrepTool));
                 r.register(Arc::new(shell::ShellTool));
+                r.register(Arc::new(shell::ShellOutputTool));
+                r.register(Arc::new(shell::ShellKillTool));
                 r.register(Arc::new(web::WebFetchTool));
+                r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::UpdatePlanTool));
                 r.register(Arc::new(misc::UseSkillTool));
                 r.register(Arc::new(misc::TaskTool));
@@ -408,9 +501,12 @@ mod tests {
     }
 
     #[test]
-    fn deferred_tools_are_hidden_until_discovered_and_searchable() {
+    fn deferred_tools_stay_at_tail_preserving_builtin_and_eager_prefix_cache() {
         let mut reg = ToolRegistry::new();
+        reg.register(fake("write", "write files"));
+        reg.register(fake("edit", "edit files"));
         reg.register(fake("read", "read files"));
+        reg.register_eager_mcp(fake("mcp__alpha__ping", "Ping alpha"));
         reg.register_deferred(
             "evalmock",
             fake("mcp__evalmock__lookup_record", "Look up a payroll record"),
@@ -422,20 +518,38 @@ mod tests {
         assert!(reg.has_deferred());
         assert!(reg.is_deferred("mcp__evalmock__lookup_record"));
 
-        let all = reg.specs();
-        assert_eq!(all.len(), 3);
+        let note = reg.deferred_catalog_note().expect("deferred catalog note");
+        assert!(note.contains("evalmock"));
+        assert!(note.contains("mcp__evalmock__lookup_record"));
+        assert!(note.contains("mcp__other__sum_values"));
+
         let none = HashSet::new();
-        let visible = reg.specs_with_discovered(&none);
+        let visible_before = reg.specs_with_discovered(&none);
         assert_eq!(
-            visible.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["read"]
+            visible_before
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["edit", "read", "write", "mcp__alpha__ping"]
         );
+
+        // Discovering `mcp__evalmock__lookup_record` MUST append at the tail,
+        // never inserting before `read`/`write`!
         let mut found = HashSet::new();
         found.insert("mcp__evalmock__lookup_record".to_string());
-        let visible = reg.specs_with_discovered(&found);
+        let visible_after = reg.specs_with_discovered(&found);
         assert_eq!(
-            visible.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["mcp__evalmock__lookup_record", "read"]
+            visible_after
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "edit",
+                "read",
+                "write",
+                "mcp__alpha__ping",
+                "mcp__evalmock__lookup_record"
+            ]
         );
 
         let (matched, total) = reg.search_deferred_specs("payroll record", None);

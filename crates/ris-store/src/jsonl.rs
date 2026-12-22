@@ -585,6 +585,10 @@ impl SessionStore for JsonlStore {
         blocking_join(res)
     }
 
+    fn spill_dir(&self, id: &SessionId) -> Option<PathBuf> {
+        session_dir(&self.root, id).ok().map(|d| d.join("spill"))
+    }
+
     async fn load_runtime_state(&self, id: &SessionId) -> Result<SessionRuntimeState, StoreError> {
         let lock = self.lock_for(id);
         let root = self.root.clone();

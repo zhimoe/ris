@@ -148,6 +148,7 @@ fn sample_items() -> Vec<Item> {
             progress: None,
             duration_ms: Some(210),
             file_changes: vec![],
+            images: vec![],
         },
         None,
     )
@@ -175,6 +176,7 @@ fn sample_items() -> Vec<Item> {
                 added: 1,
                 removed: 1,
             }],
+            images: vec![],
         },
         None,
     )
@@ -838,6 +840,7 @@ fn streaming_items_and_running_states_render_without_panics() {
             progress: None,
             duration_ms: None,
             file_changes: vec![],
+            images: vec![],
         },
         Some(TurnId::from("turn_1")),
     );

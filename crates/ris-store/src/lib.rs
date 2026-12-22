@@ -297,6 +297,12 @@ pub trait SessionStore: Send + Sync {
         data: &[u8],
     ) -> Result<PathBuf, StoreError>;
 
+    /// Directory holding spill files for `id`, if backed by the local filesystem.
+    fn spill_dir(&self, id: &SessionId) -> Option<PathBuf> {
+        let _ = id;
+        None
+    }
+
     /// Load durable runtime state (idempotency keys, runs, queue, interactions,
     /// monotonic event seq). Returns default state for legacy sessions that do
     /// not yet have a runtime state file.

@@ -374,6 +374,8 @@ pub struct SharedSession {
     pub sandbox: Arc<dyn Sandbox>,
     pub hooks: HookEngine,
     pub git_branch: Option<String>,
+    pub file_state_cache: Arc<crate::tools::fs::FileStateCache>,
+    pub bg_shells: Arc<crate::tools::shell::BackgroundShellManager>,
     /// Subagents cannot prompt the user; Ask becomes Deny.
     pub auto_deny_approvals: bool,
     /// Serializes permission-mode changes with authorization and tool launch.

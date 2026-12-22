@@ -227,16 +227,20 @@ fn m2_tool_presets_expose_expected_capabilities() {
     let research = ToolRegistry::for_preset(ToolPreset::Research).names();
     assert!(research.contains(&"read".to_string()));
     assert!(research.contains(&"web_fetch".to_string()));
+    assert!(research.contains(&"web_search".to_string()));
     assert!(!research.contains(&"write".to_string()));
     assert!(!research.contains(&"shell".to_string()));
 
     let office = ToolRegistry::for_preset(ToolPreset::Office).names();
     assert!(office.contains(&"write".to_string()));
     assert!(office.contains(&"shell".to_string()));
+    assert!(office.contains(&"shell_output".to_string()));
+    assert!(office.contains(&"shell_kill".to_string()));
     assert!(office.contains(&"web_fetch".to_string()));
+    assert!(office.contains(&"web_search".to_string()));
 
     let coding = ToolRegistry::for_preset(ToolPreset::Coding).names();
-    assert_eq!(coding.len(), 12);
+    assert_eq!(coding.len(), 15);
 }
 
 #[tokio::test]

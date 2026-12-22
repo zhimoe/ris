@@ -575,6 +575,7 @@ mod tests {
                 progress: None,
                 duration_ms: Some(5),
                 file_changes: vec![],
+                images: vec![],
             },
             None,
         )

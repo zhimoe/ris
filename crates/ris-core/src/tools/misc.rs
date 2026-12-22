@@ -218,13 +218,13 @@ impl Tool for TaskTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task".into(),
-            description: "Delegate a focused subtask to a subagent that works in its own persisted child session and returns a concise final report. The subagent inherits the workspace and model, cannot ask the user questions, and may delegate further only within the configured depth limit. In default (and plan) mode the subagent runs read-only; in accept-edits it may edit files; in yolo it has full tools. Best for independent exploration, research, or well-scoped read-only analysis.".into(),
+            description: "Delegate a focused subtask to a subagent in an isolated child session and receive its final report. Subagents inherit the workspace and model, cannot ask the user questions, and start with ZERO history from this conversation (prevent handoff loss: pass exact file paths, constraints, and required evidence). Frame prompts neutrally to avoid confirmation bias (ask what the code/data shows rather than asking to confirm a guess), and do NOT duplicate searches/reads you already delegated. Pass `read_only: true` to run multiple exploration/research `task` subagents concurrently in the same turn.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "Short 3-6 word label for the subtask."},
-                    "prompt": {"type": "string", "description": "Complete, self-contained instructions for the subagent, including what to report back."},
-                    "read_only": {"type": "boolean", "description": "Force the subagent to be read-only (recommended)."}
+                    "prompt": {"type": "string", "description": "Complete, self-contained, neutral instructions for the subagent, including exact context and what factual evidence to report back."},
+                    "read_only": {"type": "boolean", "description": "Force the subagent to run read-only; enables concurrent parallel `task` execution."}
                 },
                 "required": ["description", "prompt"]
             }),
@@ -245,8 +245,11 @@ impl Tool for TaskTool {
         }
     }
 
-    fn concurrency_safe(&self, _args: &Value) -> bool {
-        false
+    fn concurrency_safe(&self, args: &Value) -> bool {
+        args.get("read_only")
+            .or_else(|| args.get("readOnly"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
