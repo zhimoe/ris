@@ -316,10 +316,13 @@ pub fn select_json_path(root: &Value, expr: &str) -> Option<Value> {
             }
             Value::Array(arr) => {
                 let mut projected = Vec::new();
-                for elem in arr {
+                for elem in &arr {
                     if let Some(v) = elem.get(key) {
                         projected.push(v.clone());
                     }
+                }
+                if !arr.is_empty() && projected.is_empty() {
+                    return None;
                 }
                 cur = Value::Array(projected);
             }

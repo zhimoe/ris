@@ -355,6 +355,7 @@ pub struct ReadTool;
 
 #[derive(Deserialize)]
 struct ReadArgs {
+    select: Option<String>,
     path: String,
     #[serde(default)]
     offset: Option<usize>,
@@ -372,6 +373,7 @@ impl Tool for ReadTool {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Path relative to the workspace root (or an absolute path inside the workspace or a loaded skill's directory)."},
+                    "select": {"type":"string","description":"Extract JSON by path, index or slice, e.g. [4].title or data[0:5].title, instead of line ranges."},
                     "offset": {"type": "integer", "description": "1-based first line to return.", "minimum": 1},
                     "limit": {"type": "integer", "description": "Maximum number of lines (default 2000).", "minimum": 1}
                 },
@@ -417,6 +419,34 @@ impl Tool for ReadTool {
                 "`{rel}` appears to be a binary file ({} bytes); refusing to read as text",
                 bytes.len()
             )));
+        }
+        if let Some(sel) = args
+            .select
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if args.limit.is_some() || args.offset.is_some() {
+                return Err(ToolError::Failed(
+                    "use select without offset or limit".into(),
+                ));
+            }
+            let root: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| ToolError::Failed(format!("invalid JSON in {rel}: {e}")))?;
+            let selected = super::web::select_json_path(&root, sel).ok_or_else(|| {
+                ToolError::Failed("JSON selector did not match. Try [4].title or data[0:5]".into())
+            })?;
+            let out = selected.to_string();
+            if out.len() > MAX_READ_BYTES {
+                return Err(ToolError::Failed(
+                    "JSON result too large. Select a narrower slice or field".into(),
+                ));
+            }
+            return Ok(ToolOutcome::ok(
+                out,
+                ToolPresentation::new(ToolKind::Read, format!("Read {rel}"))
+                    .with_summary(format!("JSON field {sel}")),
+            ));
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
@@ -1484,6 +1514,29 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("outside the workspace"), "{err}");
+    }
+    #[tokio::test]
+    async fn read_json_field_without_dumping_body() {
+        let ws = tempfile::tempdir().unwrap();
+        let c = ctx(ws.path());
+        std::fs::write(
+            ws.path().join("rows.json"),
+            r#"[{"title":"海风","body":"ignored"}]"#,
+        )
+        .unwrap();
+        let out = ReadTool
+            .execute(json!({"path":"rows.json","select":"[0].title"}), &c)
+            .await
+            .unwrap();
+        assert_eq!(out.output.content, r#""海风""#);
+        for sel in ["[1]", "[0:1].missing"] {
+            assert!(
+                ReadTool
+                    .execute(json!({"path":"rows.json","select":sel}), &c)
+                    .await
+                    .is_err()
+            );
+        }
     }
     #[tokio::test]
     async fn edit_reports_actionable_diagnostics_and_handles_crlf_and_noop() {
