@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use ris_core::AgentRuntime;
-use ris_protocol::*;
 use ris_tui::TuiHost;
+use ris_wire::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;

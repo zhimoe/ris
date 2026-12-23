@@ -1,5 +1,5 @@
 use regex::Regex;
-use ris_protocol::SessionId;
+use ris_wire::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -201,7 +201,7 @@ impl HookEngine {
             let stdout = child.stdout.take();
             async move {
                 match stdout {
-                    Some(s) => ris_sandbox::read_capped_checked(s, OUTPUT_CAP).await,
+                    Some(s) => crate::sandbox::read_capped_checked(s, OUTPUT_CAP).await,
                     None => (Vec::new(), false, None),
                 }
             }
@@ -210,7 +210,7 @@ impl HookEngine {
             let stderr = child.stderr.take();
             async move {
                 match stderr {
-                    Some(s) => ris_sandbox::read_capped_checked(s, OUTPUT_CAP).await,
+                    Some(s) => crate::sandbox::read_capped_checked(s, OUTPUT_CAP).await,
                     None => (Vec::new(), false, None),
                 }
             }
@@ -305,7 +305,7 @@ impl HookEngine {
                     if stderr.is_empty() {
                         String::new()
                     } else {
-                        format!(": {}", ris_protocol::truncate_chars(&stderr, 200))
+                        format!(": {}", ris_wire::truncate_chars(&stderr, 200))
                     }
                 )),
                 ..Default::default()
@@ -316,7 +316,7 @@ impl HookEngine {
                 warning: Some(format!(
                     "hook `{}` output read failed: {}",
                     hook.cfg.event,
-                    ris_protocol::truncate_chars(&err, 200)
+                    ris_wire::truncate_chars(&err, 200)
                 )),
                 ..Default::default()
             };

@@ -6,11 +6,14 @@ use crate::context::{
     COMPACTION_SYSTEM_PROMPT, build_messages, choose_split_index, estimate_entries_range_tokens,
     format_messages_for_summary, has_compactable_history,
 };
+use crate::provider::{
+    Message, ModelRequest, StopReason, collect_completion, estimate_tokens_text,
+};
 use crate::runtime::RuntimeError;
 use crate::shared::SharedSession;
+use crate::store::{SessionEntry, SessionEntryKind};
 use crate::tools::head_tail_bytes;
-use ris_protocol::*;
-use ris_provider::collect_completion;
+use ris_wire::*;
 use std::sync::Arc;
 
 const MAX_HOT_FILES: usize = 4;
@@ -146,7 +149,7 @@ pub async fn compact_session(
             st.context_from_provider,
         )
     };
-    let path = ris_store::active_path(&entries, meta.leaf.as_ref());
+    let path = crate::store::active_path(&entries, meta.leaf.as_ref());
     if path.is_empty() {
         return Ok(None);
     }
@@ -244,8 +247,9 @@ pub async fn compact_session(
     // Attach bounded hot-file excerpts, active background tasks, and loaded skill reminders.
     if let Some(restored) = build_post_compaction_restoration(shared, &path[..split_idx], window) {
         let candidate = format!("{summary_text}\n\n{restored}");
-        let candidate_est =
-            estimate_entries_range_tokens(&path, split_idx, path.len()) + estimate_tokens_text(&candidate) + 32;
+        let candidate_est = estimate_entries_range_tokens(&path, split_idx, path.len())
+            + estimate_tokens_text(&candidate)
+            + 32;
         if candidate_est < tokens_before as u64 {
             summary_text = candidate;
         }

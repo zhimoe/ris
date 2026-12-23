@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ris_protocol::*;
+use ris_wire::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;

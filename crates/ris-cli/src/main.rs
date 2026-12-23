@@ -8,12 +8,12 @@ mod run_cmd;
 use clap::{FromArgMatches, Parser, Subcommand};
 use local_host::LocalHost;
 use remote_host::RemoteHost;
-use ris_client::RisClient;
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_protocol::*;
-use ris_store::JsonlStore;
+use ris_core::store::JsonlStore;
 use ris_tui::TuiOptions;
+use ris_wire::RisClient;
+use ris_wire::*;
 use run_cmd::OutputFormat;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -412,7 +412,7 @@ async fn run(mut cli: Cli) -> i32 {
                 Err(e) => fail(e),
             },
             Commands::Init(args) => cmd_init(cli, args),
-            Commands::DebugMcpServer => match ris_mcp::mock_server::run_stdio().await {
+            Commands::DebugMcpServer => match ris_core::mcp::mock_server::run_stdio().await {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("ris-mcp-mock: {e}");

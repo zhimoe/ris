@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-ris-protocol.workspace = true
+ris-wire = { workspace = true, default-features = false }
 async-trait.workspace = true
 crossterm.workspace = true
 futures.workspace = true

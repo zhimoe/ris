@@ -1,5 +1,5 @@
 use ratatui::style::{Color, Modifier, Style};
-use ris_protocol::PermissionMode;
+use ris_wire::PermissionMode;
 
 /// Aurora — a self-contained dark palette inspired by the TUI research:
 /// deep navy canvas, violet accent, mint success, amber attention, rose errors.

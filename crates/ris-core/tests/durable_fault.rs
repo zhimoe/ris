@@ -4,9 +4,11 @@
 use async_trait::async_trait;
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_protocol::*;
-use ris_provider::MockProvider;
-use ris_store::{JsonlStore, LoadedSession, SessionStore, StoreError};
+use ris_core::provider::MockProvider;
+use ris_core::store::{
+    JsonlStore, LoadedSession, SessionEntry, SessionRuntimeState, SessionStore, StoreError,
+};
+use ris_wire::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

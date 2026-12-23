@@ -6,7 +6,7 @@ use ris_core::config::{
     ProviderConfigUpdate, ProviderKind, RuntimeConfig, persist_connection, set_user_default,
     user_config_path,
 };
-use ris_protocol::{provider_alias, split_model_ref};
+use ris_wire::{provider_alias, split_model_ref};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 

@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use futures::StreamExt;
-use ris_client::{ClientError, RisClient};
-use ris_protocol::*;
 use ris_tui::TuiHost;
+use ris_wire::*;
+use ris_wire::{ClientError, RisClient};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

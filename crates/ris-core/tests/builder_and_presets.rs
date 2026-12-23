@@ -4,10 +4,10 @@
 
 use async_trait::async_trait;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_core::tools::{Tool, ToolContext, ToolError, ToolOutcome};
+use ris_core::provider::{MockProvider, ScriptedTurn, StopReason, ToolSpec};
+use ris_core::tools::{PermissionDescriptor, Tool, ToolContext, ToolError, ToolOutcome};
 use ris_core::{RuntimeBuilder, tools::ToolRegistry};
-use ris_protocol::*;
-use ris_provider::{MockProvider, ScriptedTurn};
+use ris_wire::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

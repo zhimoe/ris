@@ -1,7 +1,6 @@
-use ris_protocol::{
-    ContentBlock, Item, ItemKind, Message, Role, SessionEntry, SessionEntryKind,
-    estimate_tokens_text,
-};
+use crate::provider::{ContentBlock, Message, Role, estimate_tokens_text};
+use crate::store::{SessionEntry, SessionEntryKind};
+use ris_wire::{Item, ItemKind};
 use serde_json::Value;
 
 pub const COMPACTION_SYSTEM_PROMPT: &str = r#"You are compacting a conversation between a user and an AI agent into a checkpoint summary so work can continue in a fresh context window.
@@ -314,14 +313,14 @@ pub fn format_messages_for_summary(messages: &[Message], max_chars: usize) -> St
                 }
                 ContentBlock::Image { .. } => out.push_str("[image attachment]\n"),
                 ContentBlock::ToolUse { name, input, .. } => {
-                    let args = ris_protocol::truncate_chars(&input.to_string(), 600);
+                    let args = ris_wire::truncate_chars(&input.to_string(), 600);
                     out.push_str(&format!("[tool call: {name}({args})]\n"));
                 }
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {
                     saw_tool_result = true;
-                    let body = ris_protocol::truncate_chars(content.trim(), 4000);
+                    let body = ris_wire::truncate_chars(content.trim(), 4000);
                     out.push_str(&format!(
                         "[tool result{}]\n{}\n",
                         if *is_error { " ERROR" } else { "" },
@@ -356,7 +355,9 @@ fn truncate_middle(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ris_protocol::*;
+    use crate::provider::{ContentBlock, Role};
+    use crate::store::SessionEntry;
+    use ris_wire::*;
 
     fn entry(kind: ItemKind) -> SessionEntry {
         SessionEntry::item(

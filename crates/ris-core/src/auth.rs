@@ -142,7 +142,7 @@ pub fn set_api_key(path: &Path, provider: &str, api_key: &str) -> Result<(), Con
             cred_type: "api_key".to_string(),
             api_key: api_key.to_string(),
             endpoint: None,
-            updated_at: ris_protocol::now_ms(),
+            updated_at: ris_wire::now_ms(),
         },
     );
     save_auth_store(path, &store)

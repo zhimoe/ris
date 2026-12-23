@@ -5,12 +5,12 @@
 //! - Cross-session isolation (Session B cannot read/download/delete Session A's artifacts)
 //! - Quota enforcement & quota release on deletion
 
-use ris_client::RisClient;
 use ris_core::RuntimeBuilder;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_protocol::*;
-use ris_provider::MockProvider;
+use ris_core::provider::MockProvider;
 use ris_server::{run_with_listener, server_state};
+use ris_wire::RisClient;
+use ris_wire::*;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -139,10 +139,7 @@ async fn m3_twenty_mib_upload_publish_restart_download_isolation_and_quota() {
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            traversal,
-            ris_client::ClientError::Status { status: 400, .. }
-        ),
+        matches!(traversal, ris_wire::ClientError::Status { status: 400, .. }),
         "expected 400 on path traversal, got {traversal:?}"
     );
 
@@ -160,7 +157,7 @@ async fn m3_twenty_mib_upload_publish_restart_download_isolation_and_quota() {
     assert!(
         matches!(
             over_quota,
-            ris_client::ClientError::Status { status: 413, .. }
+            ris_wire::ClientError::Status { status: 413, .. }
         ),
         "expected 413 quota exceeded, got {over_quota:?}"
     );
@@ -200,14 +197,11 @@ async fn m3_twenty_mib_upload_publish_restart_download_isolation_and_quota() {
     // 6. Cross-session isolation: Session B cannot download or delete Session A's artifact.
     let cross_dl = client2.download_artifact(&sid_b, &published.id).await;
     assert!(
-        matches!(cross_dl, Err(ris_client::ClientError::NotFound(_))),
+        matches!(cross_dl, Err(ris_wire::ClientError::NotFound(_))),
         "cross-session download must be denied with 404, got {cross_dl:?}"
     );
     let cross_del = client2.delete_artifact(&sid_b, &published.id).await;
-    assert!(matches!(
-        cross_del,
-        Err(ris_client::ClientError::NotFound(_))
-    ));
+    assert!(matches!(cross_del, Err(ris_wire::ClientError::NotFound(_))));
 
     // 7. Deleting the 20 MiB artifact frees quota so a 5 MiB upload now succeeds!
     client2.delete_artifact(&sid_a, &uploaded.id).await.unwrap();

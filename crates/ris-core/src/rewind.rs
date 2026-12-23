@@ -5,8 +5,8 @@
 
 use crate::runtime::RuntimeError;
 use crate::safe_fs::FileOps;
-use ris_protocol::*;
-use ris_store::{SessionStore, sha256_hex};
+use crate::store::{SessionEntry, SessionEntryKind, SessionStore, sha256_hex};
+use ris_wire::*;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,8 +233,9 @@ pub(crate) async fn apply_rewind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{SessionEntry, SessionEntryKind};
     use async_trait::async_trait;
-    use ris_protocol::{EntryId, Item, ItemKind, ItemStatus, SessionEntry, SessionMeta};
+    use ris_wire::{EntryId, Item, ItemKind, ItemStatus, SessionMeta};
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -400,16 +401,16 @@ mod tests {
 
     #[async_trait]
     impl SessionStore for FakeStore {
-        async fn create(&self, _meta: SessionMeta) -> Result<(), ris_store::StoreError> {
+        async fn create(&self, _meta: SessionMeta) -> Result<(), crate::store::StoreError> {
             Ok(())
         }
         async fn load(
             &self,
             _id: &SessionId,
-        ) -> Result<ris_store::LoadedSession, ris_store::StoreError> {
+        ) -> Result<crate::store::LoadedSession, crate::store::StoreError> {
             unimplemented!()
         }
-        async fn list(&self) -> Result<Vec<SessionSummary>, ris_store::StoreError> {
+        async fn list(&self) -> Result<Vec<SessionSummary>, crate::store::StoreError> {
             Ok(vec![])
         }
         async fn append_entry(
@@ -417,22 +418,22 @@ mod tests {
             _id: &SessionId,
             _entry: SessionEntry,
             _meta: &SessionMeta,
-        ) -> Result<(), ris_store::StoreError> {
+        ) -> Result<(), crate::store::StoreError> {
             Ok(())
         }
-        async fn update_meta(&self, meta: &SessionMeta) -> Result<(), ris_store::StoreError> {
+        async fn update_meta(&self, meta: &SessionMeta) -> Result<(), crate::store::StoreError> {
             if *self.fail_meta_forever.lock().unwrap() {
-                return Err(ris_store::StoreError::Io("injected meta failure".into()));
+                return Err(crate::store::StoreError::Io("injected meta failure".into()));
             }
             let mut calls = self.fail_meta_calls.lock().unwrap();
             if *calls > 0 {
                 *calls -= 1;
-                return Err(ris_store::StoreError::Io("injected meta failure".into()));
+                return Err(crate::store::StoreError::Io("injected meta failure".into()));
             }
             *self.meta.lock().unwrap() = Some(meta.clone());
             Ok(())
         }
-        async fn delete(&self, _id: &SessionId) -> Result<(), ris_store::StoreError> {
+        async fn delete(&self, _id: &SessionId) -> Result<(), crate::store::StoreError> {
             Ok(())
         }
         async fn put_blob(
@@ -440,7 +441,7 @@ mod tests {
             _id: &SessionId,
             hash: &str,
             data: &[u8],
-        ) -> Result<(), ris_store::StoreError> {
+        ) -> Result<(), crate::store::StoreError> {
             self.blobs
                 .lock()
                 .unwrap()
@@ -451,7 +452,7 @@ mod tests {
             &self,
             _id: &SessionId,
             hash: &str,
-        ) -> Result<Option<Vec<u8>>, ris_store::StoreError> {
+        ) -> Result<Option<Vec<u8>>, crate::store::StoreError> {
             Ok(self.blobs.lock().unwrap().get(hash).cloned())
         }
         async fn write_spill(
@@ -459,7 +460,7 @@ mod tests {
             _id: &SessionId,
             _name: &str,
             _data: &[u8],
-        ) -> Result<PathBuf, ris_store::StoreError> {
+        ) -> Result<PathBuf, crate::store::StoreError> {
             unimplemented!()
         }
     }

@@ -16,7 +16,7 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures::Stream;
 use ris_core::{AgentRuntime, RuntimeError};
-use ris_protocol::*;
+use ris_wire::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;

@@ -4,18 +4,21 @@
 use crate::config::{ConfigError, ModelDefaults, RuntimeConfig};
 use crate::context::build_messages;
 use crate::hooks::HookEngine;
+use crate::mcp::McpManager;
 use crate::policy::PolicyEngine;
 use crate::prompt::git_branch;
+use crate::provider::{ModelProvider, ProviderRegistry};
+use crate::sandbox::{SandboxPolicy, create_sandbox};
 use crate::shared::*;
+use crate::skills::{SkillRegistry, discover_instructions};
+use crate::store::{
+    DynStore, IdempotencyRecord, InteractionKind, InteractionStatus, JsonlStore, SessionEntry,
+    SessionEntryKind, SessionRuntimeState, active_path, reconcile_leaf, sha256_hex,
+};
 use crate::tools::ToolRegistry;
 use crate::tools::mcp::McpToolAdapter;
 use crate::turn::{TurnReport, run_turn};
-use ris_mcp::McpManager;
-use ris_protocol::*;
-use ris_provider::{ModelProvider, ProviderRegistry};
-use ris_sandbox::{SandboxPolicy, create_sandbox};
-use ris_skills::{SkillRegistry, discover_instructions};
-use ris_store::{DynStore, JsonlStore, active_path, reconcile_leaf, sha256_hex};
+use ris_wire::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -44,9 +47,9 @@ pub enum RuntimeError {
     Internal(String),
 }
 
-impl From<ris_store::StoreError> for RuntimeError {
-    fn from(e: ris_store::StoreError) -> Self {
-        use ris_store::StoreError;
+impl From<crate::store::StoreError> for RuntimeError {
+    fn from(e: crate::store::StoreError) -> Self {
+        use crate::store::StoreError;
         match e {
             StoreError::NotFound(m) => RuntimeError::NotFound(m),
             StoreError::InvalidSessionId(m) => RuntimeError::InvalidInput(m),
@@ -77,7 +80,7 @@ pub struct HostOptions {
     pub enable_git_context: bool,
     pub include_workspace_env: bool,
     pub interactive_questions: bool,
-    pub sandbox_override: Option<Arc<dyn ris_sandbox::Sandbox>>,
+    pub sandbox_override: Option<Arc<dyn crate::sandbox::Sandbox>>,
     pub event_hook: Option<EventHook>,
     pub artifact_quota_bytes: u64,
 }
@@ -215,7 +218,7 @@ impl RuntimeBuilder {
         self
     }
 
-    pub fn sandbox(mut self, sandbox: Arc<dyn ris_sandbox::Sandbox>) -> Self {
+    pub fn sandbox(mut self, sandbox: Arc<dyn crate::sandbox::Sandbox>) -> Self {
         self.host.sandbox_override = Some(sandbox);
         self
     }
@@ -1340,7 +1343,7 @@ impl AgentRuntime {
     ) -> Result<ArtifactRecord, RuntimeError> {
         // Ensure session exists and resides inside this runtime's workspace root.
         let _ = self.load_session(id).await?;
-        let clean_name = ris_store::safe_component(name);
+        let clean_name = crate::store::safe_component(name);
         let sha = sha256_hex(data);
         let now = now_ms();
         let expires_at = ttl_seconds.map(|s| now.saturating_add((s as i64).saturating_mul(1000)));
@@ -1667,7 +1670,7 @@ async fn spawn_actor(
     let bg_shells = Arc::new(crate::tools::shell::BackgroundShellManager::new());
     let items: Vec<Item> = path.iter().filter_map(|e| e.as_item()).collect();
     let messages = build_messages(&path);
-    let est = ris_protocol::estimate_tokens_messages(&[], &messages);
+    let est = crate::provider::estimate_tokens_messages(&[], &messages);
     let window = inner
         .providers
         .resolve_model(&meta.provider, &meta.model)
@@ -1879,9 +1882,9 @@ async fn start_durable_turn(
             && report.status == TurnStatus::Completed
         {
             let raw = report.final_text.as_deref().unwrap_or("");
-            match ris_protocol::parse_structured_json(raw) {
+            match crate::schema::parse_structured_json(raw) {
                 Ok(parsed) => {
-                    if let Err(errs) = ris_protocol::validate_json_schema(&schema, &parsed) {
+                    if let Err(errs) = crate::schema::validate_json_schema(&schema, &parsed) {
                         report.status = TurnStatus::Failed;
                         report.error = Some(format!(
                             "output schema validation failed: {}",
@@ -2639,7 +2642,9 @@ fn hydrate_file_state_cache(
             // leave unseeded (or stale) so staleness protection catches it.
             continue;
         }
-        let mtime = std::fs::metadata(&full).ok().and_then(|m| m.modified().ok());
+        let mtime = std::fs::metadata(&full)
+            .ok()
+            .and_then(|m| m.modified().ok());
         if name == "read" {
             let is_partial = arguments.get("offset").is_some()
                 || arguments.get("limit").is_some()
@@ -2695,7 +2700,7 @@ async fn rewind_session(
             let path2 = active_path(&st.entries, st.meta.leaf.as_ref());
             let items: Vec<Item> = path2.iter().filter_map(|e| e.as_item()).collect();
             let msgs = build_messages(&path2);
-            let est = ris_protocol::estimate_tokens_messages(&[], &msgs);
+            let est = crate::provider::estimate_tokens_messages(&[], &msgs);
             (items, est, st.context.context_window)
         };
         st.items = new_items;

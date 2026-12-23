@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use ris_protocol::*;
+use ris_wire::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub type Prompt<'a> = dyn FnMut(&str, bool) -> Result<String, String> + 'a;

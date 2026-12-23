@@ -1,13 +1,14 @@
-use super::{FileMutationData, Tool, ToolContext, ToolError, ToolOutcome, parse_args};
+use super::{
+    FileMutationData, PermissionDescriptor, Tool, ToolContext, ToolError, ToolOutcome, parse_args,
+};
+use crate::provider::ToolSpec;
+use crate::skills::SkillRegistry;
+use crate::store::sha256_hex;
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
-use ris_protocol::{
-    InputImage, PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec,
-};
-use ris_skills::SkillRegistry;
-use ris_store::sha256_hex;
+use ris_wire::{InputImage, ToolEffect, ToolKind, ToolPresentation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
@@ -409,7 +410,8 @@ fn parse_image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> 
             let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
             Some((w, h))
         }
-        "image/gif" if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") =>
+        "image/gif"
+            if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") =>
         {
             let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
             let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
@@ -732,7 +734,8 @@ impl Tool for ReadTool {
             }
             let Some(selected) = super::web::select_json_path(&root, sel) else {
                 let structure = super::web::describe_json_structure(&root);
-                let mut msg = format!("JSON selector `{sel}` did not match. Structure: {structure}");
+                let mut msg =
+                    format!("JSON selector `{sel}` did not match. Structure: {structure}");
                 if bytes.len() <= 1024 {
                     let compact = serde_json::to_string(&root).unwrap_or_default();
                     msg.push_str(&format!(". Content: {compact}"));
@@ -757,14 +760,7 @@ impl Tool for ReadTool {
         let presentation = ToolPresentation::new(ToolKind::Read, format!("Read {rel}"));
         if total == 0 {
             if in_workspace && let Some(cache) = &ctx.file_state_cache {
-                cache.record_read(
-                    full,
-                    rel,
-                    &bytes,
-                    meta.modified().ok(),
-                    false,
-                    false,
-                );
+                cache.record_read(full, rel, &bytes, meta.modified().ok(), false, false);
             }
             return Ok(ToolOutcome::ok(
                 "(empty file)",
@@ -783,7 +779,7 @@ impl Tool for ReadTool {
         let mut shown = 0usize;
         let mut truncated_by_bytes = false;
         for (i, line) in lines.iter().enumerate().skip(start).take(limit) {
-            let display_line = ris_protocol::truncate_chars(line, 2000);
+            let display_line = ris_wire::truncate_chars(line, 2000);
             let formatted = format!("{:>5}| {}\n", i + 1, display_line);
             if out.len() + formatted.len() > MAX_READ_BYTES && shown > 0 {
                 truncated_by_bytes = true;
@@ -793,7 +789,12 @@ impl Tool for ReadTool {
             shown += 1;
         }
         let shown_end = start + shown;
-        let more = shown_end < total || lines.iter().skip(start).take(shown).any(|l| l.chars().count() > 2000);
+        let more = shown_end < total
+            || lines
+                .iter()
+                .skip(start)
+                .take(shown)
+                .any(|l| l.chars().count() > 2000);
         let is_partial = offset > 1 || more;
         if in_workspace && let Some(cache) = &ctx.file_state_cache {
             cache.record_read(
@@ -815,15 +816,10 @@ impl Tool for ReadTool {
             ));
         }
         if more {
-            let trimmed_start = bytes
-                .iter()
-                .copied()
-                .find(|b| !b.is_ascii_whitespace());
+            let trimmed_start = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
             let looks_json = rel.to_ascii_lowercase().ends_with(".json")
                 || matches!(trimmed_start, Some(b'{' | b'['));
-            if looks_json
-                && let Ok(root) = serde_json::from_slice::<Value>(&bytes)
-            {
+            if looks_json && let Ok(root) = serde_json::from_slice::<Value>(&bytes) {
                 let structure = super::web::describe_json_structure(&root);
                 if !out.ends_with('\n') {
                     out.push('\n');
@@ -912,7 +908,9 @@ impl Tool for WriteTool {
         let after = args.content.as_bytes().to_vec();
         if before.as_deref() == Some(after.as_slice()) {
             if let Some(cache) = &ctx.file_state_cache {
-                let mtime = std::fs::metadata(&full).ok().and_then(|m| m.modified().ok());
+                let mtime = std::fs::metadata(&full)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
                 cache.record_write(full, rel.clone(), &after, mtime);
             }
             let pres = ToolPresentation::new(ToolKind::Edit, format!("Write {rel}"))
@@ -930,7 +928,9 @@ impl Tool for WriteTool {
         atomic_write(&full, &after)?;
         if let Some(cache) = &ctx.file_state_cache {
             let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
-            let mtime = std::fs::metadata(&canon).ok().and_then(|m| m.modified().ok());
+            let mtime = std::fs::metadata(&canon)
+                .ok()
+                .and_then(|m| m.modified().ok());
             cache.record_write(canon, rel.clone(), &after, mtime);
         }
         let pres = ToolPresentation::new(ToolKind::Edit, format!("Write {rel}"))
@@ -1164,7 +1164,9 @@ impl Tool for EditTool {
         }
         if current == original {
             if let Some(cache) = &ctx.file_state_cache {
-                let mtime = std::fs::metadata(&full).ok().and_then(|m| m.modified().ok());
+                let mtime = std::fs::metadata(&full)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
                 cache.record_write(full, rel.clone(), &before, mtime);
             }
             let pres = ToolPresentation::new(ToolKind::Edit, format!("Edit {rel}"))
@@ -1181,7 +1183,9 @@ impl Tool for EditTool {
         atomic_write(&full, &after)?;
         if let Some(cache) = &ctx.file_state_cache {
             let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
-            let mtime = std::fs::metadata(&canon).ok().and_then(|m| m.modified().ok());
+            let mtime = std::fs::metadata(&canon)
+                .ok()
+                .and_then(|m| m.modified().ok());
             cache.record_write(canon, rel.clone(), &after, mtime);
         }
         let pres = ToolPresentation::new(ToolKind::Edit, format!("Edit {rel}"))
@@ -1487,7 +1491,7 @@ impl Tool for GrepTool {
         let mut truncated = false;
         let presentation = ToolPresentation::new(
             ToolKind::Search,
-            format!("Grep {}", ris_protocol::truncate_chars(&args.pattern, 40)),
+            format!("Grep {}", ris_wire::truncate_chars(&args.pattern, 40)),
         );
 
         let search_file = |path: &Path,
@@ -1525,7 +1529,7 @@ impl Tool for GrepTool {
                         found_here = true;
                         *files_with_matches += 1;
                     }
-                    let shown = ris_protocol::truncate_chars(line.trim_end(), 300);
+                    let shown = ris_wire::truncate_chars(line.trim_end(), 300);
                     out.push(format!("{display}:{}: {shown}", i + 1));
                     if out.len() >= max_results {
                         *truncated = true;
@@ -1597,10 +1601,10 @@ impl Tool for GrepTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::{SandboxPolicy, create_sandbox};
+    use crate::skills::SkillRegistry;
     use crate::tools::{ProgressFn, SubagentRequest, ToolHost};
-    use ris_protocol::{CallId, SessionId, TodoItem, TurnId};
-    use ris_sandbox::{SandboxPolicy, create_sandbox};
-    use ris_skills::SkillRegistry;
+    use ris_wire::{CallId, SessionId, TodoItem, TurnId};
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
@@ -1625,10 +1629,7 @@ mod tests {
             Ok(String::new())
         }
         async fn spill(&self, name: &str, data: &[u8]) -> Result<String, String> {
-            let dir = self
-                .spill_dir
-                .clone()
-                .unwrap_or_else(std::env::temp_dir);
+            let dir = self.spill_dir.clone().unwrap_or_else(std::env::temp_dir);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let p = dir.join(name);
             std::fs::write(&p, data).map_err(|e| e.to_string())?;
@@ -1850,10 +1851,7 @@ mod tests {
 
         // `read` with offset & limit reads the spilled log outside the workspace!
         let page = ReadTool
-            .execute(
-                json!({"path": spill_path, "offset": 1500, "limit": 5}),
-                &c,
-            )
+            .execute(json!({"path": spill_path, "offset": 1500, "limit": 5}), &c)
             .await
             .unwrap();
         assert!(
@@ -1871,7 +1869,9 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            grep.output.content.contains(":1502: spill-row-1502-payload"),
+            grep.output
+                .content
+                .contains(":1502: spill-row-1502-payload"),
             "{}",
             grep.output.content
         );

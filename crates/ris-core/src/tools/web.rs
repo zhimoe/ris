@@ -1,7 +1,8 @@
-use super::{Tool, ToolContext, ToolError, ToolOutcome, parse_args};
+use super::{PermissionDescriptor, Tool, ToolContext, ToolError, ToolOutcome, parse_args};
+use crate::provider::ToolSpec;
 use async_trait::async_trait;
 use regex::Regex;
-use ris_protocol::{PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec};
+use ris_wire::{ToolEffect, ToolKind, ToolPresentation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -185,7 +186,7 @@ impl Tool for WebFetchTool {
                     } else {
                         errors.push(format!(
                             "{url_str}: {}",
-                            ris_protocol::truncate_chars(&outcome.output.content, 160)
+                            ris_wire::truncate_chars(&outcome.output.content, 160)
                         ));
                     }
                 }
@@ -257,9 +258,7 @@ fn validate_parsed_url(
 pub fn build_redirect_policy(allow_private_network: bool) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECT_HOPS {
-            return attempt.error(format!(
-                "too many redirects (limit {MAX_REDIRECT_HOPS})"
-            ));
+            return attempt.error(format!("too many redirects (limit {MAX_REDIRECT_HOPS})"));
         }
         let (scheme, has_creds, host) = {
             let target = attempt.url();
@@ -270,9 +269,7 @@ pub fn build_redirect_policy(allow_private_network: bool) -> reqwest::redirect::
             )
         };
         if !matches!(scheme.as_str(), "http" | "https") {
-            return attempt.error(format!(
-                "redirect to unsupported scheme `{scheme}` blocked"
-            ));
+            return attempt.error(format!("redirect to unsupported scheme `{scheme}` blocked"));
         }
         if has_creds {
             return attempt.error("redirect to URL with embedded credentials blocked");
@@ -404,14 +401,8 @@ async fn fetch_one_url(
     allow_private_network: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(ToolOutcome, bool), ToolError> {
-    let (final_url, resp) = send_with_ssrf_guard(
-        parsed,
-        accept,
-        timeout_ms,
-        allow_private_network,
-        cancel,
-    )
-    .await?;
+    let (final_url, resp) =
+        send_with_ssrf_guard(parsed, accept, timeout_ms, allow_private_network, cancel).await?;
     let status = resp.status();
     let content_type = resp
         .headers()
@@ -421,7 +412,7 @@ async fn fetch_one_url(
         .to_string();
     let final_host = final_url.host_str().unwrap_or(host.as_str());
     let presentation = ToolPresentation::new(ToolKind::Fetch, format!("Fetch {final_host}"))
-        .with_summary(ris_protocol::truncate_chars(final_url.as_str(), 90));
+        .with_summary(ris_wire::truncate_chars(final_url.as_str(), 90));
     if let Some(len) = resp.content_length()
         && len > 5 * 1024 * 1024
     {
@@ -520,7 +511,10 @@ fn is_github_releases_api(raw_url: &str) -> bool {
         return false;
     }
     let segs: Vec<&str> = u.path().trim_matches('/').split('/').collect();
-    matches!(segs.as_slice(), ["repos", _, _, "releases"] | ["repos", _, _, "releases", "latest"])
+    matches!(
+        segs.as_slice(),
+        ["repos", _, _, "releases"] | ["repos", _, _, "releases", "latest"]
+    )
 }
 
 #[cfg(test)]
@@ -590,7 +584,7 @@ fn format_fetch_response_classified(
             url,
             status_code,
             ct_label,
-            ris_protocol::truncate_chars(raw.trim(), max_chars.min(512)),
+            ris_wire::truncate_chars(raw.trim(), max_chars.min(512)),
             hint
         );
         return (ToolOutcome::error(content, presentation), false);
@@ -610,7 +604,7 @@ fn format_fetch_response_classified(
                             let compact = serde_json::to_string(&parsed_json).unwrap_or_default();
                             let preview_limit = max_chars.min(4_000);
                             let is_truncated = compact.chars().count() > preview_limit;
-                            let preview = ris_protocol::truncate_chars(&compact, preview_limit);
+                            let preview = ris_wire::truncate_chars(&compact, preview_limit);
                             let content = format!(
                                 "URL: {}\nStatus: {}\nFetched-At: {}\nSelector-Miss: `{}` did not match\nStructure: {}\nTruncated: {}\n\n{}\n[hint] Selector `{}` did not match. Supported syntax: `a.b`, `a,b`, `[a,b]`, `items[0:5].[a,b]`, `items[0:5].{{alias:path}}`. Use the preview above directly or refine `select`.",
                                 url,
@@ -651,7 +645,7 @@ fn format_fetch_response_classified(
                     );
                 }
                 let structure = describe_json_structure(&selected);
-                let shown = ris_protocol::truncate_chars(&data_str, max_chars);
+                let shown = ris_wire::truncate_chars(&data_str, max_chars);
                 let content = format!(
                     "URL: {}\nStatus: {}\nFetched-At: {}\nStructure: {}\nTruncated: true\n\n{}\n[hint] JSON response was truncated at {} chars; pass a narrower `select` (e.g. \"data[0:5].[a,b]\") or higher `max_chars` to retrieve complete fields.",
                     url, status_code, fetched_at, structure, shown, max_chars
@@ -680,7 +674,7 @@ fn format_fetch_response_classified(
         raw.trim().to_string()
     };
     let is_truncated = text_body.chars().count() > max_chars;
-    let truncated = ris_protocol::truncate_chars(&text_body, max_chars);
+    let truncated = ris_wire::truncate_chars(&text_body, max_chars);
     let mut content = format!(
         "URL: {}\nStatus: {}\nContent-Type: {}\nFetched-At: {}\nTruncated: {}\n\n{}",
         url, status_code, ct_label, fetched_at, is_truncated, truncated
@@ -791,8 +785,7 @@ impl Tool for WebSearchTool {
 fn build_search_url(query: &str, custom_endpoint: Option<&str>) -> Result<url::Url, ToolError> {
     if let Some(template) = custom_endpoint {
         if template.contains("{query}") {
-            let encoded: String =
-                url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+            let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
             let raw = template.replace("{query}", &encoded);
             return url::Url::parse(&raw)
                 .map_err(|e| ToolError::InvalidArgs(format!("invalid RIS_SEARCH_URL: {e}")));
@@ -935,7 +928,7 @@ fn parse_json_search_results(val: &Value, max_results: usize) -> Vec<SearchResul
             .or_else(|| entry.get("description"))
             .or_else(|| entry.get("body"))
             .and_then(|v| v.as_str())
-            .map(|s| ris_protocol::truncate_chars(&clean_inline_html(s), 280))
+            .map(|s| ris_wire::truncate_chars(&clean_inline_html(s), 280))
             .unwrap_or_default();
         out.push(SearchResultItem {
             title: clean_inline_html(title),
@@ -1026,7 +1019,7 @@ fn parse_html_search_results(html: &str, max_results: usize) -> Vec<SearchResult
             let snippet = snippets
                 .iter()
                 .find(|(pos, _)| *pos >= *end && *pos < next_start)
-                .map(|(_, s)| ris_protocol::truncate_chars(s, 280))
+                .map(|(_, s)| ris_wire::truncate_chars(s, 280))
                 .unwrap_or_default();
             out.push(SearchResultItem {
                 title: title.clone(),
@@ -1555,10 +1548,10 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::{SandboxPolicy, create_sandbox};
+    use crate::skills::SkillRegistry;
     use crate::tools::{ProgressFn, SubagentRequest, ToolHost};
-    use ris_protocol::{CallId, SessionId, TodoItem, TurnId};
-    use ris_sandbox::{SandboxPolicy, create_sandbox};
-    use ris_skills::SkillRegistry;
+    use ris_wire::{CallId, SessionId, TodoItem, TurnId};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1693,18 +1686,16 @@ mod tests {
         // Unsupported scheme redirect (file://) is blocked even when allow_private_network = true.
         let ws = tempfile::tempdir().unwrap();
         let ctx = test_ctx(ws.path(), true, true);
-        let redirect_to_file = spawn_one_shot_http(
-            0,
-            "302 Found",
-            &[("Location", "file:///etc/passwd")],
-            "",
-        )
-        .await;
+        let redirect_to_file =
+            spawn_one_shot_http(0, "302 Found", &[("Location", "file:///etc/passwd")], "").await;
         let err = WebFetchTool
             .execute(json!({"url": redirect_to_file}), &ctx)
             .await
             .expect_err("redirect to file:// must fail");
-        assert!(err.to_string().contains("scheme") || err.to_string().contains("redirect"), "{err}");
+        assert!(
+            err.to_string().contains("scheme") || err.to_string().contains("redirect"),
+            "{err}"
+        );
 
         // Disabling sandbox network blocks both web_fetch and web_search immediately.
         let no_net_ctx = test_ctx(ws.path(), true, false);
@@ -1786,7 +1777,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!fallback.output.is_error);
-        assert!(fallback.output.content.contains("Selector-Miss: `missing.field`"));
+        assert!(
+            fallback
+                .output
+                .content
+                .contains("Selector-Miss: `missing.field`")
+        );
     }
 
     #[tokio::test]
@@ -1825,7 +1821,11 @@ mod tests {
         .await
         .unwrap();
         assert!(!out.output.is_error);
-        assert!(out.output.content.contains("[Tokio Async Runtime](https://tokio.rs)"));
+        assert!(
+            out.output
+                .content
+                .contains("[Tokio Async Runtime](https://tokio.rs)")
+        );
         assert!(out.output.content.contains("Asynchronous Rust runtime."));
     }
 
@@ -1864,10 +1864,7 @@ mod tests {
         );
         let parsed_gh: Value = serde_json::from_str(&gh_releases_empty.output.content).unwrap();
         assert!(
-            parsed_gh["hint"]
-                .as_str()
-                .unwrap_or("")
-                .contains("/tags"),
+            parsed_gh["hint"].as_str().unwrap_or("").contains("/tags"),
             "{parsed_gh}"
         );
     }

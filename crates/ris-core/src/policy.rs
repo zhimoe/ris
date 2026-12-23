@@ -1,5 +1,6 @@
+use crate::tools::PermissionDescriptor;
 use globset::{GlobBuilder, GlobMatcher};
-use ris_protocol::{PermissionDescriptor, PermissionMode, PermissionProvenance, ToolEffect};
+use ris_wire::{PermissionMode, PermissionProvenance, ToolEffect};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -365,9 +366,21 @@ impl PolicyEngine {
         }
         if matches!(
             lower.as_str(),
-            "~/.ssh" | "~/.aws" | "~/.gnupg" | "~/.kube" | "~/.netrc"
-                | "$home/.ssh" | "$home/.aws" | "$home/.gnupg" | "$home/.kube" | "$home/.netrc"
-                | "${home}/.ssh" | "${home}/.aws" | "${home}/.gnupg" | "${home}/.kube" | "${home}/.netrc"
+            "~/.ssh"
+                | "~/.aws"
+                | "~/.gnupg"
+                | "~/.kube"
+                | "~/.netrc"
+                | "$home/.ssh"
+                | "$home/.aws"
+                | "$home/.gnupg"
+                | "$home/.kube"
+                | "$home/.netrc"
+                | "${home}/.ssh"
+                | "${home}/.aws"
+                | "${home}/.gnupg"
+                | "${home}/.kube"
+                | "${home}/.netrc"
         ) {
             return Some(format!(
                 "accessing sensitive credential path `{trimmed}` is blocked"
@@ -421,8 +434,7 @@ impl PolicyEngine {
                 .next()
                 .unwrap_or(tokens[0])
                 .to_ascii_lowercase();
-            let lower_tokens: Vec<String> =
-                tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
             let mutating = matches!(
                 cmd.as_str(),
                 "rm" | "mv"
@@ -525,9 +537,7 @@ fn clean_shell_path_token(token: &str) -> Option<&str> {
     }
     let path_part = cleaned
         .rsplit_once('=')
-        .map(|(_, rhs)| {
-            rhs.trim_matches(|c: char| matches!(c, '\'' | '"' | '`'))
-        })
+        .map(|(_, rhs)| rhs.trim_matches(|c: char| matches!(c, '\'' | '"' | '`')))
         .unwrap_or(cleaned);
     if path_part.is_empty() {
         None
@@ -704,7 +714,7 @@ pub fn destructive_command_reason(command: &str) -> Option<&'static str> {
 pub fn call_signature(tool: &str, args: &Value) -> String {
     let canonical = serde_json::to_string(args).unwrap_or_else(|_| "null".into());
     let input = format!("{tool}\n{canonical}");
-    ris_store::sha256_hex(input.as_bytes())
+    crate::store::sha256_hex(input.as_bytes())
 }
 
 /// Scoped session-grant key used for `AllowSession`.
@@ -1138,7 +1148,10 @@ mod tests {
             &net_desc,
         );
         assert_eq!(k_multi_a, k_multi_b);
-        assert!(k_multi_a.starts_with("net_origin:web_fetch:https://a.example.com,https://b.example.com"));
+        assert!(
+            k_multi_a
+                .starts_with("net_origin:web_fetch:https://a.example.com,https://b.example.com")
+        );
 
         // Any HTTP or private host in `urls` falls back to exact call signature.
         let k_mixed_http = session_grant_key(

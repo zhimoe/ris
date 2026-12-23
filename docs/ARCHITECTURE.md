@@ -20,18 +20,17 @@ Cloud   Web / SDK / ris attach ── HTTP/SSE ── ris serve
 
 | 模块 | 职责 |
 |---|---|
-| [ris-protocol](../crates/ris-protocol/src) | 定义会话、消息、命令、事件、快照和结构化输出校验规则 |
-| [ris-core](../crates/ris-core/src) | 组装运行时，调度会话和回合，管理上下文、工具、权限、回退和审计 |
-| [ris-provider](../crates/ris-provider/src) · [ris-store](../crates/ris-store/src) | 归一化模型响应流，提供文件和内存两种存储实现 |
-| [ris-sandbox](../crates/ris-sandbox/src) · [ris-mcp](../crates/ris-mcp/src) · [ris-skills](../crates/ris-skills/src) | 执行子进程，连接 MCP 服务，发现技能和项目指令 |
-| [ris-server](../crates/ris-server/src) · [ris-client](../crates/ris-client/src) | 提供 HTTP、SSE 和内嵌 Web 页面，封装远程请求与订阅 |
-| [ris-tui](../crates/ris-tui/src) · [ris-cli](../crates/ris-cli/src) | 终端界面通过 TuiHost 发送命令，CLI 负责连接本地运行时或远程客户端 |
+| [ris-wire](../crates/ris-wire/src) | 定义跨进程/跨网络的 HTTP/SSE Wire DTO、事件、快照，以及按 `client` feature 提供的 Rust HTTP/SSE 客户端 |
+| [ris-core](../crates/ris-core/src) | 完整执行内核：运行时、会话与回合调度、工具、权限、回退、审计，以及内部模块 `provider`、`store`、`sandbox`、`mcp`、`skills`、`schema` |
+| [ris-server](../crates/ris-server/src) | 提供 HTTP、SSE 和内嵌 Web 页面，不依赖终端 UI crate |
+| [ris-tui](../crates/ris-tui/src) | 终端界面，隔离 `ratatui`/`crossterm` 依赖，通过 `TuiHost` 发送命令 |
+| [ris-cli](../crates/ris-cli/src) | 薄入口与组合根，连接本地运行时、远程客户端、TUI 与 `ris serve` |
 
-工作区内部，TUI 和 Rust 客户端只依赖协议层。服务端依赖核心与协议层。完整的生产依赖约束由 [工作区检查脚本](../scripts/check-workspace.py) 执行。
+工作区内部，`ris-core`、`ris-tui` 和 `ris-server` 仅依赖 `ris-wire` 的纯 DTO 层（禁用默认 `client` feature）。服务端依赖核心与协议层，不引入任何终端 UI 依赖。完整的生产依赖约束由 [工作区检查脚本](../scripts/check-workspace.py) 执行。
 
 ## 从提交到完成
 
-1. [HTTP 路由](../crates/ris-server/src/lib.rs) 或本地调用方提交 [SubmitRequest](../crates/ris-protocol/src/command.rs)。远程重试可携带 `Idempotency-Key`。在同一会话中，相同键和相同请求复用受理结果，复用键但改变请求内容会产生冲突。未指定显式键时，运行时可使用 `client_id`。
+1. [HTTP 路由](../crates/ris-server/src/lib.rs) 或本地调用方提交 [SubmitRequest](../crates/ris-wire/src/command.rs)。远程重试可携带 `Idempotency-Key`。在同一会话中，相同键和相同请求复用受理结果，复用键但改变请求内容会产生冲突。未指定显式键时，运行时可使用 `client_id`。
 2. [Session Actor](../crates/ris-core/src/runtime.rs) 串行处理本会话的命令。空闲时启动回合，忙时根据下表处理。常驻会话容量与运行并发分别控制，达到容量时可回收空闲 Actor。
 3. [回合引擎](../crates/ris-core/src/turn.rs) 从活动分支构建上下文，流式接收文本和工具请求。只读调用可并发，修改操作串行执行。模型按原调用顺序收到工具结果。上下文接近上限时可生成摘要检查点。
 4. 客户端按会话内的 `seq` 消费事件。重连时从快照的 `last_seq` 继续订阅。收到 SSE `resync` 后重新获取快照，再用新游标订阅。运行记录可通过 `GET /v1/sessions/{id}/runs` 查询。
@@ -57,7 +56,7 @@ Cloud   Web / SDK / ris attach ── HTTP/SSE ── ris serve
 
 ## 持久化与恢复
 
-[JsonlStore](../crates/ris-store/src/jsonl.rs) 将每个会话保存在数据目录的 `sessions/<id>/` 下。
+[JsonlStore](../crates/ris-core/src/store/jsonl.rs) 将每个会话保存在数据目录的 `sessions/<id>/` 下。
 
 | 文件 | 用途 |
 |---|---|

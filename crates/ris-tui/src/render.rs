@@ -12,7 +12,7 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
-use ris_protocol::*;
+use ris_wire::*;
 use std::collections::{HashMap, HashSet};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1175,7 +1175,7 @@ fn render_tool(
     if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
-            ris_protocol::truncate_chars(&one_line(&sum, 120), 80),
+            ris_wire::truncate_chars(&one_line(&sum, 120), 80),
             Style::new().fg(Theme::MUTED),
         ));
     }

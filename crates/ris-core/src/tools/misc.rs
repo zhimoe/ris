@@ -1,8 +1,9 @@
-use super::{SubagentRequest, Tool, ToolContext, ToolError, ToolOutcome, parse_args};
-use async_trait::async_trait;
-use ris_protocol::{
-    PermissionDescriptor, TodoItem, TodoStatus, ToolEffect, ToolKind, ToolPresentation, ToolSpec,
+use super::{
+    PermissionDescriptor, SubagentRequest, Tool, ToolContext, ToolError, ToolOutcome, parse_args,
 };
+use crate::provider::ToolSpec;
+use async_trait::async_trait;
+use ris_wire::{TodoItem, TodoStatus, ToolEffect, ToolKind, ToolPresentation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -191,10 +192,7 @@ impl Tool for UseSkillTool {
         }
         let pres =
             ToolPresentation::new(ToolKind::Skill, format!("Skill: {}", expansion.skill.name))
-                .with_summary(ris_protocol::truncate_chars(
-                    &expansion.skill.description,
-                    80,
-                ));
+                .with_summary(ris_wire::truncate_chars(&expansion.skill.description, 80));
         Ok(ToolOutcome::ok(out, pres))
     }
 }
@@ -337,7 +335,7 @@ impl Tool for AskUserTool {
             .await
             .map_err(ToolError::Failed)?;
         let pres = ToolPresentation::new(ToolKind::Other, "Ask user")
-            .with_summary(ris_protocol::truncate_chars(&question, 70));
+            .with_summary(ris_wire::truncate_chars(&question, 70));
         Ok(ToolOutcome::ok(format!("User answered: {answer}"), pres))
     }
 }
@@ -398,7 +396,7 @@ impl Tool for McpSearchToolsTool {
         let summary = if query.trim().is_empty() {
             "all deferred".to_string()
         } else {
-            ris_protocol::truncate_chars(query.trim(), 60)
+            ris_wire::truncate_chars(query.trim(), 60)
         };
         let pres = ToolPresentation::new(ToolKind::Mcp, "Search MCP tools").with_summary(summary);
         Ok(ToolOutcome::ok(output, pres))

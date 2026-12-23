@@ -1,9 +1,9 @@
 //! Headless one-shot execution with plain-text or JSONL output.
 
-use ris_client::{EventStream, RisClient};
 use ris_core::shared::EventSubscription;
 use ris_core::{AgentRuntime, RuntimeConfig};
-use ris_protocol::*;
+use ris_wire::*;
+use ris_wire::{EventStream, RisClient};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -458,7 +458,7 @@ async fn drive_events(
             }
             EventPayload::TurnCompleted(info) => {
                 if format == OutputFormat::FinalJson {
-                    let structured = ris_protocol::parse_structured_json(&last_agent_text).ok();
+                    let structured = ris_core::schema::parse_structured_json(&last_agent_text).ok();
                     let summary = serde_json::json!({
                         "session_id": sid,
                         "turn_id": last_turn_id,
@@ -564,8 +564,7 @@ fn render_text_event(
                             .filter(|s| !s.trim().is_empty())
                         {
                             u
-                        } else if let Some(arr) =
-                            arguments.get("urls").and_then(|p| p.as_array())
+                        } else if let Some(arr) = arguments.get("urls").and_then(|p| p.as_array())
                             && let Some(first) = arr.first().and_then(|v| v.as_str())
                         {
                             if arr.len() > 1 {
@@ -578,16 +577,12 @@ fn render_text_event(
                             ""
                         }
                     }
-                    "mcp_read_resource" => arguments
-                        .get("uri")
-                        .and_then(|p| p.as_str())
-                        .unwrap_or(""),
+                    "mcp_read_resource" => {
+                        arguments.get("uri").and_then(|p| p.as_str()).unwrap_or("")
+                    }
                     _ => "",
                 };
-                eprintln!(
-                    "[tool] {name} {}",
-                    ris_protocol::truncate_chars(summary, 90)
-                );
+                eprintln!("[tool] {name} {}", ris_wire::truncate_chars(summary, 90));
             }
         }
         EventPayload::ItemDelta {
@@ -633,7 +628,7 @@ fn render_text_event(
                 {
                     line.push_str(&format!(
                         " · {}",
-                        ris_protocol::truncate_chars(&one_line(s), 60)
+                        ris_wire::truncate_chars(&one_line(s), 60)
                     ));
                 }
                 eprintln!("{line}");
@@ -642,10 +637,7 @@ fn render_text_event(
                         .as_deref()
                         .and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
                 {
-                    eprintln!(
-                        "       {}",
-                        ris_protocol::truncate_chars(&one_line(first), 140)
-                    );
+                    eprintln!("       {}", ris_wire::truncate_chars(&one_line(first), 140));
                 }
             }
             ItemKind::Compaction {

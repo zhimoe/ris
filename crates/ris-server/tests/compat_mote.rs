@@ -7,9 +7,9 @@
 
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_protocol::*;
-use ris_provider::{MockProvider, ScriptedTurn};
+use ris_core::provider::{MockProvider, ScriptedTurn, StopReason};
 use ris_server::{run_with_listener, server_state};
+use ris_wire::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,7 @@ async fn m4_mote_compat_auth_permissions_busy_reject_and_durable_enqueue() {
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
 
     let mock = Arc::new(MockProvider::with_models(
         "mock",

@@ -1,10 +1,10 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use ris_protocol::*;
 use ris_tui::app::{App, Overlay, TuiOptions};
 use ris_tui::host::TuiAction;
 use ris_tui::render::{RenderCache, draw};
+use ris_wire::*;
 use serde_json::json;
 
 fn meta(todos: Vec<TodoItem>) -> SessionMeta {

@@ -2,7 +2,7 @@ use ris_core::config::{
     CliOverrides, ProviderConfigUpdate, ProviderKind, RuntimeConfig, persist_connection,
 };
 use ris_core::{AgentRuntime, auth};
-use ris_protocol::CreateSessionRequest;
+use ris_wire::CreateSessionRequest;
 use std::fs;
 
 fn connection() -> ProviderConfigUpdate {

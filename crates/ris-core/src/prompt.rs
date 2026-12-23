@@ -1,4 +1,4 @@
-use ris_protocol::PermissionMode;
+use ris_wire::PermissionMode;
 use std::path::Path;
 
 pub struct PromptContext<'a> {
@@ -201,7 +201,10 @@ mod tests {
         assert_eq!(sections[5], "session note");
         // No volatile date in any of the static prefix sections [0..=2].
         for s in &sections[..3] {
-            assert!(!s.contains("202"), "volatile date leaked into static prefix: {s}");
+            assert!(
+                !s.contains("202"),
+                "volatile date leaked into static prefix: {s}"
+            );
         }
         // No hardcoded benchmark artifacts in IDENTITY.
         for forbidden in ["settings.json", "fetched_at", "inbox", "drafts"] {
@@ -224,7 +227,8 @@ mod tests {
     }
 
     use crate::policy::{Decision, PolicyEngine};
-    use ris_protocol::{PermissionDescriptor, ToolEffect};
+    use crate::tools::PermissionDescriptor;
+    use ris_wire::ToolEffect;
 
     fn desc(effect: ToolEffect, target: &str) -> PermissionDescriptor {
         PermissionDescriptor {

@@ -5,49 +5,37 @@
 | 场景 | 入口 | 执行位置 |
 |---|---|---|
 | CLI | `ris` 启动交互式 TUI，`ris run` 用于脚本和 CI | 默认在本地进程中运行 |
-| Cloud | `ris serve` 提供 REST、SSE 和 Web UI，可通过 [Rust 客户端](crates/ris-client) 或 [TypeScript SDK](sdks/ts/README.md) 接入 | 服务端持有会话，客户端可断开后重新连接 |
+| Cloud | `ris serve` 提供 REST、SSE 和 Web UI，可通过 [Rust 客户端](crates/ris-wire/src/client.rs) 或 [TypeScript SDK](sdks/ts/README.md) 接入 | 服务端持有会话，客户端可断开后重新连接 |
 
 用 `ris attach` 或 `ris run --remote`，终端也能操作 Cloud 上的会话。应用还可以通过 [RuntimeBuilder](crates/ris-core/tests/builder_and_presets.rs) 在进程内装配自己的 Agent，只开放业务需要的工具。
 
 ## 架构分层
 
-依赖方向单向：`ris-protocol` 不依赖内部 crate，能力 crate 互不依赖，`ris-tui` 只依赖协议层，`ris-cli` 是唯一组合根。方框中的 `deps` 列出直接内部生产依赖；图内仅使用 ASCII 字符，避免非终端环境中中英文字符宽度不一致导致错位。
+工作区按部署边界与重依赖隔离划分为 5 个 crate，依赖方向单向：`ris-wire` 不依赖内部 crate，`ris-tui` 只依赖协议 DTO，`ris-server` 不包含终端 UI 依赖，`ris-cli` 是唯一组合根。方框中的 `deps` 列出直接内部生产依赖；图内仅使用 ASCII 字符，避免非终端环境中中英文字符宽度不一致导致错位。
 
 ```text
-L4  COMPOSITION ROOT
+L3  COMPOSITION ROOT
     +----------------------------------------------------------------------------+
     | ris-cli - binary entry, composition root; depends on all crates below      |
     +----------------------------------------------------------------------------+
 
-L3  ENTRY POINTS AND TRANSPORTS
-    +----------------------+   +----------------------+   +----------------------+
-    | ris-tui              |   | ris-client           |   | ris-server           |
-    | terminal UI          |   | HTTP / SSE client    |   | HTTP / SSE / Web UI  |
-    | deps: protocol       |   | deps: protocol       |   | deps: core, protocol |
-    +----------------------+   +----------------------+   +----------------------+
+L2  ENTRY POINTS AND TRANSPORTS
+    +------------------------------------+  +------------------------------------+
+    | ris-tui                            |  | ris-server                         |
+    | terminal UI (ratatui / crossterm)  |  | HTTP / SSE / Web UI (axum)         |
+    | deps: wire (DTOs only)             |  | deps: core, wire (DTOs only)       |
+    +------------------------------------+  +------------------------------------+
 
-L2  ORCHESTRATION
+L1  KERNEL
     +----------------------------------------------------------------------------+
-    | ris-core - runtime, actor, turn, tools, policy, context, audit             |
-    | deps: protocol, provider, store, sandbox, mcp, skills                      |
+    | ris-core - runtime, actor, turn, tools, policy, context, audit,            |
+    |            provider, store, sandbox, mcp, skills, schema                   |
+    | deps: wire (DTOs only)                                                     |
     +----------------------------------------------------------------------------+
 
-L1  CAPABILITIES
-    +----------------+  +----------------+  +----------------+  +----------------+
-    | ris-provider   |  | ris-store      |  | ris-sandbox    |  | ris-mcp        |
-    | model adapters |  | JSONL / blobs  |  | process iso.   |  | MCP client     |
-    | deps: protocol |  | deps: protocol |  | deps: none     |  | deps: none     |
-    +----------------+  +----------------+  +----------------+  +----------------+
-
-    +----------------+
-    | ris-skills     |
-    | skill loader   |
-    | deps: none     |
-    +----------------+
-
-L0  PROTOCOL
+L0  WIRE PROTOCOL AND CLIENT SDK
     +----------------------------------------------------------------------------+
-    | ris-protocol - domain model, events, commands, DTOs, schema rules          |
+    | ris-wire - HTTP/SSE wire DTOs + optional `client` feature (RisClient SDK)  |
     | deps: none                                                                 |
     +----------------------------------------------------------------------------+
 ```
@@ -127,7 +115,7 @@ ris run --final-json --output-schema '{"type":"object","required":["summary"]}' 
 | `--json` | 每行一个事件，适合跟踪进度 | 同默认 |
 | `--final-json` | 一个 JSON 对象，包含状态、文本、结构化结果、用量和耗时 | 完成 0，失败 1，取消或中断 2，达到步数或预算上限 3 |
 
-省略任务参数时，`ris run` 从标准输入读取。无头模式会拒绝需要人工审批的调用。用 `ris run --help` 查看工具预设、步数限制和远程选项。结构化输出支持的校验规则见 [Schema 实现](crates/ris-protocol/src/schema.rs)。
+省略任务参数时，`ris run` 从标准输入读取。无头模式会拒绝需要人工审批的调用。用 `ris run --help` 查看工具预设、步数限制和远程选项。结构化输出支持的校验规则见 [Schema 实现](crates/ris-core/src/schema.rs)。
 
 ## Cloud 服务与远程终端
 

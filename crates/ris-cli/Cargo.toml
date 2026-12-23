@@ -9,15 +9,9 @@ name = "ris"
 path = "src/main.rs"
 
 [dependencies]
-ris-protocol.workspace = true
+ris-wire.workspace = true
 ris-core.workspace = true
-ris-provider.workspace = true
-ris-sandbox.workspace = true
-ris-mcp.workspace = true
-ris-skills.workspace = true
-ris-store.workspace = true
 ris-tui.workspace = true
-ris-client.workspace = true
 ris-server.workspace = true
 futures.workspace = true
 libc.workspace = true

@@ -4,14 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["local-sandbox"]
+# Enable OS-level local process sandboxes (macOS Seatbelt, Linux bubblewrap,
+# Windows basic). Disable in container/cloud deployments where the outer
+# container provides isolation and `HostSandbox` is used directly.
+local-sandbox = []
+
 [dependencies]
-ris-protocol.workspace = true
-ris-provider.workspace = true
-ris-sandbox.workspace = true
-ris-mcp.workspace = true
-ris-skills.workspace = true
-ris-store.workspace = true
+ris-wire = { workspace = true, default-features = false }
 async-trait.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 globset.workspace = true
@@ -21,9 +24,11 @@ regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
@@ -35,6 +40,7 @@ uuid.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true
 
 [lints]

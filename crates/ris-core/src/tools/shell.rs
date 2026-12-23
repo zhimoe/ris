@@ -1,9 +1,13 @@
-use super::{Tool, ToolContext, ToolError, ToolOutcome, head_tail_bytes, parse_args};
-use async_trait::async_trait;
-use ris_protocol::{PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec};
-use ris_sandbox::{
+use super::{
+    PermissionDescriptor, Tool, ToolContext, ToolError, ToolOutcome, ToolOutput, head_tail_bytes,
+    parse_args,
+};
+use crate::provider::ToolSpec;
+use crate::sandbox::{
     BackgroundProcess, BgOutputSnapshot, ExecRequest, Sandbox, platform_shell_command,
 };
+use async_trait::async_trait;
+use ris_wire::{ToolEffect, ToolKind, ToolPresentation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -95,9 +99,9 @@ impl BackgroundShellManager {
     pub async fn kill(&self, task_id: &str) -> Result<(String, BgOutputSnapshot), ToolError> {
         let (cmd, proc) = {
             let map = self.tasks.lock().unwrap();
-            let entry = map.get(task_id).ok_or_else(|| {
-                ToolError::Failed(format!("unknown background task `{task_id}`"))
-            })?;
+            let entry = map
+                .get(task_id)
+                .ok_or_else(|| ToolError::Failed(format!("unknown background task `{task_id}`")))?;
             (entry.command.clone(), entry.proc.clone())
         };
         proc.kill().await;
@@ -126,7 +130,7 @@ impl BackgroundShellManager {
                 out.push((
                     id.clone(),
                     "running".to_string(),
-                    ris_protocol::truncate_chars(&entry.command, 120),
+                    ris_wire::truncate_chars(&entry.command, 120),
                 ));
             }
         }
@@ -163,7 +167,7 @@ fn format_bg_snapshot(task_id: &str, command: &str, snap: &BgOutputSnapshot) -> 
     let header = format!(
         "task_id: {task_id} | status: {status} | {:.2}s | command: {}",
         snap.duration_ms as f64 / 1000.0,
-        ris_protocol::truncate_chars(command, 100)
+        ris_wire::truncate_chars(command, 100)
     );
     if body.trim().is_empty() {
         format!("{header}\n(no new output)")
@@ -272,16 +276,19 @@ impl Tool for ShellTool {
 
         if args.run_in_background.unwrap_or(false) {
             let mgr = ctx.bg_shells.as_ref().ok_or_else(|| {
-                ToolError::Failed("background shell manager is not available in this context".into())
+                ToolError::Failed(
+                    "background shell manager is not available in this context".into(),
+                )
             })?;
             let (task_id, snap) = mgr.spawn(command.clone(), req, &ctx.sandbox).await?;
             let content = format_bg_snapshot(&task_id, &command, &snap);
             let is_error = !snap.running && snap.exit_code != Some(0);
-            let pres = ToolPresentation::new(ToolKind::Exec, format!("Background shell ({task_id})"))
-                .with_summary(ris_protocol::truncate_chars(&command, 90))
-                .with_exit_code(snap.exit_code);
+            let pres =
+                ToolPresentation::new(ToolKind::Exec, format!("Background shell ({task_id})"))
+                    .with_summary(ris_wire::truncate_chars(&command, 90))
+                    .with_exit_code(snap.exit_code);
             return Ok(ToolOutcome {
-                output: ris_protocol::ToolOutput {
+                output: ToolOutput {
                     content,
                     is_error,
                     presentation: Some(pres),
@@ -359,10 +366,10 @@ impl Tool for ShellTool {
             content.push_str(&format!("\n[hint] {hint}"));
         }
         let presentation = ToolPresentation::new(ToolKind::Exec, "Shell")
-            .with_summary(ris_protocol::truncate_chars(&command, 100))
+            .with_summary(ris_wire::truncate_chars(&command, 100))
             .with_exit_code(exit);
         Ok(ToolOutcome {
-            output: ris_protocol::ToolOutput {
+            output: ToolOutput {
                 content,
                 is_error,
                 presentation: Some(presentation),
@@ -434,9 +441,10 @@ impl Tool for ShellOutputTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: ShellOutputArgs = parse_args(&args)?;
-        let mgr = ctx.bg_shells.as_ref().ok_or_else(|| {
-            ToolError::Failed("background shell manager is not available".into())
-        })?;
+        let mgr = ctx
+            .bg_shells
+            .as_ref()
+            .ok_or_else(|| ToolError::Failed("background shell manager is not available".into()))?;
         let wait_ms = args.wait_ms.unwrap_or(0).min(30_000);
         let from_start = args.from_start.unwrap_or(false);
         let tid = args.task_id.trim();
@@ -506,9 +514,10 @@ impl Tool for ShellKillTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: ShellKillArgs = parse_args(&args)?;
-        let mgr = ctx.bg_shells.as_ref().ok_or_else(|| {
-            ToolError::Failed("background shell manager is not available".into())
-        })?;
+        let mgr = ctx
+            .bg_shells
+            .as_ref()
+            .ok_or_else(|| ToolError::Failed("background shell manager is not available".into()))?;
         let tid = args.task_id.trim();
         let (cmd, snap) = mgr.kill(tid).await?;
         let content = format_bg_snapshot(tid, &cmd, &snap);
@@ -585,10 +594,10 @@ fn recovery_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::{SandboxPolicy, create_sandbox};
+    use crate::skills::SkillRegistry;
     use crate::tools::{ProgressFn, SubagentRequest, ToolHost};
-    use ris_protocol::{CallId, SessionId, TodoItem, TurnId};
-    use ris_sandbox::{SandboxPolicy, create_sandbox};
-    use ris_skills::SkillRegistry;
+    use ris_wire::{CallId, SessionId, TodoItem, TurnId};
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
@@ -672,8 +681,19 @@ mod tests {
             .await
             .unwrap();
         assert!(!start.output.is_error);
-        assert!(start.output.content.contains("task_id: bg_1"), "{}", start.output.content);
-        assert_eq!(ctx.bg_shells.as_ref().unwrap().active_task_summaries().len(), 1);
+        assert!(
+            start.output.content.contains("task_id: bg_1"),
+            "{}",
+            start.output.content
+        );
+        assert_eq!(
+            ctx.bg_shells
+                .as_ref()
+                .unwrap()
+                .active_task_summaries()
+                .len(),
+            1
+        );
 
         let polled = ShellOutputTool
             .execute(
@@ -682,14 +702,28 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(polled.output.content.contains("server-ready"), "{}", polled.output.content);
+        assert!(
+            polled.output.content.contains("server-ready"),
+            "{}",
+            polled.output.content
+        );
 
         let killed = ShellKillTool
             .execute(json!({"task_id": "bg_1"}), &ctx)
             .await
             .unwrap();
-        assert!(killed.output.content.contains("status: killed"), "{}", killed.output.content);
-        assert!(ctx.bg_shells.as_ref().unwrap().active_task_summaries().is_empty());
+        assert!(
+            killed.output.content.contains("status: killed"),
+            "{}",
+            killed.output.content
+        );
+        assert!(
+            ctx.bg_shells
+                .as_ref()
+                .unwrap()
+                .active_task_summaries()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

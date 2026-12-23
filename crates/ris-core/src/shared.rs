@@ -8,10 +8,14 @@
 use crate::hooks::HookEngine;
 use crate::policy::PolicyEngine;
 use crate::runtime::{RuntimeError, RuntimeInner};
+use crate::sandbox::Sandbox;
+use crate::skills::{InstructionFile, SkillRegistry};
+use crate::store::{
+    IdempotencyRecord, InteractionKind, InteractionStatus, PersistedInteraction, SessionEntry,
+    SessionRuntimeState,
+};
 use crate::tools::ProgressFn;
-use ris_protocol::*;
-use ris_sandbox::Sandbox;
-use ris_skills::{InstructionFile, SkillRegistry};
+use ris_wire::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -1263,7 +1267,7 @@ impl ApprovalBroker {
         if self.auto_deny {
             return ApprovalOutcome::Choice(ApprovalChoice::Deny);
         }
-        let args_digest = ris_store::sha256_hex(
+        let args_digest = crate::store::sha256_hex(
             serde_json::to_string(&arguments)
                 .unwrap_or_default()
                 .as_bytes(),

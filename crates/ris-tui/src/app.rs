@@ -10,7 +10,7 @@ use crate::host::{ActionResult, TuiAction};
 use crate::text::format_tokens;
 use crate::theme::Theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use ris_protocol::*;
+use ris_wire::*;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
@@ -1881,7 +1881,7 @@ impl App {
                     }
                 })
                 .unwrap_or_else(|| name.clone());
-            self.activity = format!("Running {}", ris_protocol::truncate_chars(&label, 48));
+            self.activity = format!("Running {}", ris_wire::truncate_chars(&label, 48));
         }
     }
 

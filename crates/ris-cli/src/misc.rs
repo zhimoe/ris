@@ -2,11 +2,11 @@
 
 use ris_core::audit::{audit_path, read_entries, verify_file};
 use ris_core::config::RuntimeConfig;
-use ris_mcp::McpManager;
-use ris_protocol::*;
-use ris_sandbox::{SandboxPolicy, create_sandbox};
-use ris_skills::{SkillRegistry, assemble_instructions, discover_instructions};
-use ris_store::{JsonlStore, SessionStore};
+use ris_core::mcp::McpManager;
+use ris_core::sandbox::{SandboxPolicy, create_sandbox};
+use ris_core::skills::{SkillRegistry, assemble_instructions, discover_instructions};
+use ris_core::store::{JsonlStore, SessionEntryKind, SessionStore};
+use ris_wire::*;
 use std::path::Path;
 
 fn e<E: std::fmt::Display>(err: E) -> String {
@@ -65,7 +65,7 @@ pub(crate) async fn sessions_rename(
     let id = resolve_session(&store, id_or_prefix).await?;
     let mut loaded = store.load(&id).await.map_err(e)?;
     loaded.meta.title = title.trim().to_string();
-    loaded.meta.updated_at = ris_protocol::now_ms();
+    loaded.meta.updated_at = ris_wire::now_ms();
     store.update_meta(&loaded.meta).await.map_err(e)?;
     println!("Renamed {} -> {}", id.short(), loaded.meta.title);
     Ok(())
@@ -200,7 +200,7 @@ pub(crate) async fn sessions_list(cfg: &RuntimeConfig) -> Result<(), String> {
             format_ts(s.updated_at),
             format!("{}/{}", s.provider, s.model),
             s.item_count,
-            ris_protocol::truncate_chars(title, 60)
+            ris_wire::truncate_chars(title, 60)
         );
     }
     Ok(())
@@ -271,8 +271,8 @@ pub(crate) async fn sessions_show(
         .filter_map(|entry| entry.as_item())
     {
         let preview = match &item.kind {
-            ItemKind::UserMessage { text, .. } => ris_protocol::preview_text(text, 100),
-            ItemKind::AgentMessage { text } => ris_protocol::preview_text(text, 100),
+            ItemKind::UserMessage { text, .. } => ris_wire::preview_text(text, 100),
+            ItemKind::AgentMessage { text } => ris_wire::preview_text(text, 100),
             ItemKind::Reasoning { text, .. } => {
                 format!("(thinking, {} chars)", text.chars().count())
             }
@@ -290,7 +290,7 @@ pub(crate) async fn sessions_show(
                 format!(
                     "{name}{} {}",
                     if *is_error { " (error)" } else { "" },
-                    ris_protocol::truncate_chars(&s, 70)
+                    ris_wire::truncate_chars(&s, 70)
                 )
             }
             ItemKind::Compaction {
@@ -298,7 +298,7 @@ pub(crate) async fn sessions_show(
                 tokens_after,
                 ..
             } => format!("compacted {tokens_before} → {tokens_after} tokens"),
-            ItemKind::Error { message } => ris_protocol::preview_text(message, 100),
+            ItemKind::Error { message } => ris_wire::preview_text(message, 100),
         };
         println!(
             "  {:<12} {:<10} {}",
@@ -377,7 +377,7 @@ pub(crate) async fn sessions_export(
                     let fence = if out.contains("```") { "~~~~" } else { "```" };
                     md.push_str(&format!(
                         "{fence}text\n{}\n{fence}\n\n",
-                        ris_protocol::truncate_chars(out.trim_end(), 6000)
+                        ris_wire::truncate_chars(out.trim_end(), 6000)
                     ));
                 }
             }
@@ -470,7 +470,7 @@ pub(crate) async fn mcp_list(cfg: &RuntimeConfig) {
 }
 
 pub(crate) async fn mcp_test(cfg: &RuntimeConfig, only: Option<&str>) {
-    let configs: Vec<(String, ris_mcp::McpServerConfig)> = match only {
+    let configs: Vec<(String, ris_core::mcp::McpServerConfig)> = match only {
         Some(name) => cfg
             .mcp_servers
             .iter()
@@ -535,7 +535,7 @@ pub(crate) fn skills_list(cfg: &RuntimeConfig) {
                 "{:<20} {:<8} {:<58} {}",
                 s.name,
                 s.source.as_str(),
-                ris_protocol::truncate_chars(&s.description, 56),
+                ris_wire::truncate_chars(&s.description, 56),
                 s.path.display()
             );
         }

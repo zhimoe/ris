@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/ris-protocol", "crates/ris-provider", "crates/ris-sandbox", "crates/ris-skills", "crates/ris-store", "crates/ris-mcp", "crates/ris-core", "crates/ris-tui", "crates/ris-cli", "crates/ris-client", "crates/ris-server"]
+members = [
+    "crates/ris-wire",
+    "crates/ris-core",
+    "crates/ris-tui",
+    "crates/ris-server",
+    "crates/ris-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -55,13 +61,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 
 # Internal crates (path dependencies keep the dependency DAG explicit).
-ris-protocol = { path = "crates/ris-protocol" }
-ris-provider = { path = "crates/ris-provider" }
-ris-sandbox = { path = "crates/ris-sandbox" }
-ris-mcp = { path = "crates/ris-mcp" }
-ris-skills = { path = "crates/ris-skills" }
-ris-store = { path = "crates/ris-store" }
+ris-wire = { path = "crates/ris-wire" }
 ris-core = { path = "crates/ris-core" }
-ris-client = { path = "crates/ris-client" }
-ris-server = { path = "crates/ris-server" }
 ris-tui = { path = "crates/ris-tui" }
+ris-server = { path = "crates/ris-server" }

@@ -4,12 +4,11 @@
 //! repeatable assertions covering HTTP -> Actor -> Store -> Restart recovery.
 
 use futures::StreamExt;
-use ris_client::RisClient;
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_protocol::*;
-use ris_provider::{MockProvider, ScriptedTurn};
+use ris_core::provider::{MockProvider, ScriptedTurn, StopReason};
 use ris_server::{run_with_listener, server_state};
+use ris_wire::*;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -36,7 +35,7 @@ impl TestServer {
             },
         )
         .unwrap();
-        cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+        cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
         cfg.agent.max_steps = 12;
         let mock = Arc::new(MockProvider::with_models(
             "mock",
@@ -273,7 +272,7 @@ async fn m0_crash_preserves_queue_and_invalidates_stale_approval() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ris_client::ClientError::Busy(_)),
+        matches!(err, ris_wire::ClientError::Busy(_)),
         "stale approval after restart must return 409 Conflict, got {err:?}"
     );
     srv2.crash().await;
@@ -581,7 +580,7 @@ async fn m1_durable_enqueue_survives_cancel_and_queue_revision_control() {
         .edit_queued(&sid, &qid, "bad rev", Some(rev + 99))
         .await
         .unwrap_err();
-    assert!(matches!(err, ris_client::ClientError::Busy(_)));
+    assert!(matches!(err, ris_wire::ClientError::Busy(_)));
 
     // Matching expected_revision -> succeeds.
     let updated = client

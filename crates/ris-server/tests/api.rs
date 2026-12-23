@@ -1,10 +1,9 @@
 use futures::StreamExt;
-use ris_client::{ClientError, EventStream, RisClient};
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
-use ris_protocol::*;
-use ris_provider::{MockProvider, ScriptItem, ScriptedTurn};
+use ris_core::provider::{MockProvider, ScriptItem, ScriptedTurn, StopReason};
 use ris_server::{ServerState, run_server, run_with_listener, server_state};
+use ris_wire::*;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -28,7 +27,7 @@ async fn start(
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
     cfg.agent.max_steps = 12;
     let mock = Arc::new(MockProvider::with_models(
         "mock",

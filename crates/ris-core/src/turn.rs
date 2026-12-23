@@ -5,16 +5,20 @@ use crate::compaction::compact_session;
 use crate::context::build_messages;
 use crate::policy::{Decision, call_signature, session_grant_key};
 use crate::prompt::{PromptContext, assemble_system_prompt};
+use crate::provider::{
+    ContentBlock, Message, ModelRequest, ModelStream, ProviderError, Role, StopReason, StreamEvent,
+    ToolSpec, estimate_tokens_messages, estimate_tokens_text, estimate_tokens_tools,
+};
 use crate::shared::*;
+use crate::skills::assemble_instructions;
+use crate::store::{SessionEntryKind, active_path, sha256_hex};
 use crate::tools::{
-    ProgressFn, SubagentRequest, Tool, ToolContext, ToolError, ToolHost, ToolOutcome,
+    PermissionDescriptor, ProgressFn, SubagentRequest, Tool, ToolContext, ToolError, ToolHost,
+    ToolOutcome, ToolOutput,
 };
 use async_trait::async_trait;
 use futures::StreamExt;
-use ris_protocol::*;
-use ris_provider::{ModelStream, ProviderError};
-use ris_skills::assemble_instructions;
-use ris_store::{active_path, sha256_hex};
+use ris_wire::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -232,9 +236,7 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
 }
 
 fn ask_user_gated(shared: &SharedSession, control: &TurnControl) -> bool {
-    control.depth > 0
-        || shared.auto_deny_approvals
-        || !shared.inner.host.interactive_questions
+    control.depth > 0 || shared.auto_deny_approvals || !shared.inner.host.interactive_questions
 }
 
 fn estimate_tools_for_window(tools: &[ToolSpec], window: u64) -> u64 {
@@ -351,7 +353,9 @@ async fn run_turn_inner(
         );
     }
     let prompt_hook_reminder = hook.additional_context.map(|ctx| {
-        format!("<system-reminder>\nHook context from user_prompt_submit:\n{ctx}\n</system-reminder>")
+        format!(
+            "<system-reminder>\nHook context from user_prompt_submit:\n{ctx}\n</system-reminder>"
+        )
     });
 
     let turn_user_item = emit_user_item(&shared, &turn_id, text, images).await;
@@ -499,9 +503,10 @@ async fn run_turn_inner(
                         if let Some(target_ord) = user_ordinal {
                             for m in &mut msgs {
                                 if m.role == Role::User
-                                    && !m.content.iter().any(|b| {
-                                        matches!(b, ContentBlock::ToolResult { .. })
-                                    })
+                                    && !m
+                                        .content
+                                        .iter()
+                                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
                                     && !m.text_content().starts_with("<conversation_summary>")
                                 {
                                     if seen_plain_users == target_ord {
@@ -514,7 +519,8 @@ async fn run_turn_inner(
                             }
                         }
                         if !attached
-                            && let Some(last_user) = msgs.iter_mut().rev().find(|m| m.role == Role::User)
+                            && let Some(last_user) =
+                                msgs.iter_mut().rev().find(|m| m.role == Role::User)
                         {
                             last_user.content.push(ContentBlock::text(reminder.clone()));
                         }
@@ -610,7 +616,10 @@ async fn run_turn_inner(
         cost_usd += step_cost;
         let reported_ctx = outcome.usage.context_tokens() + outcome.usage.output_tokens;
         let est_ctx = estimate_tokens_messages(&prepared.system, &prepared.messages)
-            + estimate_tools_for_window(&prepared.tools, prepared.info.context_window.max(1) as u64)
+            + estimate_tools_for_window(
+                &prepared.tools,
+                prepared.info.context_window.max(1) as u64,
+            )
             + estimate_tokens_text(&outcome.text);
         let (used_ctx, estimated) = if outcome.usage.context_tokens() > 0 {
             (reported_ctx, false)
@@ -1388,7 +1397,7 @@ impl ToolHost for RuntimeToolHost {
                 "\n### {}\n{}\nInput schema:\n{}\n",
                 spec.name,
                 spec.description,
-                ris_protocol::truncate_chars(&schema, 4000)
+                ris_wire::truncate_chars(&schema, 4000)
             ));
         }
         Ok(out)
@@ -1407,7 +1416,7 @@ fn make_tool_context(
         let item_id = item_id.clone();
         let turn_id = control.turn_id.clone();
         Arc::new(move |msg: &str| {
-            let clean = ris_protocol::truncate_chars(msg, 160);
+            let clean = ris_wire::truncate_chars(msg, 160);
             shared.item_progress(&item_id, &clean, Some(turn_id.clone()));
         })
     };
@@ -1454,7 +1463,7 @@ fn tool_presentation_for_name(name: &str) -> ToolPresentation {
 
 fn synthetic_failure(name: &str, _status: ItemStatus, message: String) -> ToolOutcome {
     let mut pres = tool_presentation_for_name(name);
-    pres.summary = Some(ris_protocol::truncate_chars(&message, 80));
+    pres.summary = Some(ris_wire::truncate_chars(&message, 80));
     ToolOutcome {
         output: ToolOutput {
             content: message,
@@ -1472,10 +1481,10 @@ fn append_system_reminders(outcome: &mut ToolOutcome, reminders: &[String]) {
             if !outcome.output.content.is_empty() && !outcome.output.content.ends_with('\n') {
                 outcome.output.content.push('\n');
             }
-            outcome
-                .output
-                .content
-                .push_str(&format!("<system-reminder>\n{}\n</system-reminder>", rem.trim()));
+            outcome.output.content.push_str(&format!(
+                "<system-reminder>\n{}\n</system-reminder>",
+                rem.trim()
+            ));
         }
     }
 }
@@ -1504,7 +1513,7 @@ async fn run_post_hook(
             json!({
                 "tool_name": name,
                 "tool_input": args,
-                "tool_output": ris_protocol::truncate_chars(output_text, 2000),
+                "tool_output": ris_wire::truncate_chars(output_text, 2000),
                 "is_error": is_error,
                 "turn_id": control.turn_id.0,
             }),
@@ -2128,7 +2137,7 @@ async fn execute_tool_batch(
             ToolEffect::Exec | ToolEffect::Network | ToolEffect::External
         );
         if side_effecting {
-            let args_digest = ris_store::sha256_hex(
+            let args_digest = crate::store::sha256_hex(
                 serde_json::to_string(&plan.call.arguments)
                     .unwrap_or_default()
                     .as_bytes(),
@@ -2241,7 +2250,7 @@ pub async fn run_subagent(
         id: SessionId::new(),
         title: format!(
             "subagent: {}",
-            ris_protocol::truncate_chars(&req.description, 60)
+            ris_wire::truncate_chars(&req.description, 60)
         ),
         cwd: parent_meta.cwd.clone(),
         created_at: now,

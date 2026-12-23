@@ -15,8 +15,8 @@
 //! (logged and returned) and never advance the chain.
 
 use crate::redact::redact_secrets;
-use ris_protocol::*;
-use ris_store::sha256_hex;
+use crate::store::sha256_hex;
+use ris_wire::*;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};

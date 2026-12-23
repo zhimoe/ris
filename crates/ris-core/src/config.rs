@@ -1,14 +1,14 @@
 use crate::auth::{AuthStore, auth_file_path, load_auth_store};
 use crate::hooks::HookConfig;
-use ris_mcp::McpServerConfig;
-use ris_protocol::{ModelInfo, PermissionMode};
-use ris_provider::anthropic::{
+use crate::mcp::McpServerConfig;
+use crate::provider::anthropic::{
     AnthropicAuth, AnthropicConfig, AnthropicProvider, default_anthropic_models,
 };
-use ris_provider::gemini::{GeminiConfig, GeminiProvider, default_gemini_models};
-use ris_provider::openai_chat::{MaxTokensField, OpenAiChatConfig, OpenAiChatProvider};
-use ris_provider::{MockProvider, ProviderRegistry};
-use ris_sandbox::SandboxMode;
+use crate::provider::gemini::{GeminiConfig, GeminiProvider, default_gemini_models};
+use crate::provider::openai_chat::{MaxTokensField, OpenAiChatConfig, OpenAiChatProvider};
+use crate::provider::{MockProvider, ProviderRegistry};
+use crate::sandbox::SandboxMode;
+use ris_wire::{ModelInfo, PermissionMode};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -59,7 +59,7 @@ const TRUST_STORE_FILE: &str = "trusted_projects.json";
 pub fn project_config_digest(project_file: &Path) -> Result<String, ConfigError> {
     let bytes = std::fs::read(project_file)
         .map_err(|e| ConfigError::Io(format!("{}: {e}", project_file.display())))?;
-    Ok(ris_store::sha256_hex(&bytes))
+    Ok(crate::store::sha256_hex(&bytes))
 }
 
 fn canonical_workspace_key(workspace: &Path) -> String {
@@ -96,7 +96,7 @@ fn trust_project_bytes(
     workspace: &Path,
     bytes: &[u8],
 ) -> Result<String, ConfigError> {
-    let digest = ris_store::sha256_hex(bytes);
+    let digest = crate::store::sha256_hex(bytes);
     let key = canonical_workspace_key(workspace);
     let mut map = read_trust_store(data_dir);
     map.insert(key, digest.clone());
@@ -105,7 +105,7 @@ fn trust_project_bytes(
 }
 
 fn is_project_trusted_bytes(data_dir: &Path, workspace: &Path, bytes: &[u8]) -> bool {
-    let digest = ris_store::sha256_hex(bytes);
+    let digest = crate::store::sha256_hex(bytes);
     let key = canonical_workspace_key(workspace);
     let map = read_trust_store(data_dir);
     map.get(&key).is_some_and(|stored| stored == &digest)
@@ -743,7 +743,7 @@ impl RuntimeConfig {
             if cfg.providers.contains_key(id) {
                 id.to_owned()
             } else {
-                ris_protocol::provider_alias(id).to_owned()
+                ris_wire::provider_alias(id).to_owned()
             }
         };
         let configured = canonical(cfg.model.provider.as_deref().unwrap_or("deepseek"));
@@ -762,7 +762,7 @@ impl RuntimeConfig {
         let mut qualified = false;
         let model_name = if let Some(raw) = selected {
             let (prefix, name) =
-                ris_protocol::split_model_ref(&raw, |id| cfg.providers.contains_key(id));
+                ris_wire::split_model_ref(&raw, |id| cfg.providers.contains_key(id));
             // Embedders may supply a separate provider and a nested model ID.
             let name = match prefix {
                 Some(id) if overrides.provider.is_none() || id == provider => {
@@ -1607,7 +1607,7 @@ pub fn persist_connection(
                 cred_type: "api_key".into(),
                 api_key: key.into(),
                 endpoint: Some(update.base_url.clone()),
-                updated_at: ris_protocol::now_ms(),
+                updated_at: ris_wire::now_ms(),
             },
         );
         auth::save_auth_store(&auth_path, &next)?;
@@ -1769,7 +1769,7 @@ effort = "high"
             .resolve_model(&reg, "deepseek", "deepseek-flash")
             .unwrap();
         assert_eq!(cfg.max_output_for(&resolved), 65_536);
-        let usage = ris_protocol::Usage {
+        let usage = ris_wire::Usage {
             input_tokens: 1000,
             output_tokens: 1000,
             cache_read_tokens: 1000,

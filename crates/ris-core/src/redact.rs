@@ -5,9 +5,9 @@
 //! item is persisted or emitted so secrets never reach `session.jsonl`, the
 //! event stream (TUI/SSE/JSONL), audit logs, or the model context.
 
-use crate::tools::ToolOutcome;
+use crate::tools::{ToolOutcome, ToolOutput};
 use regex::Regex;
-use ris_protocol::*;
+use ris_wire::*;
 use serde_json::Value;
 use std::sync::LazyLock;
 

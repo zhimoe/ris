@@ -4,19 +4,46 @@ pub mod misc;
 pub mod shell;
 pub mod web;
 
+use crate::provider::ToolSpec;
+use crate::sandbox::Sandbox;
+use crate::skills::SkillRegistry;
 use async_trait::async_trait;
-use ris_protocol::{
-    CallId, InputImage, PermissionDescriptor, SessionId, TodoItem, ToolOutput, ToolPresentation,
-    ToolPreset, ToolSpec, TurnId,
+use ris_wire::{
+    CallId, InputImage, SessionId, TodoItem, ToolEffect, ToolPresentation, ToolPreset, TurnId,
 };
-use ris_sandbox::Sandbox;
-use ris_skills::SkillRegistry;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+/// The normalized result of a tool call: text for the model, an error flag,
+/// optional presentation metadata for UIs, and optional images.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolOutput {
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<ToolPresentation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<InputImage>,
+}
+
+/// What a tool call is about to do, as declared by the tool before policy
+/// evaluation. `target` is matched against allow/deny patterns: a command
+/// string for shell, a relative path for file tools, or the tool name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionDescriptor {
+    pub effect: ToolEffect,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
 
 pub type ProgressFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -275,10 +302,7 @@ impl ToolRegistry {
     }
 
     fn tier_rank(&self, name: &str) -> u8 {
-        self.tiers
-            .get(name)
-            .map(ToolTier::rank)
-            .unwrap_or(0)
+        self.tiers.get(name).map(ToolTier::rank).unwrap_or(0)
     }
 
     /// Model-facing specs in partitioned (Builtin -> EagerMcp -> DeferredMcp) order.
@@ -457,7 +481,7 @@ pub fn head_tail_bytes(text: &str, budget: usize) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ris_protocol::ToolEffect;
+    use ris_wire::ToolEffect;
     use serde_json::Value;
 
     struct FakeTool {

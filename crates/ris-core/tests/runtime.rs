@@ -1,10 +1,13 @@
 use ris_core::config::CliOverrides;
 use ris_core::hooks::HookConfig;
+use ris_core::provider::{
+    ContentBlock, MockProvider, ModelRequest, ProviderError, Role, ScriptItem, ScriptedTurn,
+    StopReason,
+};
 use ris_core::shared::EventSubscription;
+use ris_core::store::{SessionEntry, SessionEntryKind, SessionStore};
 use ris_core::{AgentRuntime, RuntimeConfig, RuntimeError};
-use ris_protocol::*;
-use ris_provider::{MockProvider, ProviderError, ScriptItem, ScriptedTurn};
-use ris_store::SessionStore;
+use ris_wire::*;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,7 +31,7 @@ async fn setup_with_models(
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
     cfg.agent.max_steps = 16;
     tweak(&mut cfg);
     let mock = Arc::new(MockProvider::with_models("mock", models));
@@ -803,7 +806,7 @@ async fn auto_compaction_summarizes_and_replays_summary_plus_suffix() {
             .iter()
             .any(|i| matches!(i.kind, ItemKind::Compaction { .. }))
     );
-    let loaded = ris_store::JsonlStore::new(ws.path().join(".ris-data"))
+    let loaded = ris_core::store::JsonlStore::new(ws.path().join(".ris-data"))
         .load(&sid)
         .await
         .unwrap();
@@ -1106,7 +1109,7 @@ async fn pre_tool_hook_blocks_and_stop_hook_injects_feedback() {
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
     cfg.hooks = vec![HookConfig {
         event: "pre_tool_use".into(),
         matcher: Some("shell".into()),
@@ -1158,7 +1161,7 @@ async fn pre_tool_hook_blocks_and_stop_hook_injects_feedback() {
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
     cfg.hooks = vec![HookConfig {
         event: "stop".into(),
         matcher: None,
@@ -1452,7 +1455,7 @@ async fn tool_output_secrets_are_redacted_everywhere_and_audited() {
         }
         _ => panic!("expected tool call"),
     }
-    let store = ris_store::JsonlStore::new(ws.path().join(".ris-data"));
+    let store = ris_core::store::JsonlStore::new(ws.path().join(".ris-data"));
     let loaded = store.load(&sid).await.unwrap();
     let raw_session = std::fs::read_to_string(
         ws.path()
@@ -1806,7 +1809,7 @@ async fn rewind_rejects_symlinked_directory_and_preserves_external_file() {
 }
 
 struct FaultyStore {
-    inner: ris_store::JsonlStore,
+    inner: ris_core::store::JsonlStore,
     fail_append: std::sync::atomic::AtomicBool,
     fail_meta: std::sync::atomic::AtomicBool,
 }
@@ -1814,7 +1817,7 @@ struct FaultyStore {
 impl FaultyStore {
     fn new(root: std::path::PathBuf) -> Self {
         Self {
-            inner: ris_store::JsonlStore::new(root),
+            inner: ris_core::store::JsonlStore::new(root),
             fail_append: std::sync::atomic::AtomicBool::new(false),
             fail_meta: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1823,16 +1826,16 @@ impl FaultyStore {
 
 #[async_trait::async_trait]
 impl SessionStore for FaultyStore {
-    async fn create(&self, meta: SessionMeta) -> Result<(), ris_store::StoreError> {
+    async fn create(&self, meta: SessionMeta) -> Result<(), ris_core::store::StoreError> {
         self.inner.create(meta).await
     }
     async fn load(
         &self,
         id: &SessionId,
-    ) -> Result<ris_store::LoadedSession, ris_store::StoreError> {
+    ) -> Result<ris_core::store::LoadedSession, ris_core::store::StoreError> {
         self.inner.load(id).await
     }
-    async fn list(&self) -> Result<Vec<SessionSummary>, ris_store::StoreError> {
+    async fn list(&self) -> Result<Vec<SessionSummary>, ris_core::store::StoreError> {
         self.inner.list().await
     }
     async fn append_entry(
@@ -1840,21 +1843,21 @@ impl SessionStore for FaultyStore {
         id: &SessionId,
         entry: SessionEntry,
         meta: &SessionMeta,
-    ) -> Result<(), ris_store::StoreError> {
+    ) -> Result<(), ris_core::store::StoreError> {
         if self.fail_append.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(ris_store::StoreError::Io("injected disk full".into()));
+            return Err(ris_core::store::StoreError::Io("injected disk full".into()));
         }
         self.inner.append_entry(id, entry, meta).await
     }
-    async fn update_meta(&self, meta: &SessionMeta) -> Result<(), ris_store::StoreError> {
+    async fn update_meta(&self, meta: &SessionMeta) -> Result<(), ris_core::store::StoreError> {
         if self.fail_meta.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(ris_store::StoreError::Io(
+            return Err(ris_core::store::StoreError::Io(
                 "injected metadata failure".into(),
             ));
         }
         self.inner.update_meta(meta).await
     }
-    async fn delete(&self, id: &SessionId) -> Result<(), ris_store::StoreError> {
+    async fn delete(&self, id: &SessionId) -> Result<(), ris_core::store::StoreError> {
         self.inner.delete(id).await
     }
     async fn put_blob(
@@ -1862,14 +1865,14 @@ impl SessionStore for FaultyStore {
         id: &SessionId,
         hash: &str,
         data: &[u8],
-    ) -> Result<(), ris_store::StoreError> {
+    ) -> Result<(), ris_core::store::StoreError> {
         self.inner.put_blob(id, hash, data).await
     }
     async fn get_blob(
         &self,
         id: &SessionId,
         hash: &str,
-    ) -> Result<Option<Vec<u8>>, ris_store::StoreError> {
+    ) -> Result<Option<Vec<u8>>, ris_core::store::StoreError> {
         self.inner.get_blob(id, hash).await
     }
     async fn write_spill(
@@ -1877,7 +1880,7 @@ impl SessionStore for FaultyStore {
         id: &SessionId,
         name: &str,
         data: &[u8],
-    ) -> Result<std::path::PathBuf, ris_store::StoreError> {
+    ) -> Result<std::path::PathBuf, ris_core::store::StoreError> {
         self.inner.write_spill(id, name, data).await
     }
 }
@@ -1895,7 +1898,7 @@ async fn build_config(ws: &Path, tweak: impl FnOnce(&mut RuntimeConfig)) -> Runt
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
     cfg.agent.max_steps = 16;
     tweak(&mut cfg);
     cfg
@@ -2429,7 +2432,10 @@ async fn repeated_fetch_failures_prompt_recovery_then_reset() {
     // KV cache invariant: `system` MUST NEVER mutate mid-turn on fetch failures!
     let sys0 = &reqs[0].system;
     for r in &reqs[1..] {
-        assert_eq!(&r.system, sys0, "system prompt mutated mid-turn and busted KV cache");
+        assert_eq!(
+            &r.system, sys0,
+            "system prompt mutated mid-turn and busted KV cache"
+        );
     }
     // Instead, `<system-reminder>` is attached to the failing tool result on step 3 (reqs[2]),
     // and NOT attached to the subsequent `ls` tool result on step 4 (reqs[3]).
@@ -2467,7 +2473,7 @@ async fn hook_contexts_attach_as_system_reminders_without_mutating_system_prompt
         },
     )
     .unwrap();
-    cfg.sandbox.mode = ris_sandbox::SandboxMode::DangerFullAccess;
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
     cfg.hooks = vec![
         HookConfig {
             event: "pre_tool_use".into(),
@@ -2502,7 +2508,10 @@ async fn hook_contexts_attach_as_system_reminders_without_mutating_system_prompt
     assert_eq!(done.status, TurnStatus::Completed);
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].system, reqs[1].system, "hook context must not mutate system");
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "hook context must not mutate system"
+    );
     let tool_msg = reqs[1].messages.last().unwrap();
     let has_both = tool_msg.content.iter().any(|b| match b {
         ContentBlock::ToolResult { content, .. } => {
@@ -2512,7 +2521,10 @@ async fn hook_contexts_attach_as_system_reminders_without_mutating_system_prompt
         }
         _ => false,
     });
-    assert!(has_both, "expected <system-reminder> on tool result: {tool_msg:?}");
+    assert!(
+        has_both,
+        "expected <system-reminder> on tool result: {tool_msg:?}"
+    );
     rt.shutdown().await;
 }
 
@@ -2638,17 +2650,22 @@ async fn post_compaction_restores_hot_files_active_bg_shells_and_invoked_skills_
     let sid = new_session(&rt, PermissionMode::Yolo).await.meta.id;
     let mut sub = rt.subscribe(&sid, None).await.unwrap();
 
-    rt.submit(&sid, submit_req("start migration")).await.unwrap();
+    rt.submit(&sid, submit_req("start migration"))
+        .await
+        .unwrap();
     let _ = collect_completed(&mut sub).await;
 
     // Verify multimodal `read("ui.png")` delivered a `ContentBlock::Image` to the model!
     let step2_req = &mock.requests()[1];
     let saw_image = step2_req.messages.iter().any(|m| {
-        m.content
-            .iter()
-            .any(|b| matches!(b, ContentBlock::Image { media_type, .. } if media_type == "image/png"))
+        m.content.iter().any(
+            |b| matches!(b, ContentBlock::Image { media_type, .. } if media_type == "image/png"),
+        )
     });
-    assert!(saw_image, "expected ContentBlock::Image from ReadTool on ui.png");
+    assert!(
+        saw_image,
+        "expected ContentBlock::Image from ReadTool on ui.png"
+    );
 
     rt.submit(&sid, submit_req("phase two")).await.unwrap();
     let _ = collect_completed(&mut sub).await;
@@ -2721,7 +2738,7 @@ async fn mcp_resources_deferred_catalog_and_partitioned_tool_ordering() {
                             let body_slice = &buf[body_start..body_start + content_len];
                             let req: serde_json::Value =
                                 serde_json::from_slice(body_slice).unwrap_or_default();
-                            match ris_mcp::mock_server::handle_message(&req) {
+                            match ris_core::mcp::mock_server::handle_message(&req) {
                                 Some(resp) => {
                                     let resp_str = resp.to_string();
                                     let http = format!(
@@ -2749,15 +2766,18 @@ async fn mcp_resources_deferred_catalog_and_partitioned_tool_ordering() {
 
     let ws = tempfile::tempdir().unwrap();
     let mcp_url = format!("http://{addr}/mcp");
-    let mut eager_cfg = ris_mcp::McpServerConfig::http(&mcp_url);
+    let mut eager_cfg = ris_core::mcp::McpServerConfig::http(&mcp_url);
     eager_cfg.deferred = false;
-    let mut deferred_cfg = ris_mcp::McpServerConfig::http(&mcp_url);
+    let mut deferred_cfg = ris_core::mcp::McpServerConfig::http(&mcp_url);
     deferred_cfg.deferred = true;
 
     let scripts = vec![
         ScriptedTurn::new()
             .with_tool("mcp_list_resources", json!({"server": "alpha"}))
-            .with_tool("mcp_read_resource", json!({"uri": "mock://readme", "server": "alpha"}))
+            .with_tool(
+                "mcp_read_resource",
+                json!({"uri": "mock://readme", "server": "alpha"}),
+            )
             .with_tool("mcp_search_tools", json!({"query": "echo"}))
             .with_stop(StopReason::ToolUse),
         ScriptedTurn::text("Read MCP resource and discovered deferred tool."),
@@ -2790,7 +2810,10 @@ async fn mcp_resources_deferred_catalog_and_partitioned_tool_ordering() {
         sys_joined.contains("aardvark") && sys_joined.contains("mcp__aardvark__echo"),
         "missing deferred MCP catalog note in system: {sys_joined}"
     );
-    assert_eq!(reqs[0].system, reqs[1].system, "system remained invariant after mcp_search_tools");
+    assert_eq!(
+        reqs[0].system, reqs[1].system,
+        "system remained invariant after mcp_search_tools"
+    );
 
     // 2. Partitioned tool ordering: built-in tools (including `mcp_list_resources`,
     // `mcp_read_resource`, `write`) form a fixed prefix BEFORE eager `mcp__alpha__*`,
@@ -2808,9 +2831,10 @@ async fn mcp_resources_deferred_catalog_and_partitioned_tool_ordering() {
     // 3. Verify `mcp_read_resource` returned `"mock resource content"`.
     let snap = rt.snapshot(&sid).await.unwrap();
     let read_res_ok = snap.items.iter().any(|i| match &i.kind {
-        ItemKind::ToolCall { name, output, .. } if name == "mcp_read_resource" => {
-            output.as_deref().unwrap_or("").contains("mock resource content")
-        }
+        ItemKind::ToolCall { name, output, .. } if name == "mcp_read_resource" => output
+            .as_deref()
+            .unwrap_or("")
+            .contains("mock resource content"),
         _ => false,
     });
     assert!(read_res_ok, "expected mcp_read_resource output");

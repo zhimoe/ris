@@ -1,7 +1,8 @@
-use super::{Tool, ToolContext, ToolError, ToolOutcome, parse_args};
+use super::{PermissionDescriptor, Tool, ToolContext, ToolError, ToolOutcome, parse_args};
+use crate::mcp::{McpManager, RegisteredMcpTool};
+use crate::provider::ToolSpec;
 use async_trait::async_trait;
-use ris_mcp::{McpManager, RegisteredMcpTool};
-use ris_protocol::{PermissionDescriptor, ToolEffect, ToolKind, ToolPresentation, ToolSpec};
+use ris_wire::{ToolEffect, ToolKind, ToolPresentation};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -28,7 +29,7 @@ impl Tool for McpToolAdapter {
     fn permission(&self, args: &Value) -> PermissionDescriptor {
         let preview = serde_json::to_string_pretty(args)
             .ok()
-            .map(|s| ris_protocol::truncate_chars(&s, 1500));
+            .map(|s| ris_wire::truncate_chars(&s, 1500));
         PermissionDescriptor {
             effect: ToolEffect::External,
             summary: format!(
@@ -55,7 +56,7 @@ impl Tool for McpToolAdapter {
             r = call => r.map_err(|e| ToolError::Failed(format!("MCP call failed: {e}")))?,
             _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
         };
-        let text = ris_protocol::truncate_chars(&result.to_text(), MAX_MCP_OUTPUT);
+        let text = ris_wire::truncate_chars(&result.to_text(), MAX_MCP_OUTPUT);
         let pres = ToolPresentation::new(
             ToolKind::Mcp,
             format!("{}/{}", self.registered.server, self.registered.remote_name),
@@ -98,10 +99,7 @@ impl Tool for McpListResourcesTool {
     }
 
     fn permission(&self, args: &Value) -> PermissionDescriptor {
-        let srv = args
-            .get("server")
-            .and_then(|s| s.as_str())
-            .unwrap_or("all");
+        let srv = args.get("server").and_then(|s| s.as_str()).unwrap_or("all");
         PermissionDescriptor {
             effect: ToolEffect::ReadOnly,
             summary: format!("List MCP resources ({srv})"),
@@ -138,7 +136,10 @@ impl Tool for McpListResourcesTool {
                 .filter(|d| !d.trim().is_empty())
                 .map(|d| format!(" — {}", d.trim()))
                 .unwrap_or_default();
-            lines.push(format!("- `{server}` · `{}` ({}){mime}{desc}", res.uri, res.name));
+            lines.push(format!(
+                "- `{server}` · `{}` ({}){mime}{desc}",
+                res.uri, res.name
+            ));
         }
         Ok(ToolOutcome::ok(lines.join("\n"), pres))
     }
@@ -226,7 +227,10 @@ impl Tool for McpReadResourceTool {
                         .get("mimeType")
                         .and_then(|m| m.as_str())
                         .unwrap_or("application/octet-stream");
-                    parts.push(format!("[binary resource `{uri}` ({mime}, {} base64 chars)]", blob.len()));
+                    parts.push(format!(
+                        "[binary resource `{uri}` ({mime}, {} base64 chars)]",
+                        blob.len()
+                    ));
                 }
             }
         }
@@ -236,9 +240,9 @@ impl Tool for McpReadResourceTool {
             parts.join("\n")
         };
         let pres = ToolPresentation::new(ToolKind::Mcp, format!("MCP resource ({server})"))
-            .with_summary(ris_protocol::truncate_chars(uri, 80));
+            .with_summary(ris_wire::truncate_chars(uri, 80));
         Ok(ToolOutcome::ok(
-            ris_protocol::truncate_chars(&text, MAX_MCP_OUTPUT),
+            ris_wire::truncate_chars(&text, MAX_MCP_OUTPUT),
             pres,
         ))
     }
