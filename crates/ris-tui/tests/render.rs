@@ -1534,3 +1534,146 @@ fn parallel_subagent_tree_and_status_badge() {
         "parallel subagents must never collapse into Ran N tools or use ◈:\n{text}"
     );
 }
+
+#[test]
+fn heavy_turn_auto_rollup_and_two_level_mouse_click_expand() {
+    let tid = Some(TurnId::from("turn_heavy"));
+    let mut user = Item::new(
+        ItemKind::UserMessage {
+            text: "Fix concurrent refresh race".into(),
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+    user.id = ItemId::from("item_user_heavy");
+
+    let mk_think = |id: &str, text: &str| {
+        let mut it = Item::new(
+            ItemKind::Reasoning {
+                text: text.into(),
+                signature: None,
+                redacted: None,
+                model: None,
+                duration_ms: Some(1000),
+            },
+            tid.clone(),
+        )
+        .finish(ItemStatus::Completed);
+        it.id = ItemId::from(id);
+        it
+    };
+    let mk_tool = |id: &str, name: &str, kind: ToolKind, args: serde_json::Value, out: &str, is_err: bool, start: i64, end: i64| {
+        let mut it = Item::new(
+            ItemKind::ToolCall {
+                call_id: CallId::from(format!("c_{id}")),
+                name: name.into(),
+                arguments: args,
+                output: Some(out.into()),
+                is_error: is_err,
+                presentation: Some(ToolPresentation::new(kind, name)),
+                progress: None,
+                duration_ms: Some((end - start) as u64),
+                file_changes: vec![],
+                images: vec![],
+            },
+            tid.clone(),
+        )
+        .finish(if is_err {
+            ItemStatus::Failed
+        } else {
+            ItemStatus::Completed
+        });
+        it.id = ItemId::from(id);
+        it.created_at = start;
+        it.completed_at = Some(end);
+        it
+    };
+
+    // 2 cycles of think + read + edit + shell => 9 collapsed process lines (>= 8).
+    let items = vec![
+        user,
+        mk_think("th1", "round 1 reasoning"),
+        mk_tool("t1", "read", ToolKind::Read, json!({"path": "src/auth.rs"}), "fn auth() {}", false, 1000, 1100),
+        mk_tool("t2", "edit", ToolKind::Edit, json!({"path": "src/auth.rs"}), "+lock_guard();", false, 1100, 1250),
+        mk_tool("t3", "shell", ToolKind::Exec, json!({"command": "cargo test"}), "FAIL test_refresh", true, 1250, 1750),
+        mk_think("th2", "round 2 reasoning"),
+        mk_tool("t4", "read", ToolKind::Read, json!({"path": "src/lock.rs"}), "fn lock() {}", false, 1750, 1850),
+        mk_tool("t5", "edit", ToolKind::Edit, json!({"path": "src/auth.rs"}), "+drop(guard);", false, 1850, 2000),
+        mk_tool("t6", "shell", ToolKind::Exec, json!({"command": "cargo test"}), "test result: ok", false, 2000, 2500),
+        Item::new(
+            ItemKind::AgentMessage {
+                text: "Fixed the refresh race and all tests pass.".into(),
+            },
+            tid,
+        )
+        .finish(ItemStatus::Completed),
+    ];
+
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(items, vec![], false), 140, 42);
+    let collapsed = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        collapsed.contains("✧ Worked for 1.5s · read 2 files, edited 2 files, ran 2 commands · 1 failed"),
+        "expected rolled-up heavy turn:\n{collapsed}"
+    );
+    assert!(
+        !collapsed.contains("Explored 1 file (auth.rs)"),
+        "inner groups should be hidden while turn is rolled up:\n{collapsed}"
+    );
+    assert!(
+        collapsed.contains("Fixed the refresh race"),
+        "final agent answer must stay visible:\n{collapsed}"
+    );
+
+    // Helper to simulate a pure left click (Down + Up at same cell) on a line containing `needle`.
+    let click_line = |app: &mut App, needle: &str| {
+        let view = app.transcript_view.clone();
+        let line_idx = view
+            .lines
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in view:\n{}", view.lines.join("\n")));
+        let x = view.x + 4;
+        let y = view.y + line_idx as u16;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+
+    // Level-1 click: expand turn roll-up -> switches ✧ to ✦ and reveals inner groups.
+    click_line(&mut app, "✧ Worked for 1.5s");
+    let level1 = render(&mut app, &mut terminal, &mut cache);
+    assert!(level1.contains("✦ Worked for 1.5s"), "{level1}");
+    assert!(level1.contains("Explored 1 file (auth.rs)"), "{level1}");
+    assert!(level1.contains("Edited 1 file (auth.rs)"), "{level1}");
+    assert!(
+        !level1.contains("+lock_guard();"),
+        "inner tool output stays collapsed at level 1:\n{level1}"
+    );
+
+    // Level-2 click: expand the first inner Edit group directly.
+    click_line(&mut app, "Edited 1 file (auth.rs)");
+    let level2 = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        level2.contains("+lock_guard();"),
+        "level-2 click should reveal inner tool output:\n{level2}"
+    );
+
+    // Click turn header again to collapse the entire turn back to 1 line.
+    click_line(&mut app, "✦ Worked for 1.5s");
+    let collapsed_again = render(&mut app, &mut terminal, &mut cache);
+    assert!(collapsed_again.contains("✧ Worked for 1.5s"), "{collapsed_again}");
+    assert!(
+        !collapsed_again.contains("Explored 1 file (auth.rs)"),
+        "{collapsed_again}"
+    );
+}

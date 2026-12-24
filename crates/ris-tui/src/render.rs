@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SIDEBAR_WIDTH: u16 = 30;
+const TURN_COLLAPSE_MIN_LINES: usize = 8;
 
 pub fn spinner_char(tick: usize) -> &'static str {
     SPINNER[(tick / 2) % SPINNER.len()]
@@ -50,7 +51,11 @@ impl RenderCache {
         } else {
             0
         };
-        let flags = (app.verbose_tools as u8) | ((app.show_thinking as u8) << 1) | (spin << 2);
+        let item_expanded = app.expanded_items.contains(&item.id);
+        let flags = (app.verbose_tools as u8)
+            | ((app.show_thinking as u8) << 1)
+            | ((item_expanded as u8) << 2)
+            | (spin << 3);
         if let Some(c) = self.items.get(&item.id)
             && c.rev == rev
             && c.width == width
@@ -71,27 +76,43 @@ impl RenderCache {
         lines
     }
 
-    fn flat_transcript(&mut self, app: &App, width: u16) -> FlatTranscript {
-        let mut out = FlatTranscript::default();
+    fn push_segment(
+        &mut self,
+        app: &App,
+        range: std::ops::Range<usize>,
+        width: u16,
+        owner: (Option<usize>, usize),
+        prefix: Option<Span<'static>>,
+        out: &mut FlatTranscript,
+    ) {
         let items = &app.session.items;
-        let mut cur_user: Option<usize> = None;
-        let mut cur_user_start: usize = 0;
-        let mut i = 0usize;
-        while i < items.len() {
-            let item_is_user = matches!(items[i].kind, ItemKind::UserMessage { .. });
-            if !out.lines.is_empty()
-                && !(is_compact_step(items, i - 1) && is_compact_step(items, i))
-            {
-                out.push_line(Line::default(), cur_user, cur_user_start);
+        let (start_idx, end_idx) = (range.start, range.end);
+        let (cur_user, cur_user_start) = owner;
+        let mut i = start_idx;
+        let inner_w = if prefix.is_some() {
+            width.saturating_sub(2).max(8)
+        } else {
+            width
+        };
+        let emit_line = |out: &mut FlatTranscript,
+                         mut line: Line<'static>,
+                         target: Option<ClickTarget>| {
+            if let Some(pref) = &prefix {
+                let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                spans.push(pref.clone());
+                spans.extend(line.spans);
+                line = Line::from(spans);
             }
-            if item_is_user {
-                cur_user = Some(i);
-                cur_user_start = out.lines.len();
+            out.push_line(line, cur_user, cur_user_start, target);
+        };
+        while i < end_idx {
+            let need_blank = i > start_idx
+                && !out.lines.is_empty()
+                && !(is_compact_step(items, i - 1) && is_compact_step(items, i));
+            if need_blank && prefix.is_none() {
+                out.push_line(Line::default(), cur_user, cur_user_start, None);
             }
 
-            // Group consecutive tool calls of the same semantic category
-            // (Explore / Edit / Command / Web / Mcp / Agent) while silently
-            // absorbing SilentMeta tools (update_plan, mcp_search_tools).
             if !app.verbose_tools
                 && let Some(cat) = tool_category_of(&items[i])
             {
@@ -102,13 +123,12 @@ impl RenderCache {
                 if cat.is_groupable() {
                     let start = i;
                     i += 1;
-                    while i < items.len() {
+                    while i < end_idx {
                         match tool_category_of(&items[i]) {
                             Some(c) if c == cat || c == ToolCat::SilentMeta => i += 1,
                             _ => break,
                         }
                     }
-                    // Trim trailing SilentMeta items so they don't get attached unnecessarily.
                     let mut end = i;
                     while end > start + 1
                         && tool_category_of(&items[end - 1]) == Some(ToolCat::SilentMeta)
@@ -116,28 +136,139 @@ impl RenderCache {
                         end -= 1;
                     }
                     let run = &items[start..end];
+                    let group_id = run[0].id.clone();
+                    let group_expanded = app.expanded_items.contains(&group_id);
                     let lines = if cat == ToolCat::Agent {
-                        render_agent_group(app, run, width as usize)
+                        render_agent_group(app, run, group_expanded, inner_w as usize)
                     } else {
-                        render_tool_group(app, run, cat, width as usize)
+                        render_tool_group(app, run, cat, group_expanded, inner_w as usize)
                     };
-                    for line in lines {
-                        out.push_line(line, cur_user, cur_user_start);
+                    let mut iter = lines.into_iter();
+                    if let Some(first) = iter.next() {
+                        emit_line(out, first, Some(ClickTarget::Group(group_id)));
+                    }
+                    for line in iter {
+                        emit_line(out, line, None);
                     }
                     continue;
                 }
-                // Standalone tools render individually with their own verb/title.
-                for line in self.item_lines(app, &items[i], width) {
-                    out.push_line(line, cur_user, cur_user_start);
+                let item = &items[i];
+                let clickable = matches!(item.kind, ItemKind::ToolCall { .. });
+                let lines = self.item_lines(app, item, inner_w);
+                let mut iter = lines.into_iter();
+                if let Some(first) = iter.next() {
+                    let tgt = clickable.then(|| ClickTarget::Item(item.id.clone()));
+                    emit_line(out, first, tgt);
+                }
+                for line in iter {
+                    emit_line(out, line, None);
                 }
                 i += 1;
                 continue;
             }
 
-            for line in self.item_lines(app, &items[i], width) {
-                out.push_line(line, cur_user, cur_user_start);
+            let item = &items[i];
+            let clickable = matches!(
+                item.kind,
+                ItemKind::Reasoning { .. } | ItemKind::ToolCall { .. }
+            );
+            let lines = self.item_lines(app, item, inner_w);
+            let mut iter = lines.into_iter();
+            if let Some(first) = iter.next() {
+                let tgt = clickable.then(|| ClickTarget::Item(item.id.clone()));
+                emit_line(out, first, tgt);
+            }
+            for line in iter {
+                emit_line(out, line, None);
             }
             i += 1;
+        }
+    }
+
+    fn flat_transcript(&mut self, app: &App, width: u16) -> FlatTranscript {
+        let mut out = FlatTranscript::default();
+        let items = &app.session.items;
+        if items.is_empty() {
+            return out;
+        }
+
+        // Render any leading items before the first user message flat.
+        let mut i = 0usize;
+        while i < items.len() && !matches!(items[i].kind, ItemKind::UserMessage { .. }) {
+            i += 1;
+        }
+        if i > 0 {
+            self.push_segment(app, 0..i, width, (None, 0), None, &mut out);
+        }
+
+        while i < items.len() {
+            let user_idx = i;
+            let mut turn_end = user_idx + 1;
+            while turn_end < items.len()
+                && !matches!(items[turn_end].kind, ItemKind::UserMessage { .. })
+            {
+                turn_end += 1;
+            }
+            if !out.lines.is_empty() {
+                out.push_line(Line::default(), Some(user_idx), out.lines.len(), None);
+            }
+            let user_start = out.lines.len();
+            for line in self.item_lines(app, &items[user_idx], width) {
+                out.push_line(line, Some(user_idx), user_start, None);
+            }
+
+            if !app.verbose_tools
+                && let Some(final_agent) =
+                    turn_rollup_range(items, user_idx, turn_end, width as usize)
+            {
+                if !out.lines.is_empty() {
+                    out.push_line(Line::default(), Some(user_idx), user_start, None);
+                }
+                let turn_id = items[user_idx].id.clone();
+                let expanded = app.expanded_turns.contains(&turn_id);
+                let header = render_turn_summary_header(
+                    &items[user_idx + 1..final_agent],
+                    expanded,
+                    width as usize,
+                );
+                out.push_line(
+                    header,
+                    Some(user_idx),
+                    user_start,
+                    Some(ClickTarget::Turn(turn_id)),
+                );
+                if expanded {
+                    self.push_segment(
+                        app,
+                        (user_idx + 1)..final_agent,
+                        width,
+                        (Some(user_idx), user_start),
+                        Some(Span::styled("│ ", Theme::faint())),
+                        &mut out,
+                    );
+                }
+                out.push_line(Line::default(), Some(user_idx), user_start, None);
+                self.push_segment(
+                    app,
+                    final_agent..turn_end,
+                    width,
+                    (Some(user_idx), user_start),
+                    None,
+                    &mut out,
+                );
+            } else if user_idx + 1 < turn_end {
+                out.push_line(Line::default(), Some(user_idx), user_start, None);
+                self.push_segment(
+                    app,
+                    (user_idx + 1)..turn_end,
+                    width,
+                    (Some(user_idx), user_start),
+                    None,
+                    &mut out,
+                );
+            }
+
+            i = turn_end;
         }
         out
     }
@@ -148,14 +279,244 @@ struct FlatTranscript {
     lines: Vec<Line<'static>>,
     owner_user: Vec<Option<usize>>,
     owner_start_line: Vec<usize>,
+    click_targets: Vec<Option<ClickTarget>>,
 }
 
 impl FlatTranscript {
-    fn push_line(&mut self, line: Line<'static>, owner: Option<usize>, start_line: usize) {
+    fn push_line(
+        &mut self,
+        line: Line<'static>,
+        owner: Option<usize>,
+        start_line: usize,
+        click_target: Option<ClickTarget>,
+    ) {
         self.lines.push(line);
         self.owner_user.push(owner);
         self.owner_start_line.push(start_line);
+        self.click_targets.push(click_target);
     }
+}
+
+fn collapsed_segment_line_count(items: &[Item], start_idx: usize, end_idx: usize) -> usize {
+    let mut lines = 0usize;
+    let mut i = start_idx;
+    while i < end_idx {
+        match &items[i].kind {
+            ItemKind::Reasoning { .. } => {
+                lines += 1;
+                i += 1;
+            }
+            ItemKind::AgentMessage { text } => {
+                lines += text.lines().count().max(1);
+                i += 1;
+            }
+            ItemKind::ToolCall { .. } => {
+                let Some(cat) = tool_category_of(&items[i]) else {
+                    i += 1;
+                    continue;
+                };
+                if cat == ToolCat::SilentMeta {
+                    i += 1;
+                    continue;
+                }
+                if cat.is_groupable() {
+                    let start = i;
+                    i += 1;
+                    while i < end_idx {
+                        match tool_category_of(&items[i]) {
+                            Some(c) if c == cat || c == ToolCat::SilentMeta => i += 1,
+                            _ => break,
+                        }
+                    }
+                    let mut visible = 0usize;
+                    let mut errors = 0usize;
+                    for item in &items[start..i] {
+                        if tool_category_of(item) == Some(ToolCat::SilentMeta) {
+                            continue;
+                        }
+                        visible += 1;
+                        if matches!(item.status, ItemStatus::Failed | ItemStatus::Denied)
+                            || matches!(&item.kind, ItemKind::ToolCall { is_error: true, .. })
+                        {
+                            errors += 1;
+                        }
+                    }
+                    if visible > 0 {
+                        lines += 1;
+                        if cat == ToolCat::Agent && visible >= 2 {
+                            lines += visible + errors;
+                        } else {
+                            lines += errors;
+                        }
+                    }
+                } else {
+                    lines += 1;
+                    if matches!(items[i].status, ItemStatus::Failed | ItemStatus::Denied)
+                        || matches!(&items[i].kind, ItemKind::ToolCall { is_error: true, .. })
+                    {
+                        lines += 1;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                lines += 1;
+                i += 1;
+            }
+        }
+    }
+    lines
+}
+
+fn turn_rollup_range(
+    items: &[Item],
+    user_idx: usize,
+    turn_end: usize,
+    _width: usize,
+) -> Option<usize> {
+    let proc_start = user_idx + 1;
+    if proc_start >= turn_end {
+        return None;
+    }
+    let mut final_agent: Option<usize> = None;
+    for k in (proc_start..turn_end).rev() {
+        match &items[k].kind {
+            ItemKind::Error { .. } if final_agent.is_none() => return None,
+            ItemKind::AgentMessage { .. } if final_agent.is_none() => final_agent = Some(k),
+            ItemKind::ToolCall { .. } | ItemKind::Reasoning { .. } if final_agent.is_none() => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let final_idx = final_agent?;
+    if final_idx <= proc_start {
+        return None;
+    }
+    if items[proc_start..turn_end]
+        .iter()
+        .any(|it| matches!(it.status, ItemStatus::Running | ItemStatus::Pending))
+    {
+        return None;
+    }
+    if collapsed_segment_line_count(items, proc_start, final_idx) < TURN_COLLAPSE_MIN_LINES {
+        return None;
+    }
+    Some(final_idx)
+}
+
+fn render_turn_summary_header(
+    proc_items: &[Item],
+    expanded: bool,
+    width: usize,
+) -> Line<'static> {
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut listings = 0usize;
+    let mut edits = 0usize;
+    let mut commands = 0usize;
+    let mut web = 0usize;
+    let mut mcp = 0usize;
+    let mut agents = 0usize;
+    let mut other = 0usize;
+    let mut failed = 0usize;
+    let mut denied = 0usize;
+    let mut tool_refs: Vec<&Item> = Vec::new();
+
+    for item in proc_items {
+        let ItemKind::ToolCall {
+            name, is_error, ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        let Some(cat) = tool_category_of(item) else {
+            continue;
+        };
+        if cat == ToolCat::SilentMeta {
+            continue;
+        }
+        tool_refs.push(item);
+        if item.status == ItemStatus::Denied {
+            denied += 1;
+        } else if *is_error || item.status == ItemStatus::Failed {
+            failed += 1;
+        }
+        match cat {
+            ToolCat::Explore => match name.as_str() {
+                "grep" => searches += 1,
+                "glob" | "ls" => listings += 1,
+                _ => reads += 1,
+            },
+            ToolCat::Edit => edits += 1,
+            ToolCat::Command => commands += 1,
+            ToolCat::Web => web += 1,
+            ToolCat::Mcp => mcp += 1,
+            ToolCat::Agent => agents += 1,
+            ToolCat::Standalone => other += 1,
+            ToolCat::SilentMeta => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut add = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            parts.push(one.to_string());
+        } else if n > 1 {
+            parts.push(many.replace("{}", &n.to_string()));
+        }
+    };
+    add(searches, "searched for 1 pattern", "searched for {} patterns");
+    add(reads, "read 1 file", "read {} files");
+    add(listings, "listed 1 directory", "listed {} directories");
+    add(edits, "edited 1 file", "edited {} files");
+    add(commands, "ran 1 command", "ran {} commands");
+    add(web, "checked 1 web source", "checked {} web sources");
+    add(mcp, "queried 1 MCP tool", "queried {} MCP tools");
+    add(agents, "ran 1 subagent", "ran {} subagents");
+    add(other, "ran 1 other tool", "ran {} other tools");
+
+    let dur_ms = group_wall_duration_ms(&tool_refs);
+    let label = if dur_ms > 0 {
+        format!("Worked for {}", format_duration(dur_ms))
+    } else {
+        "Worked".to_string()
+    };
+    let (icon, title_style, hint) = if expanded {
+        (
+            "✦",
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
+            "click to collapse",
+        )
+    } else {
+        ("✧", Theme::muted(), "click / Ctrl+O")
+    };
+
+    let mut spans = vec![Span::styled(format!("{icon} {label}"), title_style)];
+    if !parts.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {}", parts.join(", ")),
+            Theme::muted(),
+        ));
+    }
+    if failed > 0 {
+        spans.push(Span::styled(
+            format!(" · {failed} failed"),
+            Style::new().fg(Theme::RED),
+        ));
+    } else if denied > 0 {
+        spans.push(Span::styled(
+            format!(" · {denied} denied"),
+            Style::new().fg(Theme::AMBER),
+        ));
+    }
+    let left_w = spans_width(&spans);
+    let hint_w = text_width(hint);
+    if left_w + hint_w + 3 <= width {
+        spans.push(Span::raw(" ".repeat(width - left_w - hint_w)));
+        spans.push(Span::styled(hint, Theme::faint()));
+    }
+    Line::from(truncate_spans(spans, width))
 }
 
 fn is_compact_step(items: &[Item], index: usize) -> bool {
@@ -376,7 +737,12 @@ fn format_preview_list(previews: &[String], total_targets: usize) -> Option<Stri
     Some(format!("({s})"))
 }
 
-fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'static>> {
+fn render_agent_group(
+    app: &App,
+    items: &[Item],
+    expanded: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
     let visible: Vec<&Item> = items
         .iter()
         .filter(|it| tool_category_of(it) != Some(ToolCat::SilentMeta))
@@ -436,12 +802,14 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
         let item = visible[0];
         let (glyph, gstyle) = status_glyph(app, item);
         let desc = task_desc(item);
+        let title_style = if expanded {
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD)
+        };
         let mut spans = vec![
             Span::styled(format!("{glyph} "), gstyle),
-            Span::styled(
-                "Subagent",
-                Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled("Subagent", title_style),
         ];
         if !desc.is_empty() {
             spans.push(Span::styled(format!(" · {desc}"), Theme::muted()));
@@ -462,7 +830,11 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
                 }
             }
         }
-        let hint = "Ctrl+O to expand";
+        let hint = if expanded {
+            "click to collapse"
+        } else {
+            "Ctrl+O to expand"
+        };
         let left_w = spans_width(&spans);
         let hint_w = text_width(hint);
         if !any_running && left_w + hint_w + 3 <= width {
@@ -470,6 +842,10 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
             spans.push(Span::styled(hint, Theme::faint()));
         }
         let mut out = vec![Line::from(truncate_spans(spans, width))];
+        if expanded {
+            out.extend(render_expanded_group_items(app, &visible, width));
+            return out;
+        }
         if let ItemKind::ToolCall {
             progress,
             output,
@@ -508,6 +884,11 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
 
     // Parallel / consecutive subagents rendered as a unified tree.
     let mut header_spans: Vec<Span<'static>> = Vec::new();
+    let title_style = if expanded {
+        Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD)
+    };
     if any_running {
         header_spans.push(Span::styled(
             format!("{} ", spinner_char(app.spinner_tick)),
@@ -522,10 +903,7 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
         } else {
             label.push('…');
         }
-        header_spans.push(Span::styled(
-            label,
-            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-        ));
+        header_spans.push(Span::styled(label, title_style));
     } else {
         let (glyph, gstyle) = if failed_count > 0 {
             ("✗", Style::new().fg(Theme::RED))
@@ -537,7 +915,7 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
         header_spans.push(Span::styled(format!("{glyph} "), gstyle));
         header_spans.push(Span::styled(
             format!("{} finished", counted(visible.len(), "subagent", "subagents")),
-            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
+            title_style,
         ));
         if failed_count > 0 {
             header_spans.push(Span::styled(
@@ -558,7 +936,11 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
             ));
         }
     }
-    let hint = "Ctrl+O to expand";
+    let hint = if expanded {
+        "click to collapse"
+    } else {
+        "Ctrl+O to expand"
+    };
     let left_w = spans_width(&header_spans);
     let hint_w = text_width(hint);
     if !any_running && left_w + hint_w + 3 <= width {
@@ -566,6 +948,10 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
         header_spans.push(Span::styled(hint, Theme::faint()));
     }
     let mut out = vec![Line::from(truncate_spans(header_spans, width))];
+    if expanded {
+        out.extend(render_expanded_group_items(app, &visible, width));
+        return out;
+    }
 
     for (idx, item) in visible.iter().enumerate() {
         let is_last = idx + 1 == visible.len();
@@ -633,7 +1019,53 @@ fn render_agent_group(app: &App, items: &[Item], width: usize) -> Vec<Line<'stat
     out
 }
 
-fn render_tool_group(app: &App, items: &[Item], cat: ToolCat, width: usize) -> Vec<Line<'static>> {
+fn render_expanded_group_items(app: &App, items: &[&Item], width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let inner_w = width.saturating_sub(2).max(8);
+    for item in items {
+        let ItemKind::ToolCall {
+            name,
+            arguments,
+            output,
+            is_error,
+            presentation,
+            progress,
+            duration_ms,
+            ..
+        } = &item.kind
+        else {
+            continue;
+        };
+        let rendered = render_tool_inner(
+            app,
+            item,
+            name,
+            arguments,
+            output.as_deref(),
+            *is_error,
+            presentation.as_ref(),
+            progress.as_deref(),
+            *duration_ms,
+            inner_w,
+            true,
+            false,
+        );
+        for line in rendered {
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(line.spans);
+            out.push(Line::from(truncate_spans(spans, width)));
+        }
+    }
+    out
+}
+
+fn render_tool_group(
+    app: &App,
+    items: &[Item],
+    cat: ToolCat,
+    expanded: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
     let visible: Vec<&Item> = items
         .iter()
         .filter(|it| tool_category_of(it) != Some(ToolCat::SilentMeta))
@@ -1015,10 +1447,12 @@ fn render_tool_group(app: &App, items: &[Item], cat: ToolCat, width: usize) -> V
             _ => "Ran".to_string(),
         };
 
-        spans.push(Span::styled(
-            label.clone(),
-            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-        ));
+        let title_style = if expanded {
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD)
+        };
+        spans.push(Span::styled(label.clone(), title_style));
         if !parts.is_empty() {
             let sep = if cat == ToolCat::Web && label == "Browsed web" {
                 " · "
@@ -1053,8 +1487,12 @@ fn render_tool_group(app: &App, items: &[Item], cat: ToolCat, width: usize) -> V
         }
     }
 
-    // Right-align subtle `Ctrl+O to expand` hint when room allows.
-    let hint = "Ctrl+O to expand";
+    // Right-align subtle expand/collapse hint when room allows.
+    let hint = if expanded {
+        "click to collapse"
+    } else {
+        "Ctrl+O to expand"
+    };
     let left_w = spans_width(&spans);
     let hint_w = text_width(hint);
     if !any_running && left_w + hint_w + 3 <= width {
@@ -1063,6 +1501,10 @@ fn render_tool_group(app: &App, items: &[Item], cat: ToolCat, width: usize) -> V
     }
 
     let mut out = vec![Line::from(truncate_spans(spans, width))];
+    if expanded {
+        out.extend(render_expanded_group_items(app, &visible, width));
+        return out;
+    }
     out.extend(live_tail);
     out.extend(error_lines);
     out
@@ -1347,6 +1789,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
             width: rect.width,
             height: rect.height,
             lines: visible.iter().map(line_plain).collect(),
+            click_targets: vec![None; visible.len()],
         };
         frame.render_widget(
             Paragraph::new(Text::from(visible)).style(Theme::base()),
@@ -1367,6 +1810,7 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
     // Niya-style sticky turn header: ONLY shown when `top > 0` and the owning
     // user message of the first visible body row has scrolled above the viewport.
     let mut visible: Vec<Line<'static>> = Vec::with_capacity(viewport_h);
+    let mut visible_targets: Vec<Option<ClickTarget>> = Vec::with_capacity(viewport_h);
     let mut body_start = top;
     if top > 0 && viewport_h > 1 && top + 1 < total {
         let probe = top + 1;
@@ -1381,16 +1825,19 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
                 app.scroll.follow,
                 width,
             ));
+            visible_targets.push(None);
             body_start = top + 1;
         }
     }
     visible.extend(flat.lines[body_start..end].iter().cloned());
+    visible_targets.extend(flat.click_targets[body_start..end].iter().cloned());
     app.transcript_view = TranscriptView {
         x: rect.x,
         y: rect.y,
         width: rect.width,
         height: rect.height,
         lines: visible.iter().map(line_plain).collect(),
+        click_targets: visible_targets,
     };
     frame.render_widget(
         Paragraph::new(Text::from(visible)).style(Theme::base()),
@@ -1710,24 +2157,30 @@ fn render_reasoning(
 ) -> Vec<Line<'static>> {
     let elapsed = duration_ms.unwrap_or_else(|| (app.now_ms() - item.created_at).max(0) as u64);
     let dur = format_duration(elapsed);
+    let expanded = app.show_thinking || app.expanded_items.contains(&item.id);
     let glyph = if item.status == ItemStatus::Running {
         spinner_char(app.spinner_tick)
-    } else if app.show_thinking {
+    } else if expanded {
         "✦"
     } else {
         "✧"
     };
     let clean = sanitize_text(text);
     let has_redacted = redacted.is_some();
+    let header_style = if expanded {
+        Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Theme::MUTED)
+    };
     let header_prefix = vec![
-        Span::styled(format!("{glyph} "), Style::new().fg(Theme::MUTED)),
+        Span::styled(format!("{glyph} "), header_style),
         Span::styled(
             "Thinking",
-            Style::new().fg(Theme::MUTED).add_modifier(Modifier::ITALIC),
+            header_style.add_modifier(Modifier::ITALIC),
         ),
         Span::styled(format!(" · {dur}"), Theme::faint()),
     ];
-    if !app.show_thinking {
+    if !expanded {
         let preview = if clean.trim().is_empty() {
             if has_redacted {
                 "encrypted reasoning".to_string()
@@ -1818,6 +2271,39 @@ fn render_tool(
     duration_ms: Option<u64>,
     width: usize,
 ) -> Vec<Line<'static>> {
+    let clicked = app.expanded_items.contains(&item.id);
+    let show_details = app.verbose_tools || clicked;
+    render_tool_inner(
+        app,
+        item,
+        name,
+        arguments,
+        output,
+        is_error,
+        presentation,
+        progress,
+        duration_ms,
+        width,
+        show_details,
+        clicked,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // render helper mirrors UI row fields
+fn render_tool_inner(
+    app: &App,
+    item: &Item,
+    name: &str,
+    arguments: &serde_json::Value,
+    output: Option<&str>,
+    is_error: bool,
+    presentation: Option<&ToolPresentation>,
+    progress: Option<&str>,
+    duration_ms: Option<u64>,
+    width: usize,
+    show_details: bool,
+    highlight_title: bool,
+) -> Vec<Line<'static>> {
     let (glyph, glyph_style) = status_glyph(app, item);
     let title = if name == "use_skill" && item.status == ItemStatus::Completed {
         "Loaded skill".to_string()
@@ -1832,10 +2318,12 @@ fn render_tool(
         .or_else(|| derive_tool_summary(name, arguments));
     // Single leading status glyph per row — avoid stacking a second category icon.
     let mut spans: Vec<Span<'static>> = vec![Span::styled(format!("{glyph} "), glyph_style)];
-    spans.push(Span::styled(
-        title,
-        Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-    ));
+    let title_style = if highlight_title {
+        Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD)
+    };
+    spans.push(Span::styled(title, title_style));
     if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
@@ -1859,7 +2347,7 @@ fn render_tool(
     }
     let mut out: Vec<Line<'static>> = vec![Line::from(truncate_spans(spans, width))];
 
-    if !app.verbose_tools {
+    if !show_details {
         if is_error
             && let Some(first) = output.and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
         {

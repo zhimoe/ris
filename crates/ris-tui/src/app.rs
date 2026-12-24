@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ris_wire::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -86,6 +86,13 @@ pub struct Toast {
     pub until: Instant,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickTarget {
+    Turn(ItemId),
+    Item(ItemId),
+    Group(ItemId),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TranscriptView {
     pub x: u16,
@@ -93,6 +100,7 @@ pub struct TranscriptView {
     pub width: u16,
     pub height: u16,
     pub lines: Vec<String>,
+    pub click_targets: Vec<Option<ClickTarget>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +339,8 @@ pub struct App {
     pub activity: String,
     pub verbose_tools: bool,
     pub show_thinking: bool,
+    pub expanded_turns: HashSet<ItemId>,
+    pub expanded_items: HashSet<ItemId>,
     pub sidebar: bool,
     pub providers: Vec<ProviderModels>,
     pub models: Vec<ModelChoice>,
@@ -394,6 +404,8 @@ impl App {
             activity: String::new(),
             verbose_tools: false,
             show_thinking: false,
+            expanded_turns: HashSet::new(),
+            expanded_items: HashSet::new(),
             sidebar: options.sidebar,
             providers,
             models: model_choices,
@@ -439,6 +451,8 @@ impl App {
         };
         self.pending_approvals = snap.pending.approvals.into_iter().collect();
         self.pending_questions = snap.pending.questions.into_iter().collect();
+        self.expanded_turns.clear();
+        self.expanded_items.clear();
         self.rebuild_revs();
         let id = self.session.meta.id.clone();
         let after = self.session.last_seq;
@@ -1703,6 +1717,13 @@ impl App {
                             self.clipboard = Some(text);
                             self.toast(NoticeLevel::Info, "Copied selection");
                         }
+                    } else if let Some(target) = self
+                        .transcript_view
+                        .click_targets
+                        .get(selection.anchor.line)
+                        .and_then(|t| t.clone())
+                    {
+                        self.toggle_click_target(target);
                     }
                     self.dirty = true;
                     self.immediate = true;
@@ -1710,6 +1731,23 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub fn toggle_click_target(&mut self, target: ClickTarget) {
+        match target {
+            ClickTarget::Turn(id) => {
+                if !self.expanded_turns.remove(&id) {
+                    self.expanded_turns.insert(id);
+                }
+            }
+            ClickTarget::Item(id) | ClickTarget::Group(id) => {
+                if !self.expanded_items.remove(&id) {
+                    self.expanded_items.insert(id);
+                }
+            }
+        }
+        self.dirty = true;
+        self.immediate = true;
     }
 
     fn point_in_transcript(&self, column: u16, row: u16) -> bool {
