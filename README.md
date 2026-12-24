@@ -54,17 +54,17 @@ ris run -m mock/mock --quiet "Hello, Ris"
 
 ### 使用真实模型
 
-首次在交互终端运行 `ris` 时，如果默认模型缺少凭据，按提示连接服务或选择离线演示。没有显式默认模型且只有一个带密钥的可用服务时，TUI 会直接选用它。内置默认值为 `deepseek/deepseek-chat`。也可先在命令行完成配置。
+首次在交互终端运行 `ris` 时，如果默认模型缺少凭据，按提示连接服务或选择离线演示。没有显式默认模型且只有一个带密钥的可用服务时，TUI 会直接选用它。内置默认值为 `deepseek/deepseek-flash`。也可先在命令行完成配置。
 
 ```sh
 ris auth login openai
 ris auth status
 ris models
-ris models default openai/gpt-5
-ris -m openai/gpt-5-mini
+ris models default openai/gpt-6.3-astra
+ris -m openai/gpt-6.2-sol
 ```
 
-首次登录会在用户未指定默认模型时设定默认值。后续添加服务或更换密钥会保留已有默认值。用 `--no-default` 跳过首次设置，或用 `--set-default` 明确切换。登录只保存设置，`configured` 表示已找到凭据，不保证远端接受该密钥。用 `ris doctor` 查看运行时配置。
+首次登录会在用户未指定默认模型时设定默认值。后续添加服务或更换密钥会保留已有默认值。交互式登录时，DeepSeek、OpenAI 和 Gemini 会实时读取服务商的模型列表供选择，其他服务则手动输入模型名称或 ID。用 `--no-default` 跳过首次设置，或用 `--set-default` 明确切换。登录只保存设置，`configured` 表示已找到凭据，不保证远端接受该密钥。用 `ris doctor` 查看运行时配置。
 
 | 任务 | 操作 |
 |---|---|
@@ -74,7 +74,7 @@ ris -m openai/gpt-5-mini
 | 查询或设置用户默认值 | `ris models default` 或 `ris models default openrouter/anthropic/claude-sonnet-4` |
 | 临时指定模型 | `ris run -m mock/mock --quiet "Hello"` |
 | 在本地会话中连接 | `/connect` 或 `/connect openai`，在隐藏输入框中输入密钥。连接完成后打开模型选择器 |
-| 切换当前会话 | `/model` 搜索，Enter 选择，或输入 `/model openai/gpt-5`。会话恢复时保留选择 |
+| 切换当前会话 | `/model` 搜索，Enter 选择，或输入 `/model openai/gpt-6.3-astra`。会话恢复时保留选择 |
 | 保存未来启动的默认值 | 本地模型选择器中按 Ctrl+D。Ctrl+N 可连接新服务 |
 | 查看当前会话 | `/status` |
 
@@ -150,8 +150,8 @@ api_key_env = "OPENAI_API_KEY"
 kind = "openai_chat"
 base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
-models = ["deepseek-chat"]
-default_model = "deepseek-chat"
+models = ["deepseek-flash"]
+default_model = "deepseek-flash"
 reasoning_replay = true
 
 [permissions]

@@ -7,9 +7,11 @@ use crate::command::{
     search_commands,
 };
 use crate::host::{ActionResult, TuiAction};
-use crate::text::format_tokens;
+use crate::text::{format_tokens, slice_columns, text_width};
 use crate::theme::Theme;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ris_wire::*;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
@@ -82,6 +84,37 @@ pub struct Toast {
     pub text: String,
     pub level: NoticeLevel,
     pub until: Instant,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TranscriptView {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionPoint {
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: SelectionPoint,
+    pub focus: SelectionPoint,
+}
+
+impl TextSelection {
+    pub fn ordered(&self) -> (SelectionPoint, SelectionPoint) {
+        if (self.anchor.line, self.anchor.col) <= (self.focus.line, self.focus.col) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -317,6 +350,11 @@ pub struct App {
     pub pending_submit_text: Option<String>,
     pub slash_selected: usize,
     pub viewport_height: usize,
+    pub transcript_view: TranscriptView,
+    pub selection: Option<TextSelection>,
+    /// Set after a mouse selection is released; the event loop copies it to
+    /// the system clipboard without coupling the reducer to system I/O.
+    pub clipboard: Option<String>,
     pub server_time_offset_ms: i64,
     history_path: Option<PathBuf>,
     outbox: Vec<TuiAction>,
@@ -374,6 +412,9 @@ impl App {
             pending_submit_text: None,
             slash_selected: 0,
             viewport_height: 24,
+            transcript_view: TranscriptView::default(),
+            selection: None,
+            clipboard: None,
             server_time_offset_ms: 0,
             history_path: options.history_path,
             outbox: Vec::new(),
@@ -533,6 +574,7 @@ impl App {
         if key.kind == ratatui::crossterm::event::KeyEventKind::Release {
             return;
         }
+        self.selection = None;
         // Ctrl+C is always global.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -1069,7 +1111,7 @@ impl App {
                     .filter_map(|item| match &item.kind {
                         ItemKind::UserMessage { text, .. } => {
                             let preview = preview_text(text, 70);
-                            let label = format!("You: {}", preview_text(text, 50));
+                            let label = preview_text(text, 50);
                             Some((
                                 format!("{label} {preview}"),
                                 RewindChoice {
@@ -1630,8 +1672,117 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll_by(-3),
             MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.overlay.is_none() && self.point_in_transcript(mouse.column, mouse.row) {
+                    let point = self.transcript_point(mouse.column, mouse.row, false);
+                    self.selection = Some(TextSelection {
+                        anchor: point,
+                        focus: point,
+                    });
+                    self.dirty = true;
+                    self.immediate = true;
+                } else {
+                    self.selection = None;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.overlay.is_none() && self.selection.is_some() {
+                    let focus = self.transcript_point(mouse.column, mouse.row, true);
+                    if let Some(selection) = &mut self.selection {
+                        selection.focus = focus;
+                    }
+                    self.dirty = true;
+                    self.immediate = true;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(selection) = self.selection.take() {
+                    if selection.anchor != selection.focus {
+                        let text = self.selected_transcript_text(&selection);
+                        if !text.trim().is_empty() {
+                            self.clipboard = Some(text);
+                            self.toast(NoticeLevel::Info, "Copied selection");
+                        }
+                    }
+                    self.dirty = true;
+                    self.immediate = true;
+                }
+            }
             _ => {}
         }
+    }
+
+    fn point_in_transcript(&self, column: u16, row: u16) -> bool {
+        let view = &self.transcript_view;
+        view.width > 0
+            && view.height > 0
+            && column >= view.x
+            && column < view.x.saturating_add(view.width)
+            && row >= view.y
+            && row < view.y.saturating_add(view.height)
+            && ((row - view.y) as usize) < view.lines.len()
+    }
+
+    fn transcript_point(&self, column: u16, row: u16, clamp: bool) -> SelectionPoint {
+        let view = &self.transcript_view;
+        if view.lines.is_empty() {
+            return SelectionPoint { line: 0, col: 0 };
+        }
+        let last_line = view.lines.len() - 1;
+        let line = if clamp && row < view.y {
+            0
+        } else {
+            (row.saturating_sub(view.y) as usize).min(last_line)
+        };
+        let max_col = view
+            .lines
+            .get(line)
+            .map(|s| text_width(s))
+            .unwrap_or(0)
+            .min(view.width as usize);
+        let col = if clamp && row < view.y {
+            0
+        } else if clamp && row >= view.y.saturating_add(view.height) {
+            max_col
+        } else {
+            (column.saturating_sub(view.x) as usize).min(max_col)
+        };
+        SelectionPoint { line, col }
+    }
+
+    /// Plain text covered by a mouse selection in the visible transcript.
+    pub fn selected_transcript_text(&self, selection: &TextSelection) -> String {
+        let view = &self.transcript_view;
+        if view.lines.is_empty() {
+            return String::new();
+        }
+        let (start, end) = selection.ordered();
+        let last = end.line.min(view.lines.len() - 1);
+        let mut rows = Vec::new();
+        for (idx, line) in view
+            .lines
+            .iter()
+            .enumerate()
+            .take(last + 1)
+            .skip(start.line)
+        {
+            let width = text_width(line);
+            let from = if idx == start.line {
+                start.col.min(width)
+            } else {
+                0
+            };
+            let to = if idx == end.line {
+                end.col.min(width)
+            } else {
+                width
+            };
+            rows.push(slice_columns(line, from, to).trim_end().to_string());
+        }
+        if rows.len() > 1 && rows.last().is_some_and(|row| row.is_empty()) {
+            rows.pop();
+        }
+        rows.join("\n")
     }
 
     // ---------------------------------------------------------------------
@@ -2253,6 +2404,7 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
             ("Ctrl+B", "Toggle the sidebar"),
             ("Ctrl+R", "Search input history"),
             ("PgUp / PgDn", "Scroll the transcript"),
+            ("Drag / release", "Select transcript text and copy it"),
             ("F1", "Open help"),
         ] {
             lines.push(format!("{key}\t{description}"));

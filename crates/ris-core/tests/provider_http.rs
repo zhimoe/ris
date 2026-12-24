@@ -400,3 +400,172 @@ async fn fetch_models_calls_provider_models_endpoints() {
     let a_ids: Vec<&str> = a_models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(a_ids, vec!["claude-new-model", "claude-sonnet-5-5"]);
 }
+
+#[tokio::test]
+async fn deepseek_models_parse_metadata_and_apply_known_defaults() {
+    use axum::routing::get;
+
+    let app = Router::new().route(
+        "/deepseek/v1/models",
+        get(|| async {
+            axum::Json(json!({
+                "object": "list",
+                "data": [{
+                    "id": "deepseek-flash",
+                    "object": "model",
+                    "owned_by": "deepseek",
+                    "name": "DeepSeek-V4.1-Flash",
+                    "context_window": 1048576,
+                    "max_output_tokens": 393216,
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"],
+                    "effort": {
+                        "supported_levels": ["low", "high", "max"],
+                        "default_level": "high"
+                    }
+                }]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cfg = OpenAiChatConfig::new(
+        format!("http://{addr}/deepseek/v1"),
+        Some("sk-ds".into()),
+        vec![ris_wire::ModelInfo::simple("deepseek-flash", 128_000)],
+    );
+    let provider = OpenAiChatProvider::new("deepseek", cfg);
+    let models = provider.fetch_models().await.unwrap();
+    assert_eq!(models.len(), 1);
+    let m = &models[0];
+    assert_eq!(m.id, "deepseek-flash");
+    assert_eq!(m.display_name.as_deref(), Some("DeepSeek-V4.1-Flash"));
+    assert_eq!(m.context_window, 1_048_576);
+    assert_eq!(m.max_output_tokens, 393_216);
+    assert!(m.supports_reasoning);
+    assert!((m.input_cost_per_mtok - 0.30).abs() < 1e-9);
+    assert!((m.output_cost_per_mtok - 1.20).abs() < 1e-9);
+    assert_eq!(m.cache_read_cost_per_mtok, Some(0.006));
+}
+
+#[tokio::test]
+async fn openai_models_page_and_skip_retiring_models() {
+    use axum::extract::Query;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    #[derive(Clone, Default)]
+    struct Queries(std::sync::Arc<Mutex<Vec<HashMap<String, String>>>>);
+    let queries = Queries::default();
+    let state = queries.clone();
+    let app = Router::new().route(
+        "/openai-paged/v1/models",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let state = state.clone();
+            async move {
+                let after = params.get("after").cloned();
+                state.0.lock().unwrap().push(params);
+                if after.as_deref() == Some("gpt-6-luna") {
+                    axum::Json(json!({
+                        "object": "list",
+                        "data": [{"id": "gpt-6.2-sol"}],
+                        "has_more": false
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "object": "list",
+                        "data": [
+                            {"id": "gpt-6.3-astra"},
+                            {"id": "gpt-retired", "shutdown_date": "2026-12-01"},
+                            {"id": "gpt-6-luna"}
+                        ],
+                        "last_id": "gpt-6-luna",
+                        "has_more": true
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cfg = OpenAiChatConfig::new(
+        format!("http://{addr}/openai-paged/v1"),
+        Some("sk-test".into()),
+        vec![],
+    );
+    let provider = OpenAiChatProvider::new("openai", cfg);
+    let models = provider.fetch_models().await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra"]);
+    let seen = queries.0.lock().unwrap();
+    assert_eq!(seen.len(), 2, "must follow has_more pagination");
+    assert_eq!(seen[1].get("after").map(String::as_str), Some("gpt-6-luna"));
+}
+
+#[tokio::test]
+async fn gemini_models_follow_next_page_token() {
+    use axum::extract::Query;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    #[derive(Clone, Default)]
+    struct Queries(std::sync::Arc<Mutex<Vec<HashMap<String, String>>>>);
+    let queries = Queries::default();
+    let state = queries.clone();
+    let app = Router::new().route(
+        "/gemini-paged/v1beta/models",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let state = state.clone();
+            async move {
+                let token = params.get("pageToken").cloned();
+                state.0.lock().unwrap().push(params);
+                if token.as_deref() == Some("page-2") {
+                    axum::Json(json!({
+                        "models": [{
+                            "name": "models/gemini-3.8-flash",
+                            "displayName": "Gemini 3.8 Flash",
+                            "inputTokenLimit": 1048576,
+                            "outputTokenLimit": 65536,
+                            "supportedGenerationMethods": ["generateContent"],
+                            "thinking": true
+                        }]
+                    }))
+                } else {
+                    axum::Json(json!({
+                        "models": [{
+                            "name": "models/gemini-4-neon",
+                            "displayName": "Gemini 4 Neon",
+                            "inputTokenLimit": 1048576,
+                            "outputTokenLimit": 65536,
+                            "supportedGenerationMethods": ["generateContent"],
+                            "thinking": true
+                        }],
+                        "nextPageToken": "page-2"
+                    }))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mut cfg = GeminiConfig::new("gm-key");
+    cfg.base_url = format!("http://{addr}/gemini-paged/v1beta");
+    let provider = GeminiProvider::new("gemini", cfg);
+    let models = provider.fetch_models().await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["gemini-3.8-flash", "gemini-4-neon"]);
+    let seen = queries.0.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].get("pageSize").map(String::as_str), Some("1000"));
+    assert_eq!(seen[1].get("pageToken").map(String::as_str), Some("page-2"));
+    assert_eq!(seen[1].get("pageSize").map(String::as_str), Some("1000"));
+}

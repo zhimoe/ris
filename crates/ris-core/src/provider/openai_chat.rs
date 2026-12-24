@@ -134,44 +134,6 @@ impl ModelProvider for OpenAiChatProvider {
     }
 
     async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let mut req = self
-            .client
-            .get(self.models_endpoint())
-            .header("accept", "application/json");
-        if let Some(key) = &self.cfg.api_key
-            && !key.is_empty()
-        {
-            req = req.header("authorization", format!("Bearer {key}"));
-        }
-        for (k, v) in &self.cfg.extra_headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(
-                resp.headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()),
-            );
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::from_http_status(
-                status.as_u16(),
-                &text,
-                retry_after,
-            ));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
-        let data = body
-            .get("data")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| ProviderError::Other("missing `data` array in /models".into()))?;
         let is_openai = self.cfg.base_url.contains("api.openai.com");
         let default_ctx = self
             .cfg
@@ -180,21 +142,144 @@ impl ModelProvider for OpenAiChatProvider {
             .map(|m| m.context_window)
             .unwrap_or(128_000);
         let mut out = Vec::new();
-        for item in data {
-            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if id.trim().is_empty() || (is_openai && is_non_chat_openai_model(id)) {
-                continue;
+        let mut after: Option<String> = None;
+        for _ in 0..10 {
+            let mut endpoint = self.models_endpoint();
+            if let Some(cursor) = &after {
+                let mut url = url::Url::parse(&endpoint)
+                    .map_err(|e| ProviderError::Other(format!("invalid models URL: {e}")))?;
+                url.query_pairs_mut().append_pair("after", cursor);
+                endpoint = url.to_string();
             }
-            if let Some(existing) = self.cfg.models.iter().find(|m| m.id == id) {
-                out.push(existing.clone());
-            } else {
-                let mut info = ModelInfo::simple(id, default_ctx);
-                info.supports_reasoning = is_openai_reasoning_model(id)
+            let mut req = self
+                .client
+                .get(endpoint)
+                .header("accept", "application/json");
+            if let Some(key) = &self.cfg.api_key
+                && !key.is_empty()
+            {
+                req = req.header("authorization", format!("Bearer {key}"));
+            }
+            for (k, v) in &self.cfg.extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let retry_after = parse_retry_after(
+                    resp.headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
+                let text = resp.text().await.unwrap_or_default();
+                return Err(ProviderError::from_http_status(
+                    status.as_u16(),
+                    &text,
+                    retry_after,
+                ));
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
+            let data = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| ProviderError::Other("missing `data` array in /models".into()))?;
+            let mut last_seen: Option<String> = None;
+            for item in data {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if id.trim().is_empty() {
+                    continue;
+                }
+                last_seen = Some(id.to_string());
+                if item
+                    .get("shutdown_date")
+                    .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+                {
+                    continue;
+                }
+                if is_openai && is_non_chat_openai_model(id) {
+                    continue;
+                }
+                let api_name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("display_name").and_then(|v| v.as_str()))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let api_ctx = item
+                    .get("context_window")
+                    .or_else(|| item.get("context_length"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0);
+                let api_max_out = item
+                    .get("max_output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0);
+                let effort = item
+                    .get("effort")
+                    .and_then(|v| v.get("supported_levels"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|levels| !levels.is_empty());
+                let api_reasoning = effort
+                    || item
+                        .get("thinking")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                let ctx = api_ctx.unwrap_or(default_ctx);
+                let mut info = if let Some(existing) = self.cfg.models.iter().find(|m| m.id == id) {
+                    let mut info = existing.clone();
+                    let configured_max = info.max_output_tokens;
+                    let context = info.context_window.max(ctx);
+                    crate::config::apply_openai_model_defaults(&mut info, configured_max, context);
+                    info
+                } else {
+                    let mut info = ModelInfo::simple(id, ctx);
+                    crate::config::apply_openai_model_defaults(&mut info, 0, ctx);
+                    info
+                };
+                if let Some(name) = api_name {
+                    info.display_name = Some(name);
+                }
+                if let Some(context) = api_ctx {
+                    info.context_window = context;
+                }
+                if let Some(max_out) = api_max_out {
+                    info.max_output_tokens = max_out;
+                }
+                info.supports_reasoning = info.supports_reasoning
+                    || api_reasoning
+                    || is_openai_reasoning_model(id)
                     || is_deepseek_thinking_model(id)
                     || id.to_ascii_lowercase().contains("reasoner");
                 out.push(info);
+            }
+            let has_more = body
+                .get("has_more")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !has_more {
+                break;
+            }
+            let next = body
+                .get("last_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .or(last_seen);
+            match next {
+                Some(cursor) if after.as_deref() != Some(cursor.as_str()) => {
+                    after = Some(cursor);
+                }
+                _ => break,
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -305,6 +390,8 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || m.starts_with("o4")
         || m.starts_with("gpt-5")
         || m.starts_with("gpt5")
+        || m.starts_with("gpt-6")
+        || m.starts_with("gpt6")
 }
 
 fn normalize_reasoning_effort(effort: &str) -> Option<String> {

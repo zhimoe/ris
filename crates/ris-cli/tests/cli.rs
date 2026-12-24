@@ -937,7 +937,7 @@ fn login_and_logout_configure_providers_and_auth_store() {
     // 3. `ris auth status` shows configured providers and auth.json status.
     let (code, out, err) = run(ws.path(), &["auth", "status", "--config", &cfg_s]);
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(out.contains("Default: deepseek/deepseek-chat"), "{out}");
+    assert!(out.contains("Default: deepseek/deepseek-flash"), "{out}");
     assert!(out.contains("gemini"), "{out}");
     assert!(out.contains("my-claude-proxy"), "{out}");
 
@@ -999,7 +999,7 @@ api_key_env = "PROJECT_TOKEN"
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         serde_json::from_str::<Value>(&out).unwrap()["providers"][0]["default_model"],
-        "gemini-2.5-pro"
+        "gemini-4-neon"
     );
     let (code, out, err) = invoke(&["run", "-m", "mock/mock", "--quiet", "hello"]);
     assert_eq!(code, 0, "{err}");

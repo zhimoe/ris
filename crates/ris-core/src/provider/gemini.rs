@@ -59,20 +59,30 @@ pub fn default_gemini_models() -> Vec<ModelInfo> {
         }
     }
     vec![
-        m("gemini-2.5-pro", "Gemini 2.5 Pro", 1.25, 10.0, 0.31, true),
+        m("gemini-4-neon", "Gemini 4 Neon", 3.00, 15.0, 0.30, true),
+        m("gemini-4-carbon", "Gemini 4 Carbon", 0.0, 0.0, 0.0, true),
+        m("gemini-helium", "Gemini Helium", 0.0, 0.0, 0.0, true),
         m(
-            "gemini-2.5-flash",
-            "Gemini 2.5 Flash",
-            0.30,
-            2.50,
+            "gemini-3.8-flash",
+            "Gemini 3.8 Flash",
+            0.75,
+            3.75,
             0.075,
             true,
         ),
         m(
-            "gemini-2.5-flash-lite",
-            "Gemini 2.5 Flash-Lite",
-            0.10,
-            0.40,
+            "gemini-3.1-pro-preview",
+            "Gemini 3.1 Pro Preview",
+            2.00,
+            12.0,
+            0.20,
+            true,
+        ),
+        m(
+            "gemini-3.1-flash-lite",
+            "Gemini 3.1 Flash-Lite",
+            0.25,
+            1.50,
             0.025,
             false,
         ),
@@ -82,14 +92,6 @@ pub fn default_gemini_models() -> Vec<ModelInfo> {
             0.50,
             3.00,
             0.05,
-            true,
-        ),
-        m(
-            "gemini-3.1-pro-preview",
-            "Gemini 3.1 Pro Preview",
-            2.00,
-            12.0,
-            0.20,
             true,
         ),
     ]
@@ -130,7 +132,7 @@ impl GeminiProvider {
 
     fn models_endpoint(&self) -> String {
         let base = self.cfg.base_url.trim_end_matches('/');
-        format!("{base}/models?pageSize=1000")
+        format!("{base}/models")
     }
 }
 
@@ -159,105 +161,125 @@ impl ModelProvider for GeminiProvider {
     }
 
     async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        let mut req = self
-            .client
-            .get(self.models_endpoint())
-            .header("accept", "application/json");
-        if !self.cfg.api_key.is_empty() {
-            req = req.header("x-goog-api-key", self.cfg.api_key.as_str());
-        }
-        for (k, v) in &self.cfg.extra_headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(
-                resp.headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok()),
-            );
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::from_http_status(
-                status.as_u16(),
-                &text,
-                retry_after,
-            ));
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
-        let models = body
-            .get("models")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| ProviderError::Other("missing `models` array in /models".into()))?;
         let mut out = Vec::new();
-        for item in models {
-            let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
-            if id.trim().is_empty() || is_non_chat_gemini_model(id) {
-                continue;
+        let mut page_token: Option<String> = None;
+        for _ in 0..10 {
+            let mut url = url::Url::parse(&self.models_endpoint())
+                .map_err(|e| ProviderError::Other(format!("invalid models URL: {e}")))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("pageSize", "1000");
+                if let Some(token) = &page_token {
+                    query.append_pair("pageToken", token);
+                }
             }
-            let supports_generate = item
-                .get("supportedGenerationMethods")
+            let mut req = self.client.get(url).header("accept", "application/json");
+            if !self.cfg.api_key.is_empty() {
+                req = req.header("x-goog-api-key", self.cfg.api_key.as_str());
+            }
+            for (k, v) in &self.cfg.extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| ProviderError::Network(format!("models request failed: {e}")))?;
+            let status = resp.status();
+            if !status.is_success() {
+                let retry_after = parse_retry_after(
+                    resp.headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
+                let text = resp.text().await.unwrap_or_default();
+                return Err(ProviderError::from_http_status(
+                    status.as_u16(),
+                    &text,
+                    retry_after,
+                ));
+            }
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| ProviderError::Other(format!("invalid models response: {e}")))?;
+            let models = body
+                .get("models")
                 .and_then(|v| v.as_array())
-                .is_none_or(|methods| {
-                    methods
-                        .iter()
-                        .any(|m| m.as_str() == Some("generateContent"))
-                });
-            if !supports_generate {
-                continue;
-            }
-            let display_name = item
-                .get("displayName")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let input_limit = item
-                .get("inputTokenLimit")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            let output_limit = item
-                .get("outputTokenLimit")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            let thinking = item.get("thinking").and_then(|v| v.as_bool());
+                .ok_or_else(|| ProviderError::Other("missing `models` array in /models".into()))?;
+            for item in models {
+                let Some(raw_name) = item.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let id = raw_name.strip_prefix("models/").unwrap_or(raw_name);
+                if id.trim().is_empty() || is_non_chat_gemini_model(id) {
+                    continue;
+                }
+                let supports_generate = item
+                    .get("supportedGenerationMethods")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|methods| {
+                        methods
+                            .iter()
+                            .any(|m| m.as_str() == Some("generateContent"))
+                    });
+                if !supports_generate {
+                    continue;
+                }
+                let display_name = item
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let input_limit = item
+                    .get("inputTokenLimit")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let output_limit = item
+                    .get("outputTokenLimit")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let thinking = item.get("thinking").and_then(|v| v.as_bool());
 
-            let mut info = self
-                .cfg
-                .models
-                .iter()
-                .find(|m| m.id == id)
-                .cloned()
-                .unwrap_or_else(|| ModelInfo {
-                    id: id.to_string(),
-                    display_name: None,
-                    context_window: 1_048_576,
-                    max_output_tokens: 65_536,
-                    input_cost_per_mtok: 0.0,
-                    output_cost_per_mtok: 0.0,
-                    cache_read_cost_per_mtok: None,
-                    supports_reasoning: true,
-                });
-            if let Some(dn) = display_name {
-                info.display_name = Some(dn);
+                let mut info = self
+                    .cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| ModelInfo {
+                        id: id.to_string(),
+                        display_name: None,
+                        context_window: 1_048_576,
+                        max_output_tokens: 65_536,
+                        input_cost_per_mtok: 0.0,
+                        output_cost_per_mtok: 0.0,
+                        cache_read_cost_per_mtok: None,
+                        supports_reasoning: true,
+                    });
+                if let Some(dn) = display_name {
+                    info.display_name = Some(dn);
+                }
+                if let Some(ctx) = input_limit.filter(|&n| n > 0) {
+                    info.context_window = ctx;
+                }
+                if let Some(max_out) = output_limit.filter(|&n| n > 0) {
+                    info.max_output_tokens = max_out;
+                }
+                if let Some(th) = thinking {
+                    info.supports_reasoning = th;
+                }
+                out.push(info);
             }
-            if let Some(ctx) = input_limit.filter(|&n| n > 0) {
-                info.context_window = ctx;
+            let next = body
+                .get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            match next {
+                Some(token) if page_token.as_deref() != Some(token.as_str()) => {
+                    page_token = Some(token);
+                }
+                _ => break,
             }
-            if let Some(max_out) = output_limit.filter(|&n| n > 0) {
-                info.max_output_tokens = max_out;
-            }
-            if let Some(th) = thinking {
-                info.supports_reasoning = th;
-            }
-            out.push(info);
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out.dedup_by(|a, b| a.id == b.id);
@@ -355,7 +377,10 @@ fn is_gemini_thinking_model(model: &str) -> bool {
     if m.contains("flash-lite") {
         return false;
     }
-    m.contains("gemini-2.5") || m.contains("gemini-3")
+    m.contains("gemini-2.5")
+        || m.contains("gemini-3")
+        || m.contains("gemini-4")
+        || m.contains("gemini-helium")
 }
 
 /// Remove JSON Schema keywords rejected by Gemini's OpenAPI-subset `parameters` schema.

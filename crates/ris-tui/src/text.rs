@@ -103,6 +103,33 @@ pub fn truncate_width(s: &str, max_width: usize) -> String {
     out
 }
 
+/// Extract the characters intersecting display columns `[start_col, end_col)`.
+pub fn slice_columns(s: &str, start_col: usize, end_col: usize) -> String {
+    if end_col <= start_col {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in s.chars() {
+        if col >= end_col {
+            break;
+        }
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let next = col + w;
+        if next > start_col && col < end_col {
+            if w == 0 {
+                if !out.is_empty() {
+                    out.push(ch);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        col = next;
+    }
+    out
+}
+
 /// Truncate styled spans to a maximum display width, appending an ellipsis.
 pub fn truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
     if spans_width(&spans) <= max_width {

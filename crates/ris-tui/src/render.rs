@@ -79,12 +79,10 @@ impl RenderCache {
         let mut i = 0usize;
         while i < items.len() {
             let item_is_user = matches!(items[i].kind, ItemKind::UserMessage { .. });
-            if !out.lines.is_empty() {
-                let prev_compact = is_compact_step(&items[i - 1]);
-                let cur_compact = is_compact_step(&items[i]);
-                if !(prev_compact && cur_compact) {
-                    out.push_line(Line::default(), cur_user, cur_user_start);
-                }
+            if !out.lines.is_empty()
+                && !(is_compact_step(items, i - 1) && is_compact_step(items, i))
+            {
+                out.push_line(Line::default(), cur_user, cur_user_start);
             }
             if item_is_user {
                 cur_user = Some(i);
@@ -139,11 +137,29 @@ impl FlatTranscript {
     }
 }
 
-fn is_compact_step(item: &Item) -> bool {
-    matches!(
-        item.kind,
-        ItemKind::ToolCall { .. } | ItemKind::Reasoning { .. }
-    )
+fn is_compact_step(items: &[Item], index: usize) -> bool {
+    match &items[index].kind {
+        ItemKind::ToolCall { .. } | ItemKind::Reasoning { .. } => true,
+        // Interim assistant narration belongs to the same compact process
+        // block; only the final answer gets a blank line above it.
+        ItemKind::AgentMessage { .. } => !is_final_output(items, index),
+        _ => false,
+    }
+}
+
+fn is_final_output(items: &[Item], index: usize) -> bool {
+    if !matches!(items[index].kind, ItemKind::AgentMessage { .. }) {
+        return false;
+    }
+    !items[index + 1..]
+        .iter()
+        .take_while(|item| !matches!(item.kind, ItemKind::UserMessage { .. }))
+        .any(|item| {
+            matches!(
+                item.kind,
+                ItemKind::ToolCall { .. } | ItemKind::Reasoning { .. }
+            )
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,10 +720,20 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
         let top = app.scroll.top.min(total);
         let end = (top + rect.height as usize).min(total);
         let visible: Vec<Line<'static>> = lines[top..end].to_vec();
+        app.transcript_view = TranscriptView {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            lines: visible.iter().map(line_plain).collect(),
+        };
         frame.render_widget(
             Paragraph::new(Text::from(visible)).style(Theme::base()),
             rect,
         );
+        if let Some(selection) = &app.selection {
+            highlight_selection(frame.buffer_mut(), rect, selection);
+        }
         return;
     }
     let flat = cache.flat_transcript(app, rect.width);
@@ -738,10 +764,20 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
         }
     }
     visible.extend(flat.lines[body_start..end].iter().cloned());
+    app.transcript_view = TranscriptView {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        lines: visible.iter().map(line_plain).collect(),
+    };
     frame.render_widget(
         Paragraph::new(Text::from(visible)).style(Theme::base()),
         rect,
     );
+    if let Some(selection) = &app.selection {
+        highlight_selection(frame.buffer_mut(), rect, selection);
+    }
 
     // "new output" hint pinned to the bottom-right when scrolled up.
     if !app.scroll.follow && app.scroll.new_output && rect.height > 1 {
@@ -760,6 +796,41 @@ fn render_transcript(frame: &mut Frame, app: &mut App, cache: &mut RenderCache, 
             height: 1,
         };
         frame.render_widget(Paragraph::new(hint), hint_rect);
+    }
+}
+
+fn line_plain(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn highlight_selection(buf: &mut ratatui::buffer::Buffer, rect: Rect, selection: &TextSelection) {
+    let (start, end) = selection.ordered();
+    if start.line >= rect.height as usize {
+        return;
+    }
+    let last = end.line.min(rect.height.saturating_sub(1) as usize);
+    for line in start.line..=last {
+        let y = rect.y + line as u16;
+        if y >= rect.y.saturating_add(rect.height) {
+            break;
+        }
+        let from = if line == start.line { start.col } else { 0 };
+        let to = if line == end.line {
+            end.col
+        } else {
+            rect.width as usize
+        };
+        let from = from.min(rect.width as usize) as u16;
+        let to = to.min(rect.width as usize) as u16;
+        for dx in from..to {
+            if let Some(cell) = buf.cell_mut((rect.x + dx, y)) {
+                let style = cell.style().add_modifier(Modifier::REVERSED);
+                cell.set_style(style);
+            }
+        }
     }
 }
 
@@ -926,7 +997,9 @@ fn kind_icon(presentation: Option<&ToolPresentation>, name: &str) -> &'static st
         ToolKind::Edit => "✎",
         ToolKind::Exec => "❯",
         ToolKind::Search => "⌕",
-        ToolKind::Fetch => "↗",
+        // The title already says `Fetch ...`; an external-link arrow next to
+        // the status glyph is easy to misread as an action button.
+        ToolKind::Fetch => "",
         ToolKind::Task => "◈",
         ToolKind::Skill => "✦",
         ToolKind::Plan => "▣",
@@ -1012,13 +1085,9 @@ fn render_user(text: &str, images: usize, width: usize) -> Vec<Line<'static>> {
         .fg(Theme::ACCENT)
         .bg(Theme::USER_BG)
         .add_modifier(Modifier::BOLD);
-    let label = Style::new()
-        .fg(Theme::ACCENT)
-        .bg(Theme::USER_BG)
-        .add_modifier(Modifier::BOLD);
     let body = Style::new().fg(Theme::TEXT).bg(Theme::USER_BG);
-    let first_prefix = vec![Span::styled("▌ ", bar), Span::styled("You  ", label)];
-    let cont_prefix = vec![Span::styled("▌ ", bar), Span::styled("     ", body)];
+    let first_prefix = vec![Span::styled("▌ ", bar)];
+    let cont_prefix = vec![Span::styled("▌ ", bar)];
     let spans = vec![Span::styled(clean, body)];
     let mut lines = wrap_spans(spans, width, first_prefix, cont_prefix);
     if images > 0 {
@@ -1164,14 +1233,17 @@ fn render_tool(
     let summary = presentation
         .and_then(|p| p.summary.clone())
         .or_else(|| derive_tool_summary(name, arguments));
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(format!("{glyph} "), glyph_style),
-        Span::styled(format!("{icon} "), Style::new().fg(Theme::ACCENT_SOFT)),
-        Span::styled(
-            title,
-            Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(format!("{glyph} "), glyph_style)];
+    if !icon.is_empty() {
+        spans.push(Span::styled(
+            format!("{icon} "),
+            Style::new().fg(Theme::ACCENT_SOFT),
+        ));
+    }
+    spans.push(Span::styled(
+        title,
+        Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
+    ));
     if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(

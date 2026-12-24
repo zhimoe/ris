@@ -1,6 +1,8 @@
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ris_tui::app::{App, Overlay, TuiOptions};
 use ris_tui::host::TuiAction;
 use ris_tui::render::{RenderCache, draw};
@@ -222,8 +224,11 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         text.contains("ctx 12% · ↑12k ↓3.4k tok"),
         "status line telemetry: {text}"
     );
-    assert!(text.contains("You"), "{text}");
-    assert!(text.contains("Fix the parser in src/parser.rs"), "{text}");
+    assert!(
+        !text.contains("You"),
+        "user prefix should be omitted: {text}"
+    );
+    assert!(text.contains("▌ Fix the parser in src/parser.rs"), "{text}");
     assert!(text.contains("Sure — I'll inspect"), "{text}");
     // Consecutive tools group by semantic category (Explore / Edit / Command) like Mote & Jig.
     assert!(
@@ -1131,4 +1136,153 @@ fn clear_and_resume_slash_commands_work() {
     }
     let text = render(&mut app, &mut terminal, &mut cache);
     assert!(text.contains("Sessions"), "{text}");
+}
+
+#[test]
+fn process_steps_are_compact_and_final_output_has_blank_line_above() {
+    let user = Item::new(
+        ItemKind::UserMessage {
+            text: "Inspect the logs".into(),
+            images: vec![],
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    let think = Item::new(
+        ItemKind::Reasoning {
+            text: "Need to run a command".into(),
+            signature: None,
+            redacted: None,
+            model: None,
+            duration_ms: Some(10),
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    let shell = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("call_s"),
+            name: "shell".into(),
+            arguments: json!({"command": "ls"}),
+            output: Some("a.txt".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Exec, "Shell")),
+            progress: None,
+            duration_ms: Some(5),
+            file_changes: vec![],
+            images: vec![],
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    let interim = Item::new(
+        ItemKind::AgentMessage {
+            text: "Checking one more file.".into(),
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    let fetch = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("call_f"),
+            name: "web_fetch".into(),
+            arguments: json!({"url": "https://example.com"}),
+            output: Some("ok".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Fetch, "Fetch example.com")),
+            progress: None,
+            duration_ms: Some(8),
+            file_changes: vec![],
+            images: vec![],
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    let final_msg = Item::new(
+        ItemKind::AgentMessage {
+            text: "Everything is healthy.".into(),
+        },
+        None,
+    )
+    .finish(ItemStatus::Completed);
+    let (mut app, mut terminal, mut cache) = harness(
+        snapshot_with(
+            vec![user, think, shell, interim, fetch, final_msg],
+            vec![],
+            false,
+        ),
+        100,
+        30,
+    );
+    let text = render(&mut app, &mut terminal, &mut cache);
+    let lines: Vec<&str> = text.lines().collect();
+    let find = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
+    };
+    let thinking = find("Thinking");
+    let shell_line = find("Ran 1 command");
+    let interim_line = find("Checking one more file.");
+    let fetch_line = find("Fetch example.com");
+    let final_line = find("Everything is healthy.");
+    assert_eq!(shell_line, thinking + 1, "{text}");
+    assert_eq!(interim_line, shell_line + 1, "{text}");
+    assert_eq!(fetch_line, interim_line + 1, "{text}");
+    assert_eq!(
+        final_line,
+        fetch_line + 2,
+        "blank line above final output:\n{text}"
+    );
+    assert!(lines[final_line - 1].trim().is_empty(), "{text}");
+    assert!(
+        !lines[fetch_line].contains('↗'),
+        "fetch icon arrow should be removed: {}",
+        lines[fetch_line]
+    );
+    assert!(
+        lines[fetch_line].contains("✓ Fetch example.com"),
+        "{}",
+        lines[fetch_line]
+    );
+}
+
+#[test]
+fn mouse_drag_selects_transcript_text_and_queues_clipboard_copy() {
+    let (mut app, mut terminal, mut cache) =
+        harness(snapshot_with(sample_items(), vec![], false), 100, 30);
+    let _ = render(&mut app, &mut terminal, &mut cache);
+    let view = app.transcript_view.clone();
+    let (line_idx, col) = view
+        .lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, line)| {
+            line.find("Fix the parser")
+                .map(|byte| (i, line[..byte].chars().count()))
+        })
+        .expect("user message line should be visible");
+    let x = view.x + col as u16;
+    let y = view.y + line_idx as u16;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: x + 3,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: x + 3,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.clipboard.as_deref(), Some("Fix"));
+    assert!(app.selection.is_none());
 }

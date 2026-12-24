@@ -9,6 +9,7 @@ pub struct ProviderPreset {
     pub api_key_env: Option<&'static str>,
     pub default_model: &'static str,
     pub models: &'static [&'static str],
+    pub context_window: Option<u32>,
 }
 
 pub const PRESETS: &[ProviderPreset] = &[
@@ -18,8 +19,9 @@ pub const PRESETS: &[ProviderPreset] = &[
         kind: ProviderKind::OpenAiChat,
         base_url: "https://api.deepseek.com/v1",
         api_key_env: Some("DEEPSEEK_API_KEY"),
-        default_model: "deepseek-chat",
-        models: &["deepseek-chat", "deepseek-reasoner"],
+        default_model: "deepseek-flash",
+        models: &["deepseek-flash", "deepseek-v4-pro"],
+        context_window: Some(1_048_576),
     },
     ProviderPreset {
         id: "openai",
@@ -27,8 +29,14 @@ pub const PRESETS: &[ProviderPreset] = &[
         kind: ProviderKind::OpenAiChat,
         base_url: "https://api.openai.com/v1",
         api_key_env: Some("OPENAI_API_KEY"),
-        default_model: "gpt-5",
-        models: &["gpt-5", "gpt-5-mini", "gpt-4.1", "o3", "o4-mini"],
+        default_model: "gpt-6.3-astra",
+        models: &[
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ],
+        context_window: Some(1_050_000),
     },
     ProviderPreset {
         id: "gemini",
@@ -36,9 +44,10 @@ pub const PRESETS: &[ProviderPreset] = &[
         kind: ProviderKind::Gemini,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         api_key_env: Some("GEMINI_API_KEY"),
-        default_model: "gemini-2.5-pro",
+        default_model: "gemini-4-neon",
         // Use the adapter's full catalog, including pricing and limits.
         models: &[],
+        context_window: Some(1_048_576),
     },
     ProviderPreset {
         id: "anthropic",
@@ -48,6 +57,7 @@ pub const PRESETS: &[ProviderPreset] = &[
         api_key_env: Some("ANTHROPIC_API_KEY"),
         default_model: "claude-opus-5-5",
         models: &[],
+        context_window: None,
     },
 ];
 
@@ -76,4 +86,19 @@ pub fn is_local(raw: &str) -> bool {
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_presets_point_at_current_models() {
+        let deepseek = preset("deepseek").unwrap();
+        assert_eq!(deepseek.default_model, "deepseek-flash");
+        assert!(deepseek.models.contains(&"deepseek-flash"));
+        assert!(!deepseek.models.contains(&"deepseek-chat"));
+        assert_eq!(preset("openai").unwrap().default_model, "gpt-6.3-astra");
+        assert_eq!(preset("gemini").unwrap().default_model, "gemini-4-neon");
+    }
 }

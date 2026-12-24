@@ -6,7 +6,10 @@ use ris_core::config::{
     ProviderConfigUpdate, ProviderKind, RuntimeConfig, persist_connection, set_user_default,
     user_config_path,
 };
-use ris_wire::{provider_alias, split_model_ref};
+use ris_core::provider::{
+    GeminiConfig, GeminiProvider, ModelProvider, OpenAiChatConfig, OpenAiChatProvider,
+};
+use ris_wire::{ModelInfo, provider_alias, split_model_ref};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
@@ -40,6 +43,239 @@ fn validate_provider_id(id: &str) -> Result<String, String> {
         return Err("cannot overwrite built-in `mock` provider via login".into());
     }
     Ok(id)
+}
+
+fn supports_live_models(id: &str) -> bool {
+    matches!(id, "deepseek" | "openai" | "gemini")
+}
+
+/// Fetch the provider's live model catalog from a blocking context. The TUI
+/// connection wizard runs in `spawn_blocking` while CLI login may run on a
+/// Tokio worker, so isolate the short-lived runtime in its own thread.
+fn discover_models(
+    id: &str,
+    kind: ProviderKind,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<ModelInfo>, String> {
+    if !matches!(kind, ProviderKind::OpenAiChat | ProviderKind::Gemini) {
+        return Ok(Vec::new());
+    }
+    let id = id.to_string();
+    let base_url = base_url.to_string();
+    let key = api_key.map(str::to_string);
+    let joined = std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> Result<Vec<ModelInfo>, String> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("model discovery runtime: {e}"))?;
+                rt.block_on(async move {
+                    let fetch = async {
+                        match kind {
+                            ProviderKind::OpenAiChat => {
+                                let cfg = OpenAiChatConfig::new(&base_url, key.clone(), Vec::new());
+                                let provider = OpenAiChatProvider::new(id, cfg);
+                                provider.fetch_models().await
+                            }
+                            ProviderKind::Gemini => {
+                                let key = key.ok_or_else(|| {
+                                    ris_core::provider::ProviderError::Other(
+                                        "API key required".into(),
+                                    )
+                                })?;
+                                let mut cfg = GeminiConfig::new(key);
+                                cfg.base_url = base_url;
+                                let provider = GeminiProvider::new(id, cfg);
+                                provider.fetch_models().await
+                            }
+                            _ => Ok(Vec::new()),
+                        }
+                    };
+                    match tokio::time::timeout(std::time::Duration::from_secs(5), fetch).await {
+                        Ok(result) => result.map_err(|e| e.to_string()),
+                        Err(_) => Err("timed out".into()),
+                    }
+                })
+            })
+            .join()
+    });
+    match joined {
+        Ok(result) => result,
+        Err(_) => Err("model discovery failed".into()),
+    }
+}
+
+fn normalize_model_input(provider: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix(&format!("{provider}/"))
+        .unwrap_or(trimmed)
+        .trim()
+        .to_string()
+}
+
+fn model_menu(id: &str, models: &[ModelInfo], preferred: &str) -> String {
+    let mut menu = format!("Available models for {id}\n");
+    let shown = models.len().min(12);
+    for (i, m) in models.iter().take(shown).enumerate() {
+        let ctx = if m.context_window >= 1_000_000 {
+            format!("{}M", m.context_window / 1_000_000)
+        } else {
+            format!("{}k", m.context_window / 1000)
+        };
+        let display = m
+            .display_name
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(|d| format!("  {d}"))
+            .unwrap_or_default();
+        menu.push_str(&format!("  [{}] {}{}  {} ctx\n", i + 1, m.id, display, ctx));
+    }
+    if models.len() > shown {
+        menu.push_str(&format!(
+            "  … and {} more (type a model ID)\n",
+            models.len() - shown
+        ));
+    }
+    if preferred.is_empty() {
+        menu.push_str("Model name or ID");
+    } else {
+        menu.push_str(&format!(
+            "Model [Enter for {preferred}, number, name or ID]"
+        ));
+    }
+    menu
+}
+
+fn select_live_model(
+    provider: &str,
+    models: &[ModelInfo],
+    answer: &str,
+    preferred: &str,
+) -> Result<String, String> {
+    let raw = normalize_model_input(provider, answer);
+    if raw.is_empty() {
+        if !preferred.is_empty() {
+            return Ok(preferred.to_string());
+        }
+        return Err("empty model ID".into());
+    }
+    if let Ok(index) = raw.parse::<usize>()
+        && (1..=models.len()).contains(&index)
+    {
+        return Ok(models[index - 1].id.clone());
+    }
+    if let Some(m) = models.iter().find(|m| m.id == raw) {
+        return Ok(m.id.clone());
+    }
+    if let Some(m) = models.iter().find(|m| {
+        m.display_name
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&raw))
+    }) {
+        return Ok(m.id.clone());
+    }
+    if let Some(m) = models.iter().find(|m| m.id.eq_ignore_ascii_case(&raw)) {
+        return Ok(m.id.clone());
+    }
+    Ok(raw)
+}
+
+fn prompt_manual_model(
+    provider: &str,
+    default: &str,
+    note: Option<&str>,
+    ask: &mut ris_tui::Prompt<'_>,
+) -> Result<String, String> {
+    let mut label = String::new();
+    if let Some(note) = note {
+        label.push_str(&format!("Could not fetch models ({note})\n"));
+    }
+    if default.is_empty() {
+        label.push_str("Model name or ID");
+    } else {
+        label.push_str(&format!("Model name or ID [{default}]"));
+    }
+    let ans = ask(&label, false)?;
+    let model = normalize_model_input(provider, &ans);
+    if model.is_empty() {
+        if default.is_empty() {
+            return Err("empty model ID".into());
+        }
+        return Ok(default.to_string());
+    }
+    Ok(model)
+}
+
+struct KeyPrompt<'a> {
+    api_key_stdin: bool,
+    cli_api_key: Option<&'a str>,
+    tty: bool,
+    local: bool,
+    can_keep: bool,
+    id: &'a str,
+    base_url: &'a str,
+}
+
+fn acquire_api_key(
+    prompt: KeyPrompt<'_>,
+    ask: &mut ris_tui::Prompt<'_>,
+) -> Result<Option<String>, String> {
+    if prompt.api_key_stdin {
+        Ok(Some(ask("", true)?))
+    } else if let Some(key) = prompt.cli_api_key {
+        Ok(Some(key.to_string()))
+    } else if prompt.tty && !prompt.local {
+        let label = if prompt.can_keep {
+            "API key (Enter keeps current credentials)"
+        } else {
+            "API key"
+        };
+        let k = ask(
+            &format!("{} · {}\n{label}", prompt.id, prompt.base_url),
+            true,
+        )?;
+        Ok((!k.is_empty()).then_some(k))
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_api_key(
+    key: Option<String>,
+    local: bool,
+    can_keep: bool,
+) -> Result<Option<String>, String> {
+    let trimmed = key.map(|k| k.trim().to_string());
+    if trimmed.as_deref() == Some("") || (!local && trimmed.is_none() && !can_keep) {
+        return Err(
+            "missing API key; use --api-key-stdin or configure the provider environment variable"
+                .into(),
+        );
+    }
+    Ok(trimmed.filter(|k| !k.is_empty()))
+}
+
+fn resolve_effort(
+    cli: &Cli,
+    id: &str,
+    tty: bool,
+    ask: &mut ris_tui::Prompt<'_>,
+) -> Result<Option<String>, String> {
+    match cli.effort.as_deref().map(str::trim) {
+        Some(e) if !e.is_empty() => Ok(Some(e.to_ascii_lowercase())),
+        _ if tty && ris_core::catalog::preset(id).is_none() => {
+            let ans = ask(
+                "Thinking effort (low/medium/high/xhigh/max/off, Enter for default)",
+                false,
+            )?;
+            let trimmed = ans.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase()))
+        }
+        _ => Ok(None),
+    }
 }
 
 pub(crate) fn login(cli: &Cli, args: LoginArgs, onboard: bool) -> Result<(String, String), String> {
@@ -139,57 +375,112 @@ pub(crate) fn wizard(
         None => return Err("custom providers require --base-url and --model".into()),
     };
     endpoint(&base_url)?;
-    let model = match cli
-        .model
-        .clone()
-        .or_else(|| existing.map(|p| p.default_model.clone()))
-    {
-        Some(raw) => raw
-            .strip_prefix(&format!("{id}/"))
-            .unwrap_or(&raw)
-            .to_string(),
-        None if tty => ask("Model ID", false)?,
-        None => return Err("custom providers require --model".into()),
-    };
-    if model.trim().is_empty() {
-        return Err("empty model ID".into());
-    }
-    let effort = match cli.effort.as_deref().map(str::trim) {
-        Some(e) if !e.is_empty() => Some(e.to_ascii_lowercase()),
-        _ if tty && ris_core::catalog::preset(&id).is_none() => {
-            let ans = ask(
-                "Thinking effort (low/medium/high/xhigh/max/off, Enter for default)",
-                false,
-            )?;
-            let trimmed = ans.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
-        }
-        _ => None,
-    };
     let local = kind == ProviderKind::OpenAiChat && is_local(&base_url);
     let changed = existing.is_none_or(|p| p.base_url != base_url || p.kind != kind);
     let can_keep = !changed && existing.is_some_and(|p| p.available());
-    let key = if args.api_key_stdin {
-        Some(ask("", true)?)
-    } else if cli.api_key.is_some() {
-        cli.api_key.clone()
-    } else if tty && !local {
-        let label = if can_keep {
-            "API key (Enter keeps current credentials)"
+    let existing_default = existing
+        .map(|p| p.default_model.clone())
+        .unwrap_or_default();
+    let preset_default = ris_core::catalog::preset(&id)
+        .map(|p| p.default_model.to_string())
+        .unwrap_or_default();
+
+    // Built-in DeepSeek, OpenAI and Gemini providers expose a live model
+    // catalog; fetch it during interactive login so stale defaults cannot be
+    // saved. Other providers keep manual model name/ID entry.
+    let live =
+        tty && cli.model.is_none() && supports_live_models(&id) && kind != ProviderKind::Mock;
+    let (model, effort, key) = if live {
+        let key = validate_api_key(
+            acquire_api_key(
+                KeyPrompt {
+                    api_key_stdin: args.api_key_stdin,
+                    cli_api_key: cli.api_key.as_deref(),
+                    tty,
+                    local,
+                    can_keep,
+                    id: &id,
+                    base_url: &base_url,
+                },
+                ask,
+            )?,
+            local,
+            can_keep,
+        )?;
+        let effective_key = key
+            .clone()
+            .or_else(|| existing.and_then(|p| p.api_key.clone()))
+            .or_else(|| cli.api_key.clone());
+        let fallback = if existing_default.is_empty() {
+            preset_default.as_str()
         } else {
-            "API key"
+            existing_default.as_str()
         };
-        let k = ask(&format!("{id} · {base_url}\n{label}"), true)?;
-        (!k.is_empty()).then_some(k)
+        let model = match discover_models(&id, kind, &base_url, effective_key.as_deref()) {
+            Ok(models) if !models.is_empty() => {
+                let preferred = if !existing_default.is_empty()
+                    && models.iter().any(|m| m.id == existing_default)
+                {
+                    existing_default.clone()
+                } else if !preset_default.is_empty()
+                    && models.iter().any(|m| m.id == preset_default)
+                {
+                    preset_default.clone()
+                } else {
+                    models[0].id.clone()
+                };
+                let menu = model_menu(&id, &models, &preferred);
+                let ans = ask(&menu, false)?;
+                select_live_model(&id, &models, &ans, &preferred)?
+            }
+            Ok(_) => prompt_manual_model(&id, fallback, None, ask)?,
+            Err(err) => prompt_manual_model(&id, fallback, Some(&err), ask)?,
+        };
+        let effort = resolve_effort(cli, &id, tty, ask)?;
+        (model, effort, key)
     } else {
-        None
+        let model = if let Some(raw) = cli.model.clone() {
+            let model = normalize_model_input(&id, &raw);
+            if model.is_empty() {
+                return Err("empty model ID".into());
+            }
+            model
+        } else if !tty {
+            if !existing_default.is_empty() {
+                existing_default.clone()
+            } else {
+                return Err("custom providers require --model".into());
+            }
+        } else {
+            let default = if existing_default.is_empty() {
+                preset_default.as_str()
+            } else {
+                existing_default.as_str()
+            };
+            prompt_manual_model(&id, default, None, ask)?
+        };
+        let effort = resolve_effort(cli, &id, tty, ask)?;
+        let key = validate_api_key(
+            acquire_api_key(
+                KeyPrompt {
+                    api_key_stdin: args.api_key_stdin,
+                    cli_api_key: cli.api_key.as_deref(),
+                    tty,
+                    local,
+                    can_keep,
+                    id: &id,
+                    base_url: &base_url,
+                },
+                ask,
+            )?,
+            local,
+            can_keep,
+        )?;
+        (model, effort, key)
     };
-    let key = key.as_deref().map(str::trim);
-    if key == Some("") || (!local && key.is_none() && !can_keep) {
-        return Err(
-            "missing API key; use --api-key-stdin or configure the provider environment variable"
-                .into(),
-        );
+    let model = model.trim().to_string();
+    if model.is_empty() {
+        return Err("empty model ID".into());
     }
 
     let edit = changed || effort.is_some() || existing.is_some_and(|p| p.default_model != model);
@@ -206,13 +497,13 @@ pub(crate) fn wizard(
     let set_default = persist_connection(
         &user_config_path(cli.config.as_deref().map(Path::new)),
         &update,
-        key,
+        key.as_deref(),
         edit,
         !args.no_default,
     )
     .map_err(|e| e.to_string())?;
     writeln!(out, "Saved provider `{id}`:\n  format:   {}", kind.as_str()).ok();
-    if let Some(k) = key {
+    if let Some(k) = key.as_deref() {
         writeln!(out, "  api_key:  {} (auth.json)", mask_secret(k)).ok();
         if let Some(p) = existing
             && p.api_key_source.starts_with("env:")
@@ -440,4 +731,105 @@ fn prompt_line(
         return Err("input cancelled".into());
     }
     Ok(buf.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str, name: Option<&str>) -> ModelInfo {
+        let mut info = ModelInfo::simple(id, 1_000_000);
+        info.display_name = name.map(str::to_string);
+        info
+    }
+
+    #[test]
+    fn live_model_selection_accepts_number_name_and_id() {
+        let models = vec![
+            model("deepseek-flash", Some("DeepSeek-V4.1-Flash")),
+            model("deepseek-v4-pro", Some("DeepSeek-V4-Pro")),
+        ];
+        assert_eq!(
+            select_live_model("deepseek", &models, "", "deepseek-flash").unwrap(),
+            "deepseek-flash"
+        );
+        assert_eq!(
+            select_live_model("deepseek", &models, "2", "deepseek-flash").unwrap(),
+            "deepseek-v4-pro"
+        );
+        assert_eq!(
+            select_live_model("deepseek", &models, "DeepSeek-V4-Pro", "deepseek-flash").unwrap(),
+            "deepseek-v4-pro"
+        );
+        assert_eq!(
+            select_live_model(
+                "deepseek",
+                &models,
+                "deepseek/deepseek-flash",
+                "deepseek-v4-pro"
+            )
+            .unwrap(),
+            "deepseek-flash"
+        );
+        assert_eq!(
+            select_live_model("deepseek", &models, "deepseek-next", "deepseek-flash").unwrap(),
+            "deepseek-next"
+        );
+        let menu = model_menu("deepseek", &models, "deepseek-flash");
+        assert!(menu.contains("deepseek-flash"), "{menu}");
+        assert!(menu.contains("DeepSeek-V4-Pro"), "{menu}");
+        assert!(menu.contains("Enter for deepseek-flash"), "{menu}");
+    }
+
+    #[test]
+    fn interactive_login_prompts_manual_model_for_remaining_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let cli = Cli {
+            config: Some(config.display().to_string()),
+            ..Default::default()
+        };
+        let args = LoginArgs {
+            target: Some("anthropic".into()),
+            ..Default::default()
+        };
+        let mut labels = Vec::new();
+        let mut answers = vec!["claude-sonnet-5-5", "sk-ant-test"];
+        let (id, model) = wizard(
+            &cli,
+            args,
+            false,
+            true,
+            &mut |label, _secret| {
+                labels.push(label.to_string());
+                Ok(answers.remove(0).to_string())
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(id, "anthropic");
+        assert_eq!(model, "claude-sonnet-5-5");
+        assert!(
+            labels[0].contains("Model name or ID [claude-opus-5-5]"),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().any(|label| label.contains("API key")),
+            "{labels:?}"
+        );
+        let saved = RuntimeConfig::load_user(Some(&config)).unwrap();
+        assert_eq!(
+            saved.providers["anthropic"].default_model,
+            "claude-sonnet-5-5"
+        );
+    }
+
+    #[test]
+    fn live_discovery_is_limited_to_builtin_api_providers() {
+        assert!(supports_live_models("deepseek"));
+        assert!(supports_live_models("openai"));
+        assert!(supports_live_models("gemini"));
+        assert!(!supports_live_models("anthropic"));
+        assert!(!supports_live_models("company"));
+    }
 }

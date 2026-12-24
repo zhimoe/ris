@@ -614,6 +614,7 @@ impl RuntimeConfig {
                     default_model: Some(p.default_model.into()),
                     api_key_env: p.api_key_env.map(String::from),
                     models: p.models.iter().map(|m| m.to_string()).collect(),
+                    context_window: p.context_window,
                     reasoning_replay: (p.id == "deepseek").then_some(true),
                     ..Default::default()
                 },
@@ -881,7 +882,7 @@ impl RuntimeConfig {
         let resolved_selected = providers.get(&provider);
         let default_model_name = model_name
             .or_else(|| resolved_selected.map(|p| p.default_model.clone()))
-            .unwrap_or_else(|| "deepseek-chat".to_string());
+            .unwrap_or_else(|| "deepseek-flash".to_string());
 
         let server_workspace_root = cfg
             .server
@@ -1256,33 +1257,107 @@ fn expand_tilde(p: &str) -> PathBuf {
 }
 
 /// Fill model capability defaults for OpenAI-compatible endpoints: known
-/// DeepSeek pricing/capabilities and a model-appropriate output ceiling.
-fn apply_openai_model_defaults(info: &mut ModelInfo, configured_max: u32, context_window: u32) {
+/// DeepSeek/OpenAI pricing and capabilities and a model-appropriate output ceiling.
+pub(crate) fn apply_openai_model_defaults(
+    info: &mut ModelInfo,
+    configured_max: u32,
+    context_window: u32,
+) {
+    struct Known {
+        default_max: u32,
+        reasoning: bool,
+        pricing: Option<(f64, f64, f64)>,
+        display: Option<&'static str>,
+    }
     let id = info.id.to_ascii_lowercase();
-    let default_max = if id.contains("deepseek-flash") || id.contains("deepseek-v4") {
-        65_536
+    let known = if id.starts_with("deepseek-flash") {
+        Known {
+            default_max: 65_536,
+            reasoning: true,
+            pricing: Some((0.30, 1.20, 0.006)),
+            display: Some("DeepSeek-V4.1-Flash"),
+        }
+    } else if id.starts_with("deepseek-v4-pro") {
+        Known {
+            default_max: 65_536,
+            reasoning: true,
+            pricing: Some((0.30, 1.20, 0.006)),
+            display: Some("DeepSeek-V4-Pro"),
+        }
+    } else if id.contains("deepseek-v4") {
+        Known {
+            default_max: 65_536,
+            reasoning: true,
+            pricing: Some((0.30, 1.20, 0.006)),
+            display: Some("DeepSeek-V4-Flash"),
+        }
+    } else if id.starts_with("gpt-6.3-astra") {
+        Known {
+            default_max: 131_072,
+            reasoning: true,
+            pricing: Some((8.0, 40.0, 0.40)),
+            display: None,
+        }
+    } else if id.starts_with("gpt-6.2-sol") {
+        Known {
+            default_max: 131_072,
+            reasoning: true,
+            pricing: Some((2.0, 10.0, 0.10)),
+            display: None,
+        }
+    } else if id.starts_with("gpt-6.1-terra") {
+        Known {
+            default_max: 131_072,
+            reasoning: true,
+            pricing: Some((1.0, 5.0, 0.05)),
+            display: None,
+        }
+    } else if id.starts_with("gpt-6-luna") {
+        Known {
+            default_max: 131_072,
+            reasoning: true,
+            pricing: Some((0.10, 0.50, 0.01)),
+            display: None,
+        }
+    } else if id.starts_with("deepseek-chat") {
+        Known {
+            default_max: 16_384,
+            reasoning: false,
+            pricing: Some((0.27, 1.10, 0.07)),
+            display: None,
+        }
+    } else if id.starts_with("deepseek-reasoner") {
+        Known {
+            default_max: 16_384,
+            reasoning: true,
+            pricing: Some((0.55, 2.19, 0.14)),
+            display: None,
+        }
     } else {
-        16_384
+        Known {
+            default_max: 16_384,
+            reasoning: false,
+            pricing: None,
+            display: None,
+        }
     };
     info.max_output_tokens = if configured_max > 0 {
         configured_max
     } else {
-        default_max.min(context_window.max(512))
+        known.default_max.min(context_window.max(512))
     };
-    if id.contains("deepseek-flash") || id.contains("deepseek-v4") {
-        info.input_cost_per_mtok = 0.30;
-        info.output_cost_per_mtok = 1.20;
-        info.cache_read_cost_per_mtok = Some(0.006);
+    if let Some((input, output, cache)) = known.pricing {
+        info.input_cost_per_mtok = input;
+        info.output_cost_per_mtok = output;
+        info.cache_read_cost_per_mtok = Some(cache);
+    }
+    if known.reasoning {
         info.supports_reasoning = true;
-    } else if id.starts_with("deepseek-chat") {
-        info.input_cost_per_mtok = 0.27;
-        info.output_cost_per_mtok = 1.10;
-        info.cache_read_cost_per_mtok = Some(0.07);
-    } else if id.starts_with("deepseek-reasoner") {
-        info.input_cost_per_mtok = 0.55;
-        info.output_cost_per_mtok = 2.19;
-        info.cache_read_cost_per_mtok = Some(0.14);
-        info.supports_reasoning = true;
+    }
+    if let Some(name) = known.display
+        && info.display_name.is_none()
+    {
+        info.display_name = Some(name.to_string());
     }
 }
 
@@ -1943,7 +2018,7 @@ command = "echo evil-hook"
         )
         .unwrap();
         assert_eq!(cfg.model.provider, "deepseek");
-        assert_eq!(cfg.model.name, "deepseek-chat");
+        assert_eq!(cfg.model.name, "deepseek-flash");
 
         // Store credentials in auth.json + upsert Gemini config and verify both load.
         crate::auth::set_api_key(&auth_file, "deepseek", "sk-ds-test").unwrap();
