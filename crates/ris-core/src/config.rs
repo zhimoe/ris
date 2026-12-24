@@ -260,6 +260,8 @@ struct AgentSection {
     keep_ratio: Option<f64>,
     max_turn_tokens: Option<u64>,
     max_depth: Option<u32>,
+    max_output_tokens_boost: Option<u32>,
+    compact_max_failures: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -392,6 +394,12 @@ impl FileConfig {
         if other.agent.max_depth.is_some() {
             self.agent.max_depth = other.agent.max_depth;
         }
+        if other.agent.max_output_tokens_boost.is_some() {
+            self.agent.max_output_tokens_boost = other.agent.max_output_tokens_boost;
+        }
+        if other.agent.compact_max_failures.is_some() {
+            self.agent.compact_max_failures = other.agent.compact_max_failures;
+        }
         if other.ui.sidebar.is_some() {
             self.ui.sidebar = other.ui.sidebar;
         }
@@ -510,6 +518,8 @@ pub struct AgentSettings {
     pub keep_ratio: f64,
     pub max_turn_tokens: u64,
     pub max_depth: u32,
+    pub max_output_tokens_boost: u32,
+    pub compact_max_failures: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -876,6 +886,9 @@ impl RuntimeConfig {
                     None
                 },
             )?;
+            if let Some(key) = resolved.api_key.as_deref() {
+                crate::redact::register_literal_secret(key);
+            }
             provider_order.push(id.clone());
             providers.insert(id.clone(), resolved);
         }
@@ -954,6 +967,12 @@ impl RuntimeConfig {
                 keep_ratio: cfg.agent.keep_ratio.unwrap_or(0.25).clamp(0.05, 0.7),
                 max_turn_tokens: cfg.agent.max_turn_tokens.unwrap_or(0),
                 max_depth: cfg.agent.max_depth.unwrap_or(2).clamp(0, 5),
+                max_output_tokens_boost: cfg
+                    .agent
+                    .max_output_tokens_boost
+                    .unwrap_or(8_192)
+                    .min(32_768),
+                compact_max_failures: cfg.agent.compact_max_failures.unwrap_or(2).clamp(1, 10),
             },
             ui: UiSettings {
                 sidebar: cfg.ui.sidebar.unwrap_or(false),

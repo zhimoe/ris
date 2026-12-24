@@ -246,6 +246,96 @@ impl RisClient {
         .await
     }
 
+    pub async fn set_effort(
+        &self,
+        id: &SessionId,
+        effort: Option<&str>,
+    ) -> Result<Option<String>, ClientError> {
+        let v: serde_json::Value = self
+            .send_json(
+                Method::POST,
+                &format!("/v1/sessions/{id}/effort"),
+                &SetEffortRequest {
+                    effort: effort.map(str::to_string),
+                },
+            )
+            .await?;
+        Ok(v.get("effort").and_then(|e| e.as_str()).map(str::to_string))
+    }
+
+    pub async fn rename_session(&self, id: &SessionId, title: &str) -> Result<(), ClientError> {
+        self.send_unit(
+            Method::POST,
+            &format!("/v1/sessions/{id}/rename"),
+            Some(&RenameSessionRequest {
+                title: title.to_string(),
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_changes(
+        &self,
+        id: &SessionId,
+    ) -> Result<Vec<FileChangeSummary>, ClientError> {
+        let v: serde_json::Value = self.get_json(&format!("/v1/sessions/{id}/changes")).await?;
+        let changes = v
+            .get("changes")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(changes).map_err(|e| ClientError::Decode(e.to_string()))
+    }
+
+    pub async fn rewind_preview(
+        &self,
+        id: &SessionId,
+        entry_id: &EntryId,
+    ) -> Result<RewindPreviewResponse, ClientError> {
+        self.send_json(
+            Method::POST,
+            &format!("/v1/sessions/{id}/rewind/preview"),
+            &serde_json::json!({"entry_id": entry_id}),
+        )
+        .await
+    }
+
+    pub async fn start_goal(
+        &self,
+        id: &SessionId,
+        spec: &GoalSpec,
+    ) -> Result<GoalState, ClientError> {
+        self.send_json(Method::POST, &format!("/v1/sessions/{id}/goal"), spec)
+            .await
+    }
+
+    pub async fn goal_status(&self, id: &SessionId) -> Result<Option<GoalState>, ClientError> {
+        let v: serde_json::Value = self.get_json(&format!("/v1/sessions/{id}/goal")).await?;
+        match v.get("goal") {
+            Some(g) if !g.is_null() => serde_json::from_value(g.clone())
+                .map(Some)
+                .map_err(|e| ClientError::Decode(e.to_string())),
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn stop_goal(&self, id: &SessionId) -> Result<Option<GoalState>, ClientError> {
+        let resp = self
+            .builder(Method::DELETE, &format!("/v1/sessions/{id}/goal"))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let text = Self::check(resp).await?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| ClientError::Decode(e.to_string()))?;
+        match v.get("goal") {
+            Some(g) if !g.is_null() => serde_json::from_value(g.clone())
+                .map(Some)
+                .map_err(|e| ClientError::Decode(e.to_string())),
+            _ => Ok(None),
+        }
+    }
+
     pub async fn compact(&self, id: &SessionId) -> Result<(), ClientError> {
         self.send_unit::<()>(Method::POST, &format!("/v1/sessions/{id}/compact"), None)
             .await

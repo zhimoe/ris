@@ -41,6 +41,46 @@ pub trait TuiHost: Send + Sync {
     ) -> Result<(), String>;
     async fn set_mode(&self, id: &SessionId, mode: PermissionMode) -> Result<(), String>;
     async fn set_model(&self, id: &SessionId, provider: &str, model: &str) -> Result<(), String>;
+    async fn set_effort(
+        &self,
+        _id: &SessionId,
+        _effort: Option<String>,
+    ) -> Result<Option<String>, String> {
+        Err("Per-session effort is not supported by this host.".into())
+    }
+    async fn rename_session(&self, _id: &SessionId, _title: &str) -> Result<(), String> {
+        Err("Session rename is not supported by this host.".into())
+    }
+    async fn session_changes(&self, _id: &SessionId) -> Result<Vec<FileChangeSummary>, String> {
+        Err("Session changes are not supported by this host.".into())
+    }
+    async fn rewind_preview(
+        &self,
+        _id: &SessionId,
+        _entry_id: &EntryId,
+    ) -> Result<RewindPreviewResponse, String> {
+        Err("Rewind preview is not supported by this host.".into())
+    }
+    async fn start_goal(&self, _id: &SessionId, _spec: GoalSpec) -> Result<GoalState, String> {
+        Err("/goal is not supported by this host.".into())
+    }
+    async fn goal_status(&self, _id: &SessionId) -> Result<Option<GoalState>, String> {
+        Ok(None)
+    }
+    async fn stop_goal(&self, _id: &SessionId) -> Result<Option<GoalState>, String> {
+        Ok(None)
+    }
+    async fn run_shell_escape(&self, _id: &SessionId, _command: &str) -> Result<String, String> {
+        Err("Local `!cmd` shell escape is only available in local sessions.".into())
+    }
+    async fn inspect_info(
+        &self,
+        _id: &SessionId,
+        topic: &str,
+        _arg: &str,
+    ) -> Result<(String, Vec<String>), String> {
+        Err(format!("`/{topic}` is not supported by this host."))
+    }
     async fn compact(&self, id: &SessionId) -> Result<(), String>;
     async fn rewind(&self, id: &SessionId, entry_id: &EntryId) -> Result<SessionSnapshot, String>;
     async fn fork(&self, id: &SessionId) -> Result<SessionSnapshot, String>;
@@ -89,6 +129,40 @@ pub enum TuiAction {
         provider: String,
         model: String,
     },
+    SetEffort {
+        session_id: SessionId,
+        effort: Option<String>,
+    },
+    RenameSession {
+        session_id: SessionId,
+        title: String,
+    },
+    SessionChanges {
+        session_id: SessionId,
+    },
+    RewindPreview {
+        session_id: SessionId,
+        entry_id: EntryId,
+    },
+    StartGoal {
+        session_id: SessionId,
+        spec: GoalSpec,
+    },
+    GoalStatus {
+        session_id: SessionId,
+    },
+    StopGoal {
+        session_id: SessionId,
+    },
+    ShellEscape {
+        session_id: SessionId,
+        command: String,
+    },
+    InspectInfo {
+        session_id: SessionId,
+        topic: String,
+        arg: String,
+    },
     Compact {
         session_id: SessionId,
     },
@@ -126,6 +200,11 @@ pub enum ActionResult {
     },
     Sessions(Result<Vec<SessionSummary>, String>),
     Models(Result<ModelsResponse, String>),
+    InfoModal {
+        title: String,
+        lines: Vec<String>,
+    },
+    GoalState(Result<Option<GoalState>, String>),
     /// A unit result; the optional label is used in error toasts.
     Unit(Option<String>, Result<(), String>),
 }

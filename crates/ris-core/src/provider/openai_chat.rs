@@ -552,9 +552,10 @@ pub fn build_body(cfg: &OpenAiChatConfig, req: &ModelRequest) -> Value {
     body.insert(max_key.into(), json!(req.max_output_tokens.max(1)));
     // Reasoning controls: DeepSeek hybrid models use thinking + reasoning_effort;
     // OpenAI reasoning models use reasoning_effort; other models get neither.
-    let effort_raw = cfg
+    let effort_raw = req
         .effort
         .as_deref()
+        .or(cfg.effort.as_deref())
         .map(str::trim)
         .filter(|e| !e.is_empty());
     let effort_off = effort_raw
@@ -915,6 +916,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_output_tokens: 100,
+            effort: None,
         };
         let body = build_body(&cfg, &req);
         let msgs = body["messages"].as_array().unwrap();
@@ -1046,6 +1048,7 @@ mod tests {
             messages: vec![Message::user("hi")],
             tools: vec![],
             max_output_tokens: 1024,
+            effort: None,
         }
     }
 

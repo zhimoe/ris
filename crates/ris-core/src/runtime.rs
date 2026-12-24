@@ -338,6 +338,7 @@ pub struct RuntimeInner {
     pub store: DynStore,
     pub mcp: Arc<McpManager>,
     pub audit: Arc<crate::audit::AuditLog>,
+    pub goals: Arc<crate::goal::GoalManager>,
     pub startup_warnings: Vec<String>,
     pub host: HostOptions,
 }
@@ -704,6 +705,7 @@ impl AgentRuntime {
             store,
             mcp,
             audit,
+            goals: Arc::new(crate::goal::GoalManager::new()),
             config,
             startup_warnings,
             host,
@@ -881,6 +883,12 @@ impl AgentRuntime {
         self.inner.providers.resolve_model(&provider, &model)?;
         let mode = req.mode.unwrap_or(self.inner.config.permissions.mode);
         let now = now_ms();
+        let default_effort = self
+            .inner
+            .config
+            .providers
+            .get(&provider)
+            .and_then(|p| p.effort.clone());
         let meta = SessionMeta {
             id: SessionId::new(),
             title: req.title.unwrap_or_default(),
@@ -890,6 +898,7 @@ impl AgentRuntime {
             parent: None,
             provider,
             model,
+            effort: default_effort,
             mode,
             leaf: None,
             leaf_authoritative: true,
@@ -1255,6 +1264,205 @@ impl AgentRuntime {
             .await?
             .set_model(provider.to_string(), model.to_string())
             .await
+    }
+
+    /// Rename a session's title and emit `EventPayload::TitleChanged`.
+    pub async fn rename_session(
+        &self,
+        id: &SessionId,
+        title: &str,
+    ) -> Result<String, RuntimeError> {
+        let trimmed = title.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(RuntimeError::InvalidInput("title must not be empty".into()));
+        }
+        let handle = self.load_session(id).await?;
+        handle
+            .shared
+            .update_meta(|m| m.title = trimmed.clone())
+            .await?;
+        handle.shared.emit(
+            None,
+            EventPayload::TitleChanged {
+                title: trimmed.clone(),
+            },
+        );
+        Ok(trimmed)
+    }
+
+    /// Set per-session reasoning effort (`low`, `medium`, `high`, `max`, `off`, or `None` for provider default).
+    pub async fn set_effort(
+        &self,
+        id: &SessionId,
+        effort: Option<String>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let normalized = match effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(raw) => {
+                let lower = raw.to_ascii_lowercase();
+                if matches!(lower.as_str(), "default" | "auto" | "reset") {
+                    None
+                } else if matches!(
+                    lower.as_str(),
+                    "off" | "none" | "low" | "medium" | "high" | "max"
+                ) {
+                    Some(if lower == "none" { "off".into() } else { lower })
+                } else {
+                    return Err(RuntimeError::InvalidInput(format!(
+                        "invalid effort `{raw}`; use one of: low, medium, high, max, off, default"
+                    )));
+                }
+            }
+        };
+        let handle = self.load_session(id).await?;
+        handle
+            .shared
+            .update_meta(|m| m.effort = normalized.clone())
+            .await?;
+        handle.shared.emit(
+            None,
+            EventPayload::EffortChanged {
+                effort: normalized.clone(),
+            },
+        );
+        Ok(normalized)
+    }
+
+    pub(crate) async fn shared_session(
+        &self,
+        id: &SessionId,
+    ) -> Result<Arc<SharedSession>, RuntimeError> {
+        Ok(self.load_session(id).await?.shared.clone())
+    }
+
+    pub(crate) fn inner_goals(&self) -> &Arc<crate::goal::GoalManager> {
+        &self.inner.goals
+    }
+
+    /// Start an autonomous `/goal` verification loop on the session in the background.
+    pub async fn start_goal(
+        self: &Arc<Self>,
+        id: &SessionId,
+        spec: GoalSpec,
+    ) -> Result<GoalState, RuntimeError> {
+        let _ = self.load_session(id).await?;
+        let (initial, cancel) = self.inner.goals.begin(id, &spec)?;
+        let rt = self.clone();
+        let sid = id.clone();
+        let state_out = initial.clone();
+        tokio::spawn(async move {
+            let _ = crate::goal::run_goal_loop(rt, sid, spec, initial, cancel).await;
+        });
+        Ok(state_out)
+    }
+
+    /// Run an autonomous `/goal` verification loop to completion and return its final state.
+    pub async fn run_goal_to_completion(
+        self: &Arc<Self>,
+        id: &SessionId,
+        spec: GoalSpec,
+    ) -> Result<GoalState, RuntimeError> {
+        let _ = self.load_session(id).await?;
+        let (initial, cancel) = self.inner.goals.begin(id, &spec)?;
+        Ok(crate::goal::run_goal_loop(self.clone(), id.clone(), spec, initial, cancel).await)
+    }
+
+    /// Return the active or most recent goal state for a session.
+    pub fn goal_status(&self, id: &SessionId) -> Option<GoalState> {
+        self.inner.goals.status(id)
+    }
+
+    /// Cancel an active goal loop (and any active turn) on a session.
+    pub async fn stop_goal(&self, id: &SessionId) -> Result<Option<GoalState>, RuntimeError> {
+        let stopped = self.inner.goals.stop(id);
+        if stopped.is_some() {
+            let _ = self.cancel(id).await;
+            if let Ok(shared) = self.shared_session(id).await
+                && let Some(ref st) = stopped
+            {
+                shared.emit(None, EventPayload::GoalUpdated { goal: st.clone() });
+            }
+        }
+        Ok(stopped)
+    }
+
+    /// Summarize all file mutations recorded on the session's active branch.
+    pub async fn session_changes(
+        &self,
+        id: &SessionId,
+    ) -> Result<Vec<FileChangeSummary>, RuntimeError> {
+        let snap = self.snapshot(id).await?;
+        struct PathChangeAcc {
+            first_before: Option<String>,
+            last_after: Option<String>,
+            added: u32,
+            removed: u32,
+            edit_count: u32,
+        }
+        let mut by_path: std::collections::BTreeMap<String, PathChangeAcc> =
+            std::collections::BTreeMap::new();
+        for item in &snap.items {
+            if let ItemKind::ToolCall { file_changes, .. } = &item.kind {
+                for fc in file_changes {
+                    let entry = by_path
+                        .entry(fc.path.clone())
+                        .or_insert_with(|| PathChangeAcc {
+                            first_before: fc.before_hash.clone(),
+                            last_after: fc.after_hash.clone(),
+                            added: 0,
+                            removed: 0,
+                            edit_count: 0,
+                        });
+                    entry.last_after = fc.after_hash.clone();
+                    entry.added = entry.added.saturating_add(fc.added);
+                    entry.removed = entry.removed.saturating_add(fc.removed);
+                    entry.edit_count = entry.edit_count.saturating_add(1);
+                }
+            }
+        }
+        Ok(by_path
+            .into_iter()
+            .map(|(path, acc)| {
+                let action = match (acc.first_before.is_some(), acc.last_after.is_some()) {
+                    (false, true) => "created",
+                    (true, false) => "deleted",
+                    (true, true) => "modified",
+                    (false, false) => "unchanged",
+                }
+                .to_string();
+                FileChangeSummary {
+                    path,
+                    action,
+                    added: acc.added,
+                    removed: acc.removed,
+                    edit_count: acc.edit_count,
+                }
+            })
+            .collect())
+    }
+
+    /// Dry-run preview of rewinding a session to `entry_id` without mutating disk or metadata.
+    pub async fn rewind_preview(
+        &self,
+        id: &SessionId,
+        entry_id: EntryId,
+    ) -> Result<RewindPreviewResponse, RuntimeError> {
+        let handle = self.load_session(id).await?;
+        let (entries, meta) = {
+            let st = handle.shared.state.lock().unwrap();
+            (st.entries.clone(), st.meta.clone())
+        };
+        let path = active_path(&entries, meta.leaf.as_ref());
+        let Some(pos) = path.iter().position(|e| e.id == entry_id) else {
+            return Err(RuntimeError::NotFound(format!(
+                "entry `{}` is not on the active branch",
+                entry_id.0
+            )));
+        };
+        let discarded = &path[pos..];
+        let ws = crate::safe_fs::SafeWorkspace::new(&handle.workspace)
+            .map_err(RuntimeError::Internal)?;
+        Ok(crate::rewind::preview_rewind(&ws, &entry_id, discarded))
     }
 
     pub async fn compact(&self, id: &SessionId) -> Result<(), RuntimeError> {

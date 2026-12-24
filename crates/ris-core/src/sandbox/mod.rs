@@ -417,6 +417,46 @@ pub mod seatbelt {
         // Device sinks and file descriptors required by ordinary tools.
         allow.push_str(" (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (subpath \"/dev/fd\")");
         s.push_str(&format!("(allow file-write* {allow})\n"));
+
+        // Protect Git metadata config & hooks even inside the writable workspace
+        // (Seatbelt last-match wins, so these denials override the workspace allow).
+        let mut git_denies: Vec<String> = Vec::new();
+        for ws_root in [workspace.as_path(), raw_ws.as_path()] {
+            let dot_git = ws_root.join(".git");
+            git_denies.push(format!(
+                "(literal \"{}\")",
+                sbpl_escape(&dot_git.join("config"))
+            ));
+            git_denies.push(format!(
+                "(literal \"{}\")",
+                sbpl_escape(&dot_git.join("config.worktree"))
+            ));
+            git_denies.push(format!(
+                "(subpath \"{}\")",
+                sbpl_escape(&dot_git.join("hooks"))
+            ));
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            let home_c = home.canonicalize().unwrap_or_else(|_| home.clone());
+            for h in [home, home_c] {
+                git_denies.push(format!(
+                    "(literal \"{}\")",
+                    sbpl_escape(&h.join(".gitconfig"))
+                ));
+                git_denies.push(format!(
+                    "(subpath \"{}\")",
+                    sbpl_escape(&h.join(".config").join("git"))
+                ));
+            }
+        }
+        git_denies.sort();
+        git_denies.dedup();
+        if !git_denies.is_empty() {
+            s.push_str(&format!("(deny file-write* {})\n", git_denies.join(" ")));
+        }
         s
     }
 
@@ -556,6 +596,15 @@ pub mod linux {
                     prefix.push("--bind".into());
                     prefix.push(c.to_string_lossy().to_string());
                     prefix.push(c.to_string_lossy().to_string());
+                }
+                // Re-bind `.git/config`, `.git/config.worktree`, and `.git/hooks` read-only.
+                for rel in [".git/config", ".git/config.worktree", ".git/hooks"] {
+                    let p = ws.join(rel);
+                    if p.exists() {
+                        prefix.push("--ro-bind".into());
+                        prefix.push(p.to_string_lossy().to_string());
+                        prefix.push(p.to_string_lossy().to_string());
+                    }
                 }
             }
             prefix.push("--".into());

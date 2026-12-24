@@ -1,140 +1,60 @@
 # Ris
 
-**Ris 是一个用 Rust 构建、同时支持 CLI 和 Cloud 的 Agent Runtime。** 它管理会话、模型调用、上下文、工具执行、审批与恢复。宿主选择模型和工具，客户端负责交互与展示。
+**Ris 是一个用 Rust 构建、同时支持本地 CLI 与 Cloud 服务的通用 Agent Runtime。** 终端 TUI、无头脚本与 HTTP/SSE 服务端共享同一套执行内核、工具注册表、权限策略、上下文恢复与持久化存储。
 
-| 场景 | 入口 | 执行位置 |
-|---|---|---|
-| CLI | `ris` 启动交互式 TUI，`ris run` 用于脚本和 CI | 默认在本地进程中运行 |
-| Cloud | `ris serve` 提供 REST、SSE 和 Web UI，可通过 [Rust 客户端](crates/ris-wire/src/client.rs) 或 [TypeScript SDK](sdks/ts/README.md) 接入 | 服务端持有会话，客户端可断开后重新连接 |
+## 核心能力
 
-用 `ris attach` 或 `ris run --remote`，终端也能操作 Cloud 上的会话。应用还可以通过 [RuntimeBuilder](crates/ris-core/tests/builder_and_presets.rs) 在进程内装配自己的 Agent，只开放业务需要的工具。
-
-## 架构分层
-
-工作区按部署边界与重依赖隔离划分为 5 个 crate，依赖方向单向：`ris-wire` 不依赖内部 crate，`ris-tui` 只依赖协议 DTO，`ris-server` 不包含终端 UI 依赖，`ris-cli` 是唯一组合根。方框中的 `deps` 列出直接内部生产依赖；图内仅使用 ASCII 字符，避免非终端环境中中英文字符宽度不一致导致错位。
-
-```text
-L3  COMPOSITION ROOT
-    +----------------------------------------------------------------------------+
-    | ris-cli - binary entry, composition root; depends on all crates below      |
-    +----------------------------------------------------------------------------+
-
-L2  ENTRY POINTS AND TRANSPORTS
-    +------------------------------------+  +------------------------------------+
-    | ris-tui                            |  | ris-server                         |
-    | terminal UI (ratatui / crossterm)  |  | HTTP / SSE / Web UI (axum)         |
-    | deps: wire (DTOs only)             |  | deps: core, wire (DTOs only)       |
-    +------------------------------------+  +------------------------------------+
-
-L1  KERNEL
-    +----------------------------------------------------------------------------+
-    | ris-core - runtime, actor, turn, tools, policy, context, audit,            |
-    |            provider, store, sandbox, mcp, skills, schema                   |
-    | deps: wire (DTOs only)                                                     |
-    +----------------------------------------------------------------------------+
-
-L0  WIRE PROTOCOL AND CLIENT SDK
-    +----------------------------------------------------------------------------+
-    | ris-wire - HTTP/SSE wire DTOs + optional `client` feature (RisClient SDK)  |
-    | deps: none                                                                 |
-    +----------------------------------------------------------------------------+
-```
+- **一核多端**：交互式 TUI（`ris`）、无头脚本（`ris -p` / `ris run`）、HTTP/SSE 与 Web UI（`ris serve`）、远程终端接入（`ris attach` / `ris run --remote`）、进程内嵌入（`RuntimeBuilder`）以及 Rust / TypeScript 客户端 SDK。
+- **面向长程编码与自动化**：`/goal` 自主验证闭环与抗压缩 Goal Ledger、三级渐进式 413 溢出恢复（L1 工具输出裁剪 → L2 压缩 → L3 折半预算压缩）、截断工具参数自愈与 `max_output_tokens_boost` 回退、语义死循环保护、以及 `FileStateCache` 先读后改检查。
+- **纵深防御安全边界**：macOS Seatbelt 与 Linux `bwrap` 子进程沙箱、全模式（含 `yolo`）硬拒绝 `.git` 元数据写入（含符号链接与嵌套 Shell 检测）、`SafeWorkspace`（`O_NOFOLLOW`）文件操作、污点感知重审、流式凭据脱敏与跨会话哈希链审计。
+- **开箱即用的工具与工作流**：`read`（含图片与 JSON `select`）、`write`、`edit`、`apply_patch`、`delete_file`、`move_file`、`ls`/`glob`/`grep`、`git_status`/`git_diff`/`git_log`、前后台 `shell`、`web_fetch`/`web_search`、跨会话个人记忆 `memory`、`search_sessions`、`publish_artifact`、`task` 子代理、Skills 与 MCP；TUI 支持 `@file` 补全与展开、`!cmd` 本地 Shell、`/effort`、`/changes`、`/diff`、`/rewind` 预检、两级点击展开与自动 Turn 卷叠。
 
 ## 快速开始
 
-在仓库根目录使用支持 Rust 2024 edition 的稳定版工具链。以下命令适用于 macOS 和 Linux。
+需要支持 Rust 2024 edition 的稳定版工具链：
 
 ```sh
 cargo build --locked -p ris-cli
 export PATH="$PWD/target/debug:$PATH"
-ris run -m mock/mock --quiet "Hello, Ris"
-```
 
-内置的 `mock` 模型会回显输入，无需 API 密钥。要体验工具审批，运行 `ris -m mock/mock-demo`，输入 `demo`。允许写入后，示例会在当前工作区创建或更新 `ris-demo/hello.txt`。
+# 零密钥体验（内置 mock）
+ris -m mock/mock -p "Hello, Ris"
 
-### 使用真实模型
-
-首次在交互终端运行 `ris` 时，如果默认模型缺少凭据，按提示连接服务或选择离线演示。没有显式默认模型且只有一个带密钥的可用服务时，TUI 会直接选用它。内置默认值为 `deepseek/deepseek-flash`。也可先在命令行完成配置。
-
-```sh
+# 配置真实模型（支持 DeepSeek、OpenAI、Gemini、Anthropic、OpenRouter、Ollama 及自定义服务）
 ris auth login openai
-ris auth status
-ris models
-ris models default openai/gpt-6.3-astra
-ris -m openai/gpt-6.2-sol
+ris doctor
+ris
 ```
 
-首次登录会在用户未指定默认模型时设定默认值。后续添加服务或更换密钥会保留已有默认值。交互式登录时，DeepSeek、OpenAI 和 Gemini 会实时读取服务商的模型列表供选择，其他服务则手动输入模型名称或 ID。用 `--no-default` 跳过首次设置，或用 `--set-default` 明确切换。登录只保存设置，`configured` 表示已找到凭据，不保证远端接受该密钥。用 `ris doctor` 查看运行时配置。
-
-| 任务 | 操作 |
-|---|---|
-| 查询用户凭据来源 | `ris auth status [provider] [--json]` |
-| 移除保存的密钥 | `ris auth logout openai`。环境变量和旧配置中的密钥仍可能生效 |
-| 查看模型 | `ris models` 列出可用目录，`ris models --all` 包含缺少凭据的服务，`ris models openai --json` 限定服务 |
-| 查询或设置用户默认值 | `ris models default` 或 `ris models default openrouter/anthropic/claude-sonnet-4` |
-| 临时指定模型 | `ris run -m mock/mock --quiet "Hello"` |
-| 在本地会话中连接 | `/connect` 或 `/connect openai`，在隐藏输入框中输入密钥。连接完成后打开模型选择器 |
-| 切换当前会话 | `/model` 搜索，Enter 选择，或输入 `/model openai/gpt-6.3-astra`。会话恢复时保留选择 |
-| 保存未来启动的默认值 | 本地模型选择器中按 Ctrl+D。Ctrl+N 可连接新服务 |
-| 查看当前会话 | `/status` |
-
-TUI 保留 `/provider [id] [model]`、`/models`、`/providers` 和 `/login` 兼容入口。远程 TUI 只能选择服务端提供的模型，连接与默认值由服务端管理。
-
-### 凭据和自定义服务
-
-内置服务支持 DeepSeek、OpenAI、Gemini、Anthropic、OpenRouter 和 Ollama。使用环境变量时无需保存密钥。运行时先使用 `--api-key` 或当前服务的 `RIS_API_KEY`，再依次查找服务专用环境变量、`auth.json`、旧配置中的 `api_key`。例如设置 `OPENAI_API_KEY` 后，替换磁盘上的密钥不会改变实际使用的密钥。
-
-自动化脚本应显式指定服务，通过标准输入提供密钥。下面示例中的地址和模型需替换为自有服务的值。
+### 日常工作流
 
 ```sh
-printf '%s\n' "$COMPANY_API_KEY" | ris auth login company --api-key-stdin \
-  --format openai_chat --base-url https://gateway.example.com/v1 \
-  --model company-chat --no-default
-ris run -m company/company-chat "Hello"
-```
+# 交互式 TUI（内置 /help、/goal、/effort、/mode、/plan、/changes、/diff、/review、/rewind、/memory）
+ris
+ris -c                                 # 继续当前工作区最近会话
+ris -m openai/gpt-6.3-astra --effort high
 
-自定义服务首次连接需要地址和模型。协议可选 `openai_chat`、`anthropic` 或 `gemini`。本地回环地址的 OpenAI 兼容服务可以免密钥。模型标识只在首段为已知服务时拆分，后续斜杠属于模型 ID。
+# 无头脚本与 CI 自动化
+ris -p "总结 @README.md 的核心模块"
+ris run --mode plan --json "梳理依赖风险"
+ris run --final-json --output-file summary.json --output-schema '{"type":"object","required":["summary"]}' "返回摘要 JSON"
+ris run --goal --verify "cargo test --workspace" --cycles 6 "修复鉴权测试"
+ris run --image screen.png "描述这张截图里的问题"
 
-凭据保存在用户配置同目录的 `auth.json`，Unix 文件权限为 `0600`。同目录下的不同 `--config` 文件共享该凭据库。新保存的密钥绑定登录时的服务地址，地址变动后需重新登录。旧版无地址记录仍可读取。请勿将凭据文件提交到版本库。
-
-用 `ris --help` 查看入口和示例，`ris auth login --help` 查看具体选项。终端界面中输入 `/` 浏览命令，用方向键选择，Tab 补全，Enter 执行。`Ctrl+P` 打开命令面板，`Shift+Tab` 切换权限模式。
-
-`/help` 或 F1 打开分组帮助。用 `/help models` 查看模型相关命令，`/help model` 查看单条命令示例，`/help shortcuts` 查看快捷键。退出后用 `ris -c` 继续当前工作区最近的会话，或用 `ris --resume <ID>` 指定会话。
-
-## CLI 自动化
-
-```sh
-ris run --mode plan --json "梳理模块依赖，指出循环依赖风险"
-ris run --final-json --output-schema '{"type":"object","required":["summary"]}' \
-  '阅读 README，返回一个 JSON 对象，用 summary 字段概括项目用途'
-```
-
-| 输出选项 | 标准输出 | 回合结束时的退出码 |
-|---|---|---|
-| 默认 | 流式文本 | 完成 0，取消 130，其他 1 |
-| `--json` | 每行一个事件，适合跟踪进度 | 同默认 |
-| `--final-json` | 一个 JSON 对象，包含状态、文本、结构化结果、用量和耗时 | 完成 0，失败 1，取消或中断 2，达到步数或预算上限 3 |
-
-省略任务参数时，`ris run` 从标准输入读取。无头模式会拒绝需要人工审批的调用。用 `ris run --help` 查看工具预设、步数限制和远程选项。结构化输出支持的校验规则见 [Schema 实现](crates/ris-core/src/schema.rs)。
-
-## Cloud 服务与远程终端
-
-```sh
+# Cloud 服务与远程接入
 ris serve --bind 127.0.0.1:8787 --workspace-root .
+ris attach http://127.0.0.1:8787
+ris run --remote http://127.0.0.1:8787 "总结项目结构"
 ```
 
-打开 <http://127.0.0.1:8787>，或在另一个终端执行 `ris attach http://127.0.0.1:8787`。脚本可用 `ris run --remote http://127.0.0.1:8787 "总结项目结构"`。
+TUI 内输入 `/` 浏览命令（`Tab` 补全 `/cmd` 或 `@file`），`!cmd` 直接运行本地 Shell（Plan 模式下禁用），`Ctrl+P` 打开命令面板，`Shift+Tab` 切换模式，`Ctrl+O`/`Ctrl+T` 展开工具与思考，`Esc` 停止当前回合或 `/goal`。
 
-服务端从 `RIS_SERVER_TOKEN` 读取共享令牌，命令行客户端使用 `RIS_TOKEN`。监听非回环地址时必须配置令牌。共享令牌不区分用户或租户。跨网络部署时，请在网关处理 TLS、身份验证和工作区隔离。
+## 配置与凭据
 
-## 配置
-
-`ris init` 在项目中生成 `.ris/config.toml` 和 `AGENTS.md` 模板。配置按内置默认值、用户配置、项目配置、环境变量、命令行参数的顺序覆盖。用户配置默认为 `~/.config/ris/config.toml`，可通过 `XDG_CONFIG_HOME` 或 `--config` 调整。
+`ris init` 在项目根目录生成 `.ris/config.toml` 和 `AGENTS.md`。配置覆盖顺序：内置默认 → 用户配置（`~/.config/ris/config.toml`）→ 项目配置（`.ris/config.toml`）→ 环境变量 → CLI 参数。凭据保存在配置同目录的 `auth.json`（Unix `0600`），环境变量优先于磁盘密钥。
 
 <details>
-<summary>配置示例 · Anthropic、OpenAI 兼容服务与执行限制</summary>
-
-以下服务连接示例应放在用户配置中。按需保留提供商，并用 `-m provider/model` 指定账号可用的模型。末尾的 Hook 仅演示语法，可整段删除。
+<summary>配置示例 · Provider、权限、沙箱与 Hook</summary>
 
 ```toml
 [providers.anthropic]
@@ -176,14 +96,18 @@ command = "true"
 
 </details>
 
-## 权限与数据
+## 安全边界
 
-- 未信任项目可选择已有服务、调整模型列表和推理参数。新增服务以及地址、协议、请求头和凭据来源等连接设置只在用户配置或已信任项目中生效。登录、凭据查询和用户默认值编辑忽略项目配置。
-- 项目配置中的命令 Hook 和本地 stdio MCP 服务默认禁用。审查配置后可用 `--trust-project` 授权。配置内容变更后需要重新授权。
-- 用 `ris doctor` 核对沙箱状态。Linux 依赖 bubblewrap，缺失时可能回退到宿主执行。Windows 后端不提供操作系统级文件或网络隔离。
-- 会话和审计数据默认保存在 `~/.ris`，可通过 `RIS_HOME` 更改。用户输入和文件快照可能含有敏感信息，请限制数据目录的访问权限。
-- `/rewind` 可恢复由 `write` 和 `edit` 记录的文件变更。Shell 命令及外部服务产生的副作用需要单独处理。
+- **未信任项目隔离**：项目配置中的 Hook、本地 stdio MCP 和新增/改向 provider 连接配置默认禁用；审查后通过 `ris trust` 或 `--trust-project` 授权（绑定配置 SHA-256 摘要，变更后自动失效）。
+- **服务边界**：`ris serve` 监听非回环地址时必须设置共享令牌（`RIS_SERVER_TOKEN` / `--token`）。多租户认证、TLS 与租户隔离由外层网关承担。
+- **平台沙箱**：macOS 使用 Seatbelt、Linux 使用 `bwrap`；Windows 明确不提供原生 OS 文件/网络沙箱（`ris doctor` 如实报告状态）。
+- **数据目录**：会话与审计默认保存在 `~/.ris`（可用 `RIS_HOME` 覆盖）；个人记忆保存在 `~/.config/ris/memories.json`（`0600`）。
 
-## 项目文档
+## 文档导航
 
-[项目目标](docs/GOALS.md) · [架构](docs/ARCHITECTURE.md) · [实施计划](docs/PLAN.md) · [工程经验](docs/LESSONS.md) · [开发规范与验证命令](AGENTS.md)
+| 文档 | 说明 |
+|---|---|
+| [AGENTS.md](AGENTS.md) | 贡献者与 AI 代理工程规范、依赖边界与验证门禁 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块分层、执行流、持久化与 HTTP/SSE/Mote 兼容契约 |
+| [docs/PITFALLS.md](docs/PITFALLS.md) | 踩坑记录与安全/沙箱/恢复/存储/TUI 硬不变量 |
+| [sdks/ts/README.md](sdks/ts/README.md) | TypeScript 客户端 SDK |

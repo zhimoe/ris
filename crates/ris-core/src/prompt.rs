@@ -288,6 +288,30 @@ mod tests {
             Decision::Allow
         ));
         assert!(matches!(
+            edits.evaluate("shell", &exec, false).decision,
+            Decision::Ask
+        ));
+        assert!(matches!(
+            edits
+                .evaluate(
+                    "web_fetch",
+                    &desc(ToolEffect::Network, "https://example.com"),
+                    false
+                )
+                .decision,
+            Decision::Ask
+        ));
+        assert!(matches!(
+            edits
+                .evaluate(
+                    "mcp__srv__tool",
+                    &desc(ToolEffect::External, "mcp__srv__tool"),
+                    false
+                )
+                .decision,
+            Decision::Ask
+        ));
+        assert!(matches!(
             edits.evaluate("shell", &destructive, false).decision,
             Decision::Ask
         ));

@@ -1125,3 +1125,87 @@ fn help_scopes_flags_and_does_not_print_tokens_or_create_state() {
     }
     assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
 }
+
+#[test]
+fn print_shortcut_output_file_goal_and_trust_subcommand() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let out_file = ws.path().join("answer.txt");
+
+    // `ris -p` headless shortcut works cleanly.
+    let p_out = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .env("XDG_CONFIG_HOME", ws.path().join("xdg"))
+        .args([
+            "-m",
+            "mock/mock",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "-p",
+            "Hello from -p",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        p_out.status.success(),
+        "ris -p failed: {}",
+        String::from_utf8_lossy(&p_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&p_out.stdout).contains("Hello from -p"),
+        "{}",
+        String::from_utf8_lossy(&p_out.stdout)
+    );
+
+    // `ris run --output-file` writes final response atomically.
+    let run_out = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .env("XDG_CONFIG_HOME", ws.path().join("xdg"))
+        .args([
+            "run",
+            "-m",
+            "mock/mock",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--quiet",
+            "--output-file",
+            out_file.to_str().unwrap(),
+            "Saved reply",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success());
+    assert!(
+        std::fs::read_to_string(&out_file)
+            .unwrap()
+            .contains("Saved reply")
+    );
+
+    // `ris init` + `ris trust` + `ris trust --revoke`.
+    let init = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let trust = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .args(["trust", "--data-dir", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        trust.status.success(),
+        "trust failed: {}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+    assert!(String::from_utf8_lossy(&trust.stdout).contains("Trusted"));
+
+    let revoke = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .args(["trust", "--revoke", "--data-dir", data.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(revoke.status.success());
+    assert!(String::from_utf8_lossy(&revoke.stdout).contains("Revoked"));
+}

@@ -120,9 +120,10 @@ fn scope(cmd: Command, globals: &[Arg]) -> Command {
     let is_run = cmd.get_name() == "run";
     cmd.mut_args(|a| match a.get_id().as_str() {
         "remote" | "token" if is_run => a.help_heading("Connection"),
-        "format" | "output_schema" | "quiet" | "final_json" | "json" if is_run => {
+        "format" | "output_schema" | "output_file" | "quiet" | "final_json" | "json" if is_run => {
             a.help_heading("Output")
         }
+        "goal" | "verify" | "cycles" | "budget" if is_run => a.help_heading("Goal Loop"),
         _ => a,
     })
     .args(local)

@@ -1,6 +1,9 @@
 pub mod fs;
+pub mod git;
+pub mod json_select;
 pub mod mcp;
 pub mod misc;
+pub mod patch;
 pub mod shell;
 pub mod web;
 
@@ -74,6 +77,19 @@ pub trait ToolHost: Send + Sync {
         _server: Option<&str>,
     ) -> Result<String, String> {
         Err("deferred tool search is not available".into())
+    }
+    /// Search across persisted workspace sessions.
+    async fn search_sessions(&self, _query: &str, _limit: usize) -> Result<String, String> {
+        Err("session search is not available".into())
+    }
+    /// Publish a workspace file as a downloadable session output artifact.
+    async fn publish_artifact(
+        &self,
+        _path: &str,
+        _name: Option<&str>,
+        _content_type: Option<&str>,
+    ) -> Result<String, String> {
+        Err("artifact publishing is not available".into())
     }
 }
 
@@ -410,6 +426,7 @@ impl ToolRegistry {
                 r.register(Arc::new(fs::GrepTool));
                 r.register(Arc::new(web::WebFetchTool));
                 r.register(Arc::new(web::WebSearchTool));
+                r.register(Arc::new(misc::SearchSessionsTool));
                 r.register(Arc::new(misc::AskUserTool));
                 r.register(Arc::new(misc::TaskTool));
             }
@@ -417,6 +434,9 @@ impl ToolRegistry {
                 r.register(Arc::new(fs::ReadTool));
                 r.register(Arc::new(fs::WriteTool));
                 r.register(Arc::new(fs::EditTool));
+                r.register(Arc::new(fs::DeleteFileTool));
+                r.register(Arc::new(fs::MoveFileTool));
+                r.register(Arc::new(patch::ApplyPatchTool));
                 r.register(Arc::new(fs::LsTool));
                 r.register(Arc::new(fs::GlobTool));
                 r.register(Arc::new(shell::ShellTool));
@@ -426,6 +446,9 @@ impl ToolRegistry {
                 r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::UpdatePlanTool));
                 r.register(Arc::new(misc::UseSkillTool));
+                r.register(Arc::new(misc::SearchSessionsTool));
+                r.register(Arc::new(misc::PublishArtifactTool));
+                r.register(Arc::new(crate::memory::MemoryTool::default_tool()));
                 r.register(Arc::new(misc::TaskTool));
                 r.register(Arc::new(misc::AskUserTool));
             }
@@ -433,9 +456,15 @@ impl ToolRegistry {
                 r.register(Arc::new(fs::ReadTool));
                 r.register(Arc::new(fs::WriteTool));
                 r.register(Arc::new(fs::EditTool));
+                r.register(Arc::new(fs::DeleteFileTool));
+                r.register(Arc::new(fs::MoveFileTool));
+                r.register(Arc::new(patch::ApplyPatchTool));
                 r.register(Arc::new(fs::LsTool));
                 r.register(Arc::new(fs::GlobTool));
                 r.register(Arc::new(fs::GrepTool));
+                r.register(Arc::new(git::GitStatusTool));
+                r.register(Arc::new(git::GitDiffTool));
+                r.register(Arc::new(git::GitLogTool));
                 r.register(Arc::new(shell::ShellTool));
                 r.register(Arc::new(shell::ShellOutputTool));
                 r.register(Arc::new(shell::ShellKillTool));
@@ -443,6 +472,9 @@ impl ToolRegistry {
                 r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::UpdatePlanTool));
                 r.register(Arc::new(misc::UseSkillTool));
+                r.register(Arc::new(misc::SearchSessionsTool));
+                r.register(Arc::new(misc::PublishArtifactTool));
+                r.register(Arc::new(crate::memory::MemoryTool::default_tool()));
                 r.register(Arc::new(misc::TaskTool));
                 r.register(Arc::new(misc::AskUserTool));
             }

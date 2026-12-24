@@ -436,6 +436,25 @@ impl AuditLog {
                 let detail = format!("{provider}/{model}");
                 self.write(sid, tid, "model_changed", None, None, Some(&detail));
             }
+            EventPayload::EffortChanged { effort } => {
+                self.write(
+                    sid,
+                    tid,
+                    "effort_changed",
+                    None,
+                    None,
+                    effort.as_deref().or(Some("default")),
+                );
+            }
+            EventPayload::GoalUpdated { goal } => {
+                let detail = format!(
+                    "{} cycle {}/{}",
+                    goal.status.as_str(),
+                    goal.cycle,
+                    goal.max_cycles
+                );
+                self.write(sid, tid, "goal_updated", None, None, Some(&detail));
+            }
             EventPayload::PlanUpdated { todos } => {
                 let detail = format!("{} todos", todos.len());
                 self.write(sid, tid, "plan_updated", None, None, Some(&detail));

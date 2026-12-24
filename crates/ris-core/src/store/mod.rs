@@ -456,6 +456,7 @@ mod tests {
             parent: None,
             provider: "mock".into(),
             model: "mock".into(),
+            effort: None,
             mode: PermissionMode::Default,
             leaf,
             leaf_authoritative,

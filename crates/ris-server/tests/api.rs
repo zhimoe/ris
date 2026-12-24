@@ -564,3 +564,74 @@ async fn invalid_session_ids_return_400_and_leave_external_files_untouched() {
     assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "safe");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn new_v1_and_mote_compat_endpoints_and_headers() {
+    let ws = tempfile::tempdir().unwrap();
+    let scripts = vec![ScriptedTurn::text("hello from prompt")];
+    let (rt, addr, _mock) = start(ws.path(), scripts, Some("tok123")).await;
+    let client = RisClient::new(format!("http://{addr}"), Some("tok123".into()));
+    let http = reqwest::Client::new();
+
+    // Create session & verify effort, rename, changes, usage, queue, metrics, security headers.
+    let snap = client
+        .create_session(&CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id.clone();
+
+    let eff = client.set_effort(&sid, Some("medium")).await.unwrap();
+    assert_eq!(eff.as_deref(), Some("medium"));
+    client.rename_session(&sid, "Auth Audit").await.unwrap();
+    assert_eq!(
+        client.snapshot(&sid).await.unwrap().meta.title,
+        "Auth Audit"
+    );
+    assert!(client.session_changes(&sid).await.unwrap().is_empty());
+    assert!(client.goal_status(&sid).await.unwrap().is_none());
+
+    // Security headers + X-Request-ID echo + /metrics auth gate.
+    let unauth_metrics = http
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_metrics.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let metrics = http
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer tok123")
+        .header("X-Request-ID", "trace-abc-123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        metrics.headers().get("x-request-id").unwrap(),
+        "trace-abc-123"
+    );
+    assert_eq!(
+        metrics.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(metrics.headers().get("x-frame-options").unwrap(), "DENY");
+    assert!(
+        metrics
+            .text()
+            .await
+            .unwrap()
+            .contains("ris_resident_actors")
+    );
+
+    // Mote compat `/api/v1/sessions/{id}/prompt` accepts `{prompt, queue_mode}`.
+    let mote_resp = http
+        .post(format!("http://{addr}/api/v1/sessions/{sid}/prompt"))
+        .header("Authorization", "Bearer tok123")
+        .json(&json!({"prompt": "hi", "queue_mode": "reject"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mote_resp.status(), reqwest::StatusCode::OK);
+    let mote_body: serde_json::Value = mote_resp.json().await.unwrap();
+    assert_eq!(mote_body["result"], "started");
+    rt.shutdown().await;
+}

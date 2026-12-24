@@ -7,7 +7,7 @@ use crate::context::{
     format_messages_for_summary, has_compactable_history,
 };
 use crate::provider::{
-    Message, ModelRequest, StopReason, collect_completion, estimate_tokens_text,
+    ContentBlock, Message, ModelRequest, Role, StopReason, collect_completion, estimate_tokens_text,
 };
 use crate::runtime::RuntimeError;
 use crate::shared::SharedSession;
@@ -59,6 +59,11 @@ fn build_post_compaction_restoration(
     window: u64,
 ) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
+
+    // 0. Active autonomous `/goal` ledger (never lost across multi-cycle compactions).
+    if let Some(ledger) = shared.inner.goals.ledger_summary(&shared.session_id()) {
+        sections.push(ledger);
+    }
 
     // 1. Previously invoked skills (with explicit anti-re-execution warning).
     let invoked_skills = collect_invoked_skills(path);
@@ -133,12 +138,81 @@ fn build_post_compaction_restoration(
     }
 }
 
+/// Level-1 zero-LLM-cost aggressive tool-output pruning for 413 context
+/// overflow recovery. Replaces large successful tool results outside the most
+/// recent `keep_recent_exchanges` user/assistant exchanges with compact
+/// placeholders. Returns the total bytes freed.
+pub fn prune_tool_results_aggressive(
+    messages: &mut [Message],
+    keep_recent_exchanges: usize,
+) -> usize {
+    // Identify message index where the protected recent tail begins.
+    let mut protected_from = messages.len();
+    let mut exchanges_seen = 0usize;
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.role == Role::User
+            && !msg
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
+            exchanges_seen += 1;
+            protected_from = idx;
+            if exchanges_seen >= keep_recent_exchanges {
+                break;
+            }
+        }
+    }
+    // If there are fewer than `keep_recent_exchanges` plain user turns, keep
+    // at least the last 4 messages (roughly 2 tool rounds) intact.
+    if exchanges_seen < keep_recent_exchanges {
+        protected_from = messages.len().saturating_sub(4);
+    }
+
+    let mut freed = 0usize;
+    for msg in messages.iter_mut().take(protected_from) {
+        for block in &mut msg.content {
+            if let ContentBlock::ToolResult {
+                content,
+                is_error,
+                name,
+                ..
+            } = block
+                && !*is_error
+                && content.len() > 400
+            {
+                let original_len = content.len();
+                let tool = name.as_deref().unwrap_or("tool");
+                let placeholder = format!(
+                    "[old tool output omitted: {tool}, {original_len} bytes; re-read if needed]"
+                );
+                if placeholder.len() < original_len {
+                    freed += original_len - placeholder.len();
+                    *content = placeholder;
+                }
+            }
+        }
+    }
+    freed
+}
+
 /// Compact the conversation if there is compactable history before the chosen
 /// split point. Returns `Ok(None)` when there is nothing to compact.
 pub async fn compact_session(
     shared: &Arc<SharedSession>,
     turn_id: Option<TurnId>,
+    manual: bool,
+) -> Result<Option<CompactionOutcome>, RuntimeError> {
+    compact_session_with_input_limit(shared, turn_id, manual, None).await
+}
+
+/// Compact the conversation with an optional cap on the summary input
+/// character budget (used for Level-3 halved-budget 413 fallback compaction).
+pub async fn compact_session_with_input_limit(
+    shared: &Arc<SharedSession>,
+    turn_id: Option<TurnId>,
     _manual: bool,
+    input_char_limit: Option<usize>,
 ) -> Result<Option<CompactionOutcome>, RuntimeError> {
     let (entries, meta, reported, from_provider) = {
         let st = shared.state.lock().unwrap();
@@ -181,7 +255,11 @@ pub async fn compact_session(
     // Summarize the normalized messages before the split point (this includes
     // any earlier compaction summary, so repeated compaction is incremental).
     let history_messages = build_messages(&path[..split_idx]);
-    let max_chars = ((window as usize).saturating_mul(3)).clamp(8_000, 360_000);
+    let default_max_chars = ((window as usize).saturating_mul(3)).clamp(8_000, 360_000);
+    let max_chars = match input_char_limit {
+        Some(limit) => limit.clamp(8_000, default_max_chars),
+        None => default_max_chars,
+    };
     let transcript = format_messages_for_summary(&history_messages, max_chars);
     let user_prompt = format!(
         "Summarize the following conversation segment into a checkpoint for continuing the work.\n\n<conversation>\n{transcript}\n</conversation>"
@@ -204,6 +282,7 @@ pub async fn compact_session(
         messages: vec![Message::user(user_prompt)],
         tools: Vec::new(),
         max_output_tokens: 4096u32.min(info.max_output_tokens.max(512)),
+        effort: None,
     };
 
     let mut last_err: Option<String> = None;
@@ -307,4 +386,52 @@ pub async fn compact_session(
         tokens_before,
         tokens_after: tokens_after.max(1),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ContentBlock;
+
+    #[test]
+    fn aggressive_prune_drops_old_tool_outputs_and_keeps_recent() {
+        let big = "x".repeat(2_000);
+        let mut msgs = vec![
+            Message::user("turn 1"),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: CallId::from("c1"),
+                    content: big.clone(),
+                    is_error: false,
+                    name: Some("read".into()),
+                }],
+            ),
+            Message::user("turn 2"),
+            Message::user("turn 3"),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: CallId::from("c2"),
+                    content: big.clone(),
+                    is_error: false,
+                    name: Some("read".into()),
+                }],
+            ),
+        ];
+        let freed = prune_tool_results_aggressive(&mut msgs, 2);
+        assert!(freed > 1_500, "expected bytes freed, got {freed}");
+        match &msgs[1].content[0] {
+            ContentBlock::ToolResult { content, .. } => {
+                assert!(content.contains("old tool output omitted"), "{content}");
+            }
+            _ => panic!("expected tool result"),
+        }
+        match &msgs[4].content[0] {
+            ContentBlock::ToolResult { content, .. } => {
+                assert_eq!(content.len(), 2_000, "recent tool output must stay intact");
+            }
+            _ => panic!("expected tool result"),
+        }
+    }
 }

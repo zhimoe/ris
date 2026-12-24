@@ -6,8 +6,9 @@ use ris_wire::*;
 use ris_wire::{EventStream, RisClient};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum OutputFormat {
+    #[default]
     Text,
     Json,
     FinalJson,
@@ -71,15 +72,44 @@ async fn resolve_local_snapshot(
     }
 }
 
+fn write_output_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create directory `{}`: {e}", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.ris-out-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("cannot write `{}`: {e}", path.display()))?;
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot commit `{}`: {e}", path.display())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_local(
     cfg: RuntimeConfig,
     prompt: String,
+    images: Vec<InputImage>,
     format: OutputFormat,
     quiet: bool,
     resume: Option<ResumeTarget>,
     output_schema: Option<serde_json::Value>,
     preset: ToolPreset,
+    output_file: Option<std::path::PathBuf>,
+    goal_spec: Option<GoalSpec>,
 ) -> i32 {
     let runtime = match ris_core::RuntimeBuilder::new(cfg)
         .tool_preset(preset)
@@ -116,6 +146,45 @@ pub(crate) async fn run_local(
         },
     };
     let sid = snap.meta.id.clone();
+
+    if let Some(spec) = goal_spec {
+        let goal_state = match runtime.run_goal_to_completion(&sid, spec).await {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("ris: goal failed: {e}");
+                runtime.shutdown().await;
+                return 1;
+            }
+        };
+        let rendered = if format == OutputFormat::FinalJson || format == OutputFormat::Json {
+            serde_json::to_string_pretty(&goal_state).unwrap_or_default()
+        } else {
+            format!(
+                "Goal {}: {} (cycles: {}/{}, steps: {}, tools: {}, cost: ${:.4})",
+                goal_state.status.as_str(),
+                goal_state.goal,
+                goal_state.cycle,
+                goal_state.max_cycles,
+                goal_state.total_steps,
+                goal_state.total_tool_calls,
+                goal_state.total_cost_usd
+            )
+        };
+        println!("{rendered}");
+        if let Some(path) = output_file
+            && let Err(e) = write_output_file(&path, &rendered)
+        {
+            eprintln!("ris: {e}");
+        }
+        runtime.shutdown().await;
+        return match goal_state.status {
+            GoalStatus::Completed => 0,
+            GoalStatus::Cancelled => 130,
+            GoalStatus::BudgetExceeded | GoalStatus::MaxCycles => 3,
+            GoalStatus::Blocked | GoalStatus::Running => 1,
+        };
+    }
+
     let mut sub = match runtime.subscribe(&sid, Some(snap.last_seq)).await {
         Ok(s) => s,
         Err(e) => {
@@ -129,6 +198,7 @@ pub(crate) async fn run_local(
             &sid,
             SubmitRequest {
                 text: prompt,
+                images,
                 mode: SubmitMode::StartOrReject,
                 output_schema,
                 ..Default::default()
@@ -150,6 +220,16 @@ pub(crate) async fn run_local(
     }
 
     let code = drive_local(&runtime, &sid, &mut sub, format, quiet).await;
+    if let Some(path) = output_file
+        && let Ok(final_snap) = runtime.snapshot(&sid).await
+        && let Some(text) = final_snap.items.iter().rev().find_map(|it| match &it.kind {
+            ItemKind::AgentMessage { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        && let Err(e) = write_output_file(&path, text)
+    {
+        eprintln!("ris: {e}");
+    }
     runtime.shutdown().await;
     code
 }
@@ -249,14 +329,17 @@ async fn resolve_remote_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_remote(
     client: RisClient,
     create: CreateSessionRequest,
     prompt: String,
+    images: Vec<InputImage>,
     format: OutputFormat,
     quiet: bool,
     resume: Option<ResumeTarget>,
     output_schema: Option<serde_json::Value>,
+    output_file: Option<std::path::PathBuf>,
 ) -> i32 {
     let snap = match resolve_remote_snapshot(&client, &create, resume).await {
         Ok(s) => s,
@@ -278,6 +361,7 @@ pub(crate) async fn run_remote(
             &sid,
             &SubmitRequest {
                 text: prompt,
+                images,
                 mode: SubmitMode::StartOrReject,
                 output_schema,
                 ..Default::default()
@@ -295,7 +379,18 @@ pub(crate) async fn run_remote(
         eprintln!("ris: {}", outcome.reason().unwrap_or("request rejected"));
         return 1;
     }
-    drive_remote(&client, &sid, &mut stream, format, quiet).await
+    let code = drive_remote(&client, &sid, &mut stream, format, quiet).await;
+    if let Some(path) = output_file
+        && let Ok(final_snap) = client.snapshot(&sid).await
+        && let Some(text) = final_snap.items.iter().rev().find_map(|it| match &it.kind {
+            ItemKind::AgentMessage { text } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        && let Err(e) = write_output_file(&path, text)
+    {
+        eprintln!("ris: {e}");
+    }
+    code
 }
 
 enum Source<'a> {

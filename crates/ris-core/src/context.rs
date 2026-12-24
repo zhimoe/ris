@@ -301,7 +301,6 @@ pub fn format_messages_for_summary(messages: &[Message], max_chars: usize) -> St
             Role::Assistant => "Assistant",
         };
         out.push_str(&format!("### {role}\n"));
-        let mut saw_tool_result = false;
         for b in &m.content {
             match b {
                 ContentBlock::Text { text } => {
@@ -319,7 +318,6 @@ pub fn format_messages_for_summary(messages: &[Message], max_chars: usize) -> St
                 ContentBlock::ToolResult {
                     content, is_error, ..
                 } => {
-                    saw_tool_result = true;
                     let body = ris_wire::truncate_chars(content.trim(), 4000);
                     out.push_str(&format!(
                         "[tool result{}]\n{}\n",
@@ -328,9 +326,6 @@ pub fn format_messages_for_summary(messages: &[Message], max_chars: usize) -> St
                     ));
                 }
             }
-        }
-        if saw_tool_result {
-            // already formatted inline
         }
         out.push('\n');
     }

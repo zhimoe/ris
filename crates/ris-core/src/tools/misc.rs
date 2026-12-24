@@ -402,3 +402,137 @@ impl Tool for McpSearchToolsTool {
         Ok(ToolOutcome::ok(output, pres))
     }
 }
+
+// ---------------------------------------------------------------------------
+// search_sessions (cross-session transcript search)
+// ---------------------------------------------------------------------------
+
+pub struct SearchSessionsTool;
+
+#[derive(Deserialize)]
+struct SearchSessionsArgs {
+    query: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[async_trait]
+impl Tool for SearchSessionsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "search_sessions".into(),
+            description: "Search past sessions in this workspace by title or message content. Useful for recalling prior decisions, commands, or fixes.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query string."},
+                    "limit": {"type": "integer", "description": "Maximum sessions to return (default 10, max 30)."}
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let q = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("Search sessions: {q}"),
+            target: Some(q),
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: SearchSessionsArgs = parse_args(&args)?;
+        let q = args.query.trim();
+        if q.is_empty() {
+            return Err(ToolError::InvalidArgs("query must not be empty".into()));
+        }
+        let limit = args.limit.unwrap_or(10).clamp(1, 30);
+        let result = ctx
+            .host
+            .search_sessions(q, limit)
+            .await
+            .map_err(ToolError::Failed)?;
+        let pres = ToolPresentation::new(ToolKind::Search, "Search sessions")
+            .with_summary(ris_wire::truncate_chars(q, 50));
+        Ok(ToolOutcome::ok(result, pres))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// publish_artifact (publish workspace file as downloadable session output)
+// ---------------------------------------------------------------------------
+
+pub struct PublishArtifactTool;
+
+#[derive(Deserialize)]
+struct PublishArtifactArgs {
+    path: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+#[async_trait]
+impl Tool for PublishArtifactTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "publish_artifact".into(),
+            description: "Publish a generated workspace file as a downloadable output artifact for the current session (reports, charts, CSV/PDF/JSON deliverables).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative path to the file to publish."},
+                    "name": {"type": "string", "description": "Optional display filename (defaults to path basename)."},
+                    "content_type": {"type": "string", "description": "Optional MIME type (e.g. text/markdown, application/pdf)."}
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("Publish artifact: {path}"),
+            target: Some(path),
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: PublishArtifactArgs = parse_args(&args)?;
+        let path = args.path.trim();
+        if path.is_empty() {
+            return Err(ToolError::InvalidArgs("path must not be empty".into()));
+        }
+        let result = ctx
+            .host
+            .publish_artifact(path, args.name.as_deref(), args.content_type.as_deref())
+            .await
+            .map_err(ToolError::Failed)?;
+        let pres = ToolPresentation::new(ToolKind::Other, format!("Publish {path}"))
+            .with_summary("published");
+        Ok(ToolOutcome::ok(result, pres))
+    }
+}

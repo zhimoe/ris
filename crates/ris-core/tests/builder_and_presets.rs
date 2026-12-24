@@ -240,7 +240,20 @@ fn m2_tool_presets_expose_expected_capabilities() {
     assert!(office.contains(&"web_search".to_string()));
 
     let coding = ToolRegistry::for_preset(ToolPreset::Coding).names();
-    assert_eq!(coding.len(), 15);
+    assert_eq!(coding.len(), 24);
+    for expected in [
+        "apply_patch",
+        "delete_file",
+        "move_file",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "memory",
+        "search_sessions",
+        "publish_artifact",
+    ] {
+        assert!(coding.contains(&expected.to_string()), "missing {expected}");
+    }
 }
 
 #[tokio::test]

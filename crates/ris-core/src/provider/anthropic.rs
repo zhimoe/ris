@@ -441,13 +441,17 @@ pub fn build_body(cfg: &AnthropicConfig, req: &ModelRequest) -> Value {
         body["tools"] = Value::Array(tools);
     }
 
-    if cfg.thinking && model_supports_adaptive_thinking(&req.model) {
+    let effort_override = req
+        .effort
+        .as_deref()
+        .or(cfg.effort.as_deref())
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    let effort_off =
+        effort_override.is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "off" | "none"));
+    if cfg.thinking && !effort_off && model_supports_adaptive_thinking(&req.model) {
         body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-        if let Some(effort) =
-            cfg.effort.as_deref().map(str::trim).filter(|e| {
-                !e.is_empty() && !matches!(e.to_ascii_lowercase().as_str(), "off" | "none")
-            })
-        {
+        if let Some(effort) = effort_override {
             body["output_config"] = json!({"effort": effort});
         }
     }
@@ -935,12 +939,9 @@ impl StreamState {
 fn finalize_tool_input(tool: &ToolAcc) -> (Value, Option<String>) {
     if !tool.json.trim().is_empty() {
         match serde_json::from_str::<Value>(&tool.json) {
-            Ok(v) if v.is_object() => (v, None),
             Ok(v) => (v, None),
             Err(e) => (Value::Null, Some(e.to_string())),
         }
-    } else if tool.initial_input.is_object() {
-        (tool.initial_input.clone(), None)
     } else if tool.initial_input.is_null() {
         (json!({}), None)
     } else {
@@ -1008,6 +1009,7 @@ mod tests {
                 input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
             }],
             max_output_tokens: 4096,
+            effort: None,
         };
         let body = build_body(&cfg, &req);
         assert_eq!(body["model"], "claude-opus-5-5");
@@ -1056,6 +1058,7 @@ mod tests {
                 input_schema: json!({"type": "object"}),
             }],
             max_output_tokens: 1024,
+            effort: None,
         };
         let body = build_body(&cfg, &req);
         // Static prefix ends at index 2 (# Available skills), final system block is index 4.

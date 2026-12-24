@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use similar::{ChangeTag, TextDiff};
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -108,18 +108,28 @@ impl FileStateCache {
     ) {
         let sha256 = sha256_hex(bytes);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.entries.lock().unwrap().insert(
-            canonical_path.clone(),
-            CachedFileState {
-                canonical_path,
-                rel_path,
-                sha256,
-                mtime_ns: mtime_to_ns(mtime),
-                is_partial: false,
-                is_image: false,
-                last_touched_seq: seq,
-            },
-        );
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                canonical_path.clone(),
+                CachedFileState {
+                    canonical_path,
+                    rel_path,
+                    sha256,
+                    mtime_ns: mtime_to_ns(mtime),
+                    is_partial: false,
+                    is_image: false,
+                    last_touched_seq: seq,
+                },
+            );
+    }
+
+    pub fn invalidate(&self, canonical_path: &Path) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(canonical_path);
     }
 
     pub fn check_can_edit(
@@ -172,7 +182,7 @@ impl FileStateCache {
         let mut items: Vec<CachedFileState> = self
             .entries
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|e| !e.is_image && e.canonical_path.starts_with(&ws))
             .cloned()
@@ -181,25 +191,28 @@ impl FileStateCache {
         items.truncate(max_files);
         items
     }
+
+    /// Create an isolated snapshot copy of the current cache entries (for child
+    /// subagents or forked sessions so mutations/reads do not race).
+    pub fn snapshot_clone(&self) -> Self {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let seq = self.seq.load(Ordering::Relaxed);
+        Self {
+            entries: Mutex::new(entries),
+            seq: AtomicU64::new(seq),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Path safety
 // ---------------------------------------------------------------------------
 
-fn lexical_normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
+use crate::policy::lexical_normalize;
 
 /// Resolve a user-supplied path inside the workspace, defeating `..`, escaping
 /// symlinks, and absolute paths outside the workspace. Returns the canonical-ish
@@ -403,6 +416,30 @@ fn detect_image_media_type(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Read an image file (PNG/JPEG/GIF/WebP, max 10 MiB) into a base64 `InputImage`
+/// suitable for `SubmitRequest.images`.
+pub fn load_input_image(path: &Path) -> Result<InputImage, String> {
+    let media_type = detect_image_media_type(path).ok_or_else(|| {
+        format!(
+            "unsupported image extension for `{}` (expected png, jpg, jpeg, gif, or webp)",
+            path.display()
+        )
+    })?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("cannot read image `{}`: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("image `{}` is empty", path.display()));
+    }
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "image `{}` exceeds {} bytes limit",
+            path.display(),
+            MAX_IMAGE_BYTES
+        ));
+    }
+    Ok(InputImage::from_bytes(media_type, &bytes))
+}
+
 fn parse_image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
     match media_type {
         "image/png" if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" => {
@@ -421,34 +458,33 @@ fn parse_image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> 
     }
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<(), ToolError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            ToolError::Failed(format!("cannot create directory {}: {e}", parent.display()))
-        })?;
+pub(crate) fn safe_write_workspace(
+    workspace: &Path,
+    rel: &str,
+    data: &[u8],
+) -> Result<(), ToolError> {
+    if crate::shell_classify::is_git_metadata_path(rel) {
+        return Err(ToolError::Failed(
+            "writing inside `.git` metadata is blocked".into(),
+        ));
     }
-    let tmp = path.with_file_name(format!(
-        ".{}.ris-tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&tmp, data).map_err(|e| ToolError::Failed(format!("write failed: {e}")))?;
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(ToolError::Failed(format!("atomic rename failed: {e}")))
-        }
-    }
+    use crate::safe_fs::{FileOps, SafeWorkspace};
+    let ws = SafeWorkspace::new(workspace).map_err(ToolError::Failed)?;
+    ws.write(rel, data).map_err(ToolError::Failed)
 }
 
-fn diff_texts(rel: &str, old: &str, new: &str) -> (String, u32, u32) {
+pub(crate) fn safe_remove_workspace(workspace: &Path, rel: &str) -> Result<(), ToolError> {
+    if crate::shell_classify::is_git_metadata_path(rel) {
+        return Err(ToolError::Failed(
+            "modifying `.git` metadata is blocked".into(),
+        ));
+    }
+    use crate::safe_fs::{FileOps, SafeWorkspace};
+    let ws = SafeWorkspace::new(workspace).map_err(ToolError::Failed)?;
+    ws.remove(rel).map_err(ToolError::Failed)
+}
+
+pub(crate) fn diff_texts(rel: &str, old: &str, new: &str) -> (String, u32, u32) {
     let diff = TextDiff::from_lines(old, new);
     let mut added = 0u32;
     let mut removed = 0u32;
@@ -732,8 +768,8 @@ impl Tool for ReadTool {
                     false,
                 );
             }
-            let Some(selected) = super::web::select_json_path(&root, sel) else {
-                let structure = super::web::describe_json_structure(&root);
+            let Some(selected) = super::json_select::select_json_path(&root, sel) else {
+                let structure = super::json_select::describe_json_structure(&root);
                 let mut msg =
                     format!("JSON selector `{sel}` did not match. Structure: {structure}");
                 if bytes.len() <= 1024 {
@@ -777,12 +813,10 @@ impl Tool for ReadTool {
         let start = offset - 1;
         let mut out = String::new();
         let mut shown = 0usize;
-        let mut truncated_by_bytes = false;
         for (i, line) in lines.iter().enumerate().skip(start).take(limit) {
             let display_line = ris_wire::truncate_chars(line, 2000);
             let formatted = format!("{:>5}| {}\n", i + 1, display_line);
             if out.len() + formatted.len() > MAX_READ_BYTES && shown > 0 {
-                truncated_by_bytes = true;
                 break;
             }
             out.push_str(&formatted);
@@ -807,7 +841,6 @@ impl Tool for ReadTool {
             );
         }
         if shown_end < total {
-            let _ = truncated_by_bytes;
             out.push_str(&format!(
                 "[{} lines shown of {}; use offset={} to continue]",
                 shown,
@@ -820,7 +853,7 @@ impl Tool for ReadTool {
             let looks_json = rel.to_ascii_lowercase().ends_with(".json")
                 || matches!(trimmed_start, Some(b'{' | b'['));
             if looks_json && let Ok(root) = serde_json::from_slice::<Value>(&bytes) {
-                let structure = super::web::describe_json_structure(&root);
+                let structure = super::json_select::describe_json_structure(&root);
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }
@@ -925,7 +958,7 @@ impl Tool for WriteTool {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default();
         let (diff, added, removed) = diff_texts(&rel, &old_text, &args.content);
-        atomic_write(&full, &after)?;
+        safe_write_workspace(&ctx.workspace, &rel, &after)?;
         if let Some(cache) = &ctx.file_state_cache {
             let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
             let mtime = std::fs::metadata(&canon)
@@ -1180,7 +1213,7 @@ impl Tool for EditTool {
         }
         let (diff, added, removed) = diff_texts(&rel, &original, &current);
         let after = current.into_bytes();
-        atomic_write(&full, &after)?;
+        safe_write_workspace(&ctx.workspace, &rel, &after)?;
         if let Some(cache) = &ctx.file_state_cache {
             let canon = full.canonicalize().unwrap_or_else(|_| full.clone());
             let mtime = std::fs::metadata(&canon)
@@ -1201,6 +1234,216 @@ impl Tool for EditTool {
         Ok(
             ToolOutcome::ok(format!("Edited `{rel}` (+{added} -{removed} lines)."), pres)
                 .with_mutations(vec![mutation]),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// delete_file
+// ---------------------------------------------------------------------------
+
+pub struct DeleteFileTool;
+
+#[derive(Deserialize)]
+struct DeleteFileArgs {
+    path: String,
+}
+
+#[async_trait]
+impl Tool for DeleteFileTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "delete_file".into(),
+            description: "Delete a regular file inside the workspace (must have been read first if tracked). Recorded in rewind snapshots so `/rewind` can restore deleted files.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative file path to delete."}
+                },
+                "required": ["path"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let path = args
+            .get("path")
+            .and_then(|p| p.as_str())
+            .unwrap_or("?")
+            .to_string();
+        PermissionDescriptor {
+            effect: ToolEffect::WorkspaceWrite,
+            summary: format!("Delete {path}"),
+            target: Some(path),
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: DeleteFileArgs = parse_args(&args)?;
+        let (full, rel) = resolve_workspace_path(&ctx.workspace, &args.path)?;
+        if !full.exists() {
+            return Err(ToolError::Failed(format!("file not found: `{rel}`")));
+        }
+        if full.is_dir() {
+            return Err(ToolError::Failed(format!(
+                "`{rel}` is a directory; delete_file only removes regular files"
+            )));
+        }
+        let before = std::fs::read(&full)
+            .map_err(|e| ToolError::Failed(format!("cannot read `{rel}`: {e}")))?;
+        if let Some(cache) = &ctx.file_state_cache {
+            cache.check_can_overwrite(&full, &rel, &before)?;
+        }
+        let removed = String::from_utf8_lossy(&before).lines().count() as u32;
+        safe_remove_workspace(&ctx.workspace, &rel)?;
+        if let Some(cache) = &ctx.file_state_cache {
+            cache.invalidate(&full);
+        }
+        let pres = ToolPresentation::new(ToolKind::Edit, format!("Delete {rel}"))
+            .with_summary(format!("-{removed}"));
+        let mutation = FileMutationData {
+            path: rel.clone(),
+            before: Some(before),
+            after: None,
+            added: 0,
+            removed,
+        };
+        Ok(ToolOutcome::ok(format!("Deleted `{rel}`."), pres).with_mutations(vec![mutation]))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// move_file
+// ---------------------------------------------------------------------------
+
+pub struct MoveFileTool;
+
+#[derive(Deserialize)]
+struct MoveFileArgs {
+    #[serde(alias = "source", alias = "from")]
+    src: String,
+    #[serde(alias = "destination", alias = "to")]
+    dst: String,
+}
+
+#[async_trait]
+impl Tool for MoveFileTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "move_file".into(),
+            description: "Move or rename a regular file inside the workspace. Recorded in rewind snapshots so `/rewind` can undo the move.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "src": {"type": "string", "description": "Source workspace-relative file path."},
+                    "dst": {"type": "string", "description": "Destination workspace-relative file path."}
+                },
+                "required": ["src", "dst"]
+            }),
+        }
+    }
+
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let src = args
+            .get("src")
+            .or_else(|| args.get("source"))
+            .or_else(|| args.get("from"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("?");
+        let dst = args
+            .get("dst")
+            .or_else(|| args.get("destination"))
+            .or_else(|| args.get("to"))
+            .and_then(|p| p.as_str())
+            .unwrap_or("?");
+        let target = if crate::shell_classify::is_git_metadata_path(src) {
+            src.to_string()
+        } else {
+            dst.to_string()
+        };
+        PermissionDescriptor {
+            effect: ToolEffect::WorkspaceWrite,
+            summary: format!("Move {src} -> {dst}"),
+            target: Some(target),
+            preview: None,
+        }
+    }
+
+    fn concurrency_safe(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let args: MoveFileArgs = parse_args(&args)?;
+        let (src_full, src_rel) = resolve_workspace_path(&ctx.workspace, &args.src)?;
+        let (dst_full, dst_rel) = resolve_workspace_path(&ctx.workspace, &args.dst)?;
+        if src_rel == dst_rel {
+            return Err(ToolError::InvalidArgs(
+                "source and destination paths are identical".into(),
+            ));
+        }
+        if !src_full.exists() {
+            return Err(ToolError::Failed(format!("file not found: `{src_rel}`")));
+        }
+        if src_full.is_dir() {
+            return Err(ToolError::Failed(format!(
+                "`{src_rel}` is a directory; move_file only moves regular files"
+            )));
+        }
+        if dst_full.is_dir() {
+            return Err(ToolError::Failed(format!(
+                "destination `{dst_rel}` is a directory"
+            )));
+        }
+        let src_bytes = std::fs::read(&src_full)
+            .map_err(|e| ToolError::Failed(format!("cannot read `{src_rel}`: {e}")))?;
+        let dst_before = if dst_full.exists() {
+            let existing = std::fs::read(&dst_full)
+                .map_err(|e| ToolError::Failed(format!("cannot read `{dst_rel}`: {e}")))?;
+            if let Some(cache) = &ctx.file_state_cache {
+                cache.check_can_overwrite(&dst_full, &dst_rel, &existing)?;
+            }
+            Some(existing)
+        } else {
+            None
+        };
+        let line_count = String::from_utf8_lossy(&src_bytes).lines().count() as u32;
+        safe_write_workspace(&ctx.workspace, &dst_rel, &src_bytes)?;
+        safe_remove_workspace(&ctx.workspace, &src_rel)?;
+        if let Some(cache) = &ctx.file_state_cache {
+            cache.invalidate(&src_full);
+            let canon = dst_full.canonicalize().unwrap_or_else(|_| dst_full.clone());
+            let mtime = std::fs::metadata(&canon)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            cache.record_write(canon, dst_rel.clone(), &src_bytes, mtime);
+        }
+        let pres = ToolPresentation::new(ToolKind::Edit, format!("Move {src_rel} -> {dst_rel}"))
+            .with_summary("moved");
+        let mutations = vec![
+            FileMutationData {
+                path: dst_rel.clone(),
+                before: dst_before,
+                after: Some(src_bytes.clone()),
+                added: line_count,
+                removed: 0,
+            },
+            FileMutationData {
+                path: src_rel.clone(),
+                before: Some(src_bytes),
+                after: None,
+                added: 0,
+                removed: line_count,
+            },
+        ];
+        Ok(
+            ToolOutcome::ok(format!("Moved `{src_rel}` to `{dst_rel}`."), pres)
+                .with_mutations(mutations),
         )
     }
 }

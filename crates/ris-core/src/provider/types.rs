@@ -114,6 +114,9 @@ pub struct ModelRequest {
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
     pub max_output_tokens: u32,
+    /// Optional per-session reasoning effort override (`low`, `medium`, `high`, `max`, `off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +224,6 @@ pub fn estimate_tokens_messages(system: &[String], messages: &[Message]) -> u64 
                 ContentBlock::ToolResult { content, .. } => estimate_tokens_text(content) + 8,
             };
         }
-        let _ = Role::User;
     }
     total
 }

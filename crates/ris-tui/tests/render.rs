@@ -19,6 +19,7 @@ fn meta(todos: Vec<TodoItem>) -> SessionMeta {
         parent: None,
         provider: "anthropic".into(),
         model: "claude-opus-5-5".into(),
+        effort: None,
         mode: PermissionMode::Default,
         leaf: None,
         leaf_authoritative: true,
@@ -51,6 +52,7 @@ fn snapshot_with(items: Vec<Item>, todos: Vec<TodoItem>, running: bool) -> Sessi
         },
         git_branch: Some("main".into()),
         pending: PendingRequests::default(),
+        active_goal: None,
     }
 }
 
@@ -1360,7 +1362,10 @@ fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
             arguments: json!({"query": "ratatui tui"}),
             output: Some("results".into()),
             is_error: false,
-            presentation: Some(ToolPresentation::new(ToolKind::Search, "Web search: ratatui tui")),
+            presentation: Some(ToolPresentation::new(
+                ToolKind::Search,
+                "Web search: ratatui tui",
+            )),
             progress: None,
             duration_ms: Some(200),
             file_changes: vec![],
@@ -1378,7 +1383,10 @@ fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
             arguments: json!({"url": "https://private.local/api"}),
             output: Some("blocked by egress policy".into()),
             is_error: true,
-            presentation: Some(ToolPresentation::new(ToolKind::Fetch, "Fetch private.local")),
+            presentation: Some(ToolPresentation::new(
+                ToolKind::Fetch,
+                "Fetch private.local",
+            )),
             progress: None,
             duration_ms: Some(40),
             file_changes: vec![],
@@ -1432,7 +1440,9 @@ fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
             arguments: json!({"name": "modern-rust"}),
             output: Some("loaded".into()),
             is_error: false,
-            presentation: Some(ToolPresentation::new(ToolKind::Skill, "Use skill").with_summary("modern-rust")),
+            presentation: Some(
+                ToolPresentation::new(ToolKind::Skill, "Use skill").with_summary("modern-rust"),
+            ),
             progress: None,
             duration_ms: Some(5),
             file_changes: vec![],
@@ -1444,7 +1454,17 @@ fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
 
     let (mut app, mut terminal, mut cache) = harness(
         snapshot_with(
-            vec![think, read_a, search_meta, read_b, web_s, web_f, mcp1, mcp2, skill],
+            vec![
+                think,
+                read_a,
+                search_meta,
+                read_b,
+                web_s,
+                web_f,
+                mcp1,
+                mcp2,
+                skill,
+            ],
             vec![],
             false,
         ),
@@ -1492,7 +1512,10 @@ fn parallel_subagent_tree_and_status_badge() {
             arguments: json!({"description": "Inspect router", "read_only": true}),
             output: Some("found 3 routes".into()),
             is_error: false,
-            presentation: Some(ToolPresentation::new(ToolKind::Task, "Subagent: Inspect router")),
+            presentation: Some(ToolPresentation::new(
+                ToolKind::Task,
+                "Subagent: Inspect router",
+            )),
             progress: None,
             duration_ms: Some(420),
             file_changes: vec![],
@@ -1508,7 +1531,10 @@ fn parallel_subagent_tree_and_status_badge() {
             arguments: json!({"description": "Audit egress policy", "read_only": true}),
             output: None,
             is_error: false,
-            presentation: Some(ToolPresentation::new(ToolKind::Task, "Subagent: Audit egress policy")),
+            presentation: Some(ToolPresentation::new(
+                ToolKind::Task,
+                "Subagent: Audit egress policy",
+            )),
             progress: Some("3 tools · read, grep".into()),
             duration_ms: None,
             file_changes: vec![],
@@ -1517,18 +1543,18 @@ fn parallel_subagent_tree_and_status_badge() {
         tid,
     );
 
-    let (mut app, mut terminal, mut cache) = harness(
-        snapshot_with(vec![sub1, sub2], vec![], true),
-        130,
-        30,
-    );
+    let (mut app, mut terminal, mut cache) =
+        harness(snapshot_with(vec![sub1, sub2], vec![], true), 130, 30);
     let text = render(&mut app, &mut terminal, &mut cache);
     assert!(text.contains("Running 2 subagents (1/2 done)"), "{text}");
     assert!(text.contains("├─ ✓ Inspect router · 0.4s · Done"), "{text}");
     assert!(text.contains("└─ "), "{text}");
     assert!(text.contains("Audit egress policy"), "{text}");
     assert!(text.contains("⎿ 3 tools · read, grep"), "{text}");
-    assert!(text.contains("1 sub"), "status bar should show active subagent badge:\n{text}");
+    assert!(
+        text.contains("1 sub"),
+        "status bar should show active subagent badge:\n{text}"
+    );
     assert!(
         !text.contains("Ran 2 tools") && !text.contains("◈"),
         "parallel subagents must never collapse into Ran N tools or use ◈:\n{text}"
@@ -1563,7 +1589,14 @@ fn heavy_turn_auto_rollup_and_two_level_mouse_click_expand() {
         it.id = ItemId::from(id);
         it
     };
-    let mk_tool = |id: &str, name: &str, kind: ToolKind, args: serde_json::Value, out: &str, is_err: bool, start: i64, end: i64| {
+    let mk_tool = |id: &str,
+                   name: &str,
+                   kind: ToolKind,
+                   args: serde_json::Value,
+                   out: &str,
+                   is_err: bool,
+                   start: i64,
+                   end: i64| {
         let mut it = Item::new(
             ItemKind::ToolCall {
                 call_id: CallId::from(format!("c_{id}")),
@@ -1594,13 +1627,67 @@ fn heavy_turn_auto_rollup_and_two_level_mouse_click_expand() {
     let items = vec![
         user,
         mk_think("th1", "round 1 reasoning"),
-        mk_tool("t1", "read", ToolKind::Read, json!({"path": "src/auth.rs"}), "fn auth() {}", false, 1000, 1100),
-        mk_tool("t2", "edit", ToolKind::Edit, json!({"path": "src/auth.rs"}), "+lock_guard();", false, 1100, 1250),
-        mk_tool("t3", "shell", ToolKind::Exec, json!({"command": "cargo test"}), "FAIL test_refresh", true, 1250, 1750),
+        mk_tool(
+            "t1",
+            "read",
+            ToolKind::Read,
+            json!({"path": "src/auth.rs"}),
+            "fn auth() {}",
+            false,
+            1000,
+            1100,
+        ),
+        mk_tool(
+            "t2",
+            "edit",
+            ToolKind::Edit,
+            json!({"path": "src/auth.rs"}),
+            "+lock_guard();",
+            false,
+            1100,
+            1250,
+        ),
+        mk_tool(
+            "t3",
+            "shell",
+            ToolKind::Exec,
+            json!({"command": "cargo test"}),
+            "FAIL test_refresh",
+            true,
+            1250,
+            1750,
+        ),
         mk_think("th2", "round 2 reasoning"),
-        mk_tool("t4", "read", ToolKind::Read, json!({"path": "src/lock.rs"}), "fn lock() {}", false, 1750, 1850),
-        mk_tool("t5", "edit", ToolKind::Edit, json!({"path": "src/auth.rs"}), "+drop(guard);", false, 1850, 2000),
-        mk_tool("t6", "shell", ToolKind::Exec, json!({"command": "cargo test"}), "test result: ok", false, 2000, 2500),
+        mk_tool(
+            "t4",
+            "read",
+            ToolKind::Read,
+            json!({"path": "src/lock.rs"}),
+            "fn lock() {}",
+            false,
+            1750,
+            1850,
+        ),
+        mk_tool(
+            "t5",
+            "edit",
+            ToolKind::Edit,
+            json!({"path": "src/auth.rs"}),
+            "+drop(guard);",
+            false,
+            1850,
+            2000,
+        ),
+        mk_tool(
+            "t6",
+            "shell",
+            ToolKind::Exec,
+            json!({"command": "cargo test"}),
+            "test result: ok",
+            false,
+            2000,
+            2500,
+        ),
         Item::new(
             ItemKind::AgentMessage {
                 text: "Fixed the refresh race and all tests pass.".into(),
@@ -1613,7 +1700,9 @@ fn heavy_turn_auto_rollup_and_two_level_mouse_click_expand() {
     let (mut app, mut terminal, mut cache) = harness(snapshot_with(items, vec![], false), 140, 42);
     let collapsed = render(&mut app, &mut terminal, &mut cache);
     assert!(
-        collapsed.contains("✧ Worked for 1.5s · read 2 files, edited 2 files, ran 2 commands · 1 failed"),
+        collapsed.contains(
+            "✧ Worked for 1.5s · read 2 files, edited 2 files, ran 2 commands · 1 failed"
+        ),
         "expected rolled-up heavy turn:\n{collapsed}"
     );
     assert!(
@@ -1671,9 +1760,93 @@ fn heavy_turn_auto_rollup_and_two_level_mouse_click_expand() {
     // Click turn header again to collapse the entire turn back to 1 line.
     click_line(&mut app, "✦ Worked for 1.5s");
     let collapsed_again = render(&mut app, &mut terminal, &mut cache);
-    assert!(collapsed_again.contains("✧ Worked for 1.5s"), "{collapsed_again}");
+    assert!(
+        collapsed_again.contains("✧ Worked for 1.5s"),
+        "{collapsed_again}"
+    );
     assert!(
         !collapsed_again.contains("Explored 1 file (auth.rs)"),
         "{collapsed_again}"
+    );
+}
+
+#[test]
+fn goal_effort_bang_escape_and_at_mention_completion() {
+    let ws_path = std::env::temp_dir().join(format!("ris-tui-mention-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws_path);
+    std::fs::create_dir_all(ws_path.join("src")).unwrap();
+    std::fs::write(ws_path.join("src/auth.rs"), "pub fn login() {}\n").unwrap();
+
+    let mut snap = snapshot_with(vec![], vec![], false);
+    snap.meta.cwd = ws_path.display().to_string();
+    snap.meta.effort = Some("high".into());
+    snap.active_goal = Some(GoalState {
+        id: "goal_1".into(),
+        session_id: snap.meta.id.clone(),
+        goal: "Ship tests".into(),
+        verify_command: Some("cargo test".into()),
+        status: GoalStatus::Running,
+        cycle: 2,
+        max_cycles: 6,
+        total_steps: 4,
+        total_tool_calls: 7,
+        total_cost_usd: 0.01,
+        milestones: vec![],
+        dead_ends: vec![],
+        last_verify_ok: false,
+        last_verify_summary: None,
+        last_error: None,
+        started_at: 1,
+        updated_at: 2,
+    });
+    let (mut app, mut terminal, mut cache) = harness(snap, 140, 28);
+    let screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        screen.contains("claude-opus-5-5:high"),
+        "status bar should show model:effort:\n{screen}"
+    );
+    assert!(
+        screen.contains("goal 2/6"),
+        "status bar should show active goal badge:\n{screen}"
+    );
+
+    // `@file` Tab completion.
+    app.input.set_text("Explain @src/au");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.input.text, "Explain @src/auth.rs ");
+
+    // `!cmd` shell escape emits ShellEscape in auto mode, blocked in Plan mode.
+    app.input.set_text("!git status");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.take_actions().iter().any(
+            |a| matches!(a, TuiAction::ShellEscape { command, .. } if command == "git status")
+        )
+    );
+
+    app.session.meta.mode = PermissionMode::Plan;
+    app.input.set_text("!rm -rf tmp");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::ShellEscape { .. })),
+        "!cmd must be blocked in Plan mode"
+    );
+
+    // `/effort low` emits SetEffort.
+    app.run_command("effort", "low");
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::SetEffort { effort: Some(e), .. } if e == "low"))
+    );
+
+    // Esc while goal is running emits StopGoal.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::StopGoal { .. }))
     );
 }

@@ -553,9 +553,10 @@ pub fn build_body(cfg: &GeminiConfig, req: &ModelRequest) -> Value {
         json!(req.max_output_tokens.max(1)),
     );
     if is_gemini_thinking_model(&req.model) {
-        let effort_raw = cfg
+        let effort_raw = req
             .effort
             .as_deref()
+            .or(cfg.effort.as_deref())
             .map(str::trim)
             .filter(|e| !e.is_empty())
             .map(|e| e.to_ascii_lowercase());
@@ -821,6 +822,7 @@ mod tests {
                 }),
             }],
             max_output_tokens: 4096,
+            effort: None,
         };
         let body = build_body(&cfg, &req);
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be concise.");

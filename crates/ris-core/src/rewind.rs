@@ -49,6 +49,56 @@ pub(crate) fn fold_file_changes(discarded: &[&SessionEntry]) -> BTreeMap<String,
     folded
 }
 
+/// Non-mutating dry-run preview of rewinding `discarded` entries, reporting
+/// which files would be restored/deleted and whether any conflict with on-disk
+/// edits made outside the session.
+pub(crate) fn preview_rewind(
+    fs: &dyn FileOps,
+    target_entry_id: &EntryId,
+    discarded: &[&SessionEntry],
+) -> RewindPreviewResponse {
+    let folded = fold_file_changes(discarded);
+    let mut files = Vec::with_capacity(folded.len());
+    let mut conflicts = Vec::new();
+    for (rel, fc) in folded {
+        let current_hash = match fs.read(&rel) {
+            Ok(Some(bytes)) => Some(sha256_hex(&bytes)),
+            Ok(None) => None,
+            Err(_) => {
+                conflicts.push(rel.clone());
+                files.push(RewindPreviewFile {
+                    path: rel,
+                    action: "blocked (unsafe path)".into(),
+                    conflict: true,
+                });
+                continue;
+            }
+        };
+        let conflict = current_hash != fc.expected;
+        if conflict {
+            conflicts.push(rel.clone());
+        }
+        let action = match (fc.target.is_some(), fc.expected.is_some()) {
+            (false, true) => "delete (undo create)",
+            (true, false) => "recreate (undo delete)",
+            (true, true) => "restore previous content",
+            (false, false) => "no-op",
+        }
+        .to_string();
+        files.push(RewindPreviewFile {
+            path: rel,
+            action,
+            conflict,
+        });
+    }
+    RewindPreviewResponse {
+        target_entry_id: target_entry_id.0.clone(),
+        removed_items: discarded.len(),
+        files,
+        conflicts,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct RewindOutcome {
     pub restored_files: usize,
@@ -332,6 +382,7 @@ mod tests {
             parent: None,
             provider: "mock".into(),
             model: "mock".into(),
+            effort: None,
             mode: PermissionMode::Default,
             leaf,
             leaf_authoritative: true,

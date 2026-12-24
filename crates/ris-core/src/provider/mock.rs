@@ -422,6 +422,7 @@ mod tests {
             messages: vec![crate::provider::Message::user("hi")],
             tools: vec![],
             max_output_tokens: 100,
+            effort: None,
         };
         let mut stream = p.stream(req).await.unwrap();
         let mut text = String::new();
@@ -454,6 +455,7 @@ mod tests {
             messages: vec![],
             tools: vec![],
             max_output_tokens: 10,
+            effort: None,
         };
         assert!(matches!(
             p.stream(req).await,
@@ -470,6 +472,7 @@ mod tests {
             messages: vec![crate::provider::Message::user("demo")],
             tools: vec![],
             max_output_tokens: 100,
+            effort: None,
         };
         let mut stream = p.stream(req0).await.unwrap();
         let mut saw_tool = false;

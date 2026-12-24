@@ -36,13 +36,32 @@ pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
             "/api/v1/sessions",
             get(crate::list_sessions).post(create_session_mote),
         )
+        .route("/api/v1/sessions/search", get(crate::search_sessions))
+        .route("/api/v1/skills", get(crate::list_skills))
+        .route("/api/v1/mcp", get(crate::list_mcp))
         .route(
             "/api/v1/sessions/{id}",
             get(crate::get_session).delete(crate::delete_session_handler),
         )
         .route("/api/v1/sessions/{id}/state", get(get_session_state))
         .route("/api/v1/sessions/{id}/messages", post(post_message_mote))
+        .route("/api/v1/sessions/{id}/prompt", post(post_prompt_mote))
         .route("/api/v1/sessions/{id}/cancel", post(crate::cancel_turn))
+        .route("/api/v1/sessions/{id}/compact", post(crate::compact))
+        .route("/api/v1/sessions/{id}/effort", post(crate::set_effort))
+        .route("/api/v1/sessions/{id}/rename", post(crate::rename_session))
+        .route("/api/v1/sessions/{id}/usage", get(crate::session_usage))
+        .route("/api/v1/sessions/{id}/changes", get(crate::session_changes))
+        .route(
+            "/api/v1/sessions/{id}/queue",
+            get(crate::get_queue).delete(crate::clear_queue),
+        )
+        .route(
+            "/api/v1/sessions/{id}/goal",
+            get(crate::get_goal)
+                .post(crate::start_goal)
+                .delete(crate::stop_goal),
+        )
         .route("/api/v1/sessions/{id}/runs", get(crate::list_runs))
         .route(
             "/api/v1/sessions/{id}/runs/{turn_id}/retry",
@@ -58,6 +77,10 @@ pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
         )
         .route("/api/v1/sessions/{id}/events", get(crate::session_events))
         .route("/api/v1/sessions/{id}/rewind", post(crate::rewind))
+        .route(
+            "/api/v1/sessions/{id}/rewind/preview",
+            post(crate::rewind_preview),
+        )
         .route("/api/v1/sessions/{id}/fork", post(crate::fork))
         .route(
             "/api/v1/sessions/{id}/artifacts/publish",
@@ -204,6 +227,39 @@ async fn post_message_mote(
     let mode = map_mote_submit_mode(req.mode.as_deref())?;
     let native = SubmitRequest {
         text: req.text,
+        images: req.images,
+        mode,
+        client_id: req.client_id,
+        idempotency_key: req.idempotency_key,
+        output_schema: req.output_schema,
+    };
+    let resp = crate::post_message(State(state), Path(id), headers, Json(native)).await?;
+    Ok(resp)
+}
+
+#[derive(Deserialize)]
+struct MotePromptRequest {
+    #[serde(alias = "text")]
+    prompt: String,
+    #[serde(default)]
+    images: Vec<InputImage>,
+    #[serde(alias = "mode")]
+    queue_mode: Option<String>,
+    client_id: Option<String>,
+    idempotency_key: Option<String>,
+    output_schema: Option<serde_json::Value>,
+}
+
+async fn post_prompt_mote(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(_q): Query<std::collections::HashMap<String, String>>,
+    Json(req): Json<MotePromptRequest>,
+) -> Result<Response, ApiError> {
+    let mode = map_mote_submit_mode(req.queue_mode.as_deref())?;
+    let native = SubmitRequest {
+        text: req.prompt,
         images: req.images,
         mode,
         client_id: req.client_id,

@@ -59,11 +59,12 @@ impl ProviderError {
         }
         match status {
             401 | 403 => ProviderError::Authentication(message),
+            413 => ProviderError::ContextLengthExceeded(format!("HTTP 413: {message}")),
             429 => ProviderError::RateLimited {
                 message,
                 retry_after_ms,
             },
-            400 | 404 | 409 | 413 | 422 => {
+            400 | 404 | 409 | 422 => {
                 ProviderError::InvalidRequest(format!("HTTP {status}: {message}"))
             }
             s if s >= 500 => ProviderError::Server { status: s, message },

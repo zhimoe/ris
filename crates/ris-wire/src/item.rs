@@ -93,16 +93,11 @@ pub enum ItemKind {
 
 impl Item {
     pub fn new(kind: ItemKind, turn_id: Option<TurnId>) -> Self {
-        let status = match &kind {
-            ItemKind::ToolCall { .. } => ItemStatus::Running,
-            ItemKind::Compaction { .. } => ItemStatus::Running,
-            _ => ItemStatus::Running,
-        };
         Self {
             id: ItemId::new(),
             turn_id,
             kind,
-            status,
+            status: ItemStatus::Running,
             created_at: now_ms(),
             completed_at: None,
         }

@@ -3,8 +3,8 @@
 //! `TuiAction`s and executed by the run loop.
 
 use crate::command::{
-    COMMANDS, SlashCommand, canonical_command, filter_commands, find_command, parse_slash,
-    search_commands,
+    COMMANDS, ParsedGoalCommand, SlashCommand, canonical_command, filter_commands, find_command,
+    parse_goal_args, parse_slash, search_commands,
 };
 use crate::host::{ActionResult, TuiAction};
 use crate::text::{format_tokens, slice_columns, text_width};
@@ -45,6 +45,7 @@ pub struct SessionView {
     pub context: ContextUsage,
     pub git_branch: Option<String>,
     pub last_seq: u64,
+    pub active_goal: Option<GoalState>,
 }
 
 impl SessionView {
@@ -56,6 +57,7 @@ impl SessionView {
             context: s.context,
             git_branch: s.git_branch,
             last_seq: s.last_seq,
+            active_goal: s.active_goal,
         }
     }
 }
@@ -730,7 +732,17 @@ impl App {
                 return;
             }
             KeyCode::Esc => {
-                if self.running {
+                let goal_running = self
+                    .session
+                    .active_goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Running);
+                if goal_running {
+                    self.emit(TuiAction::StopGoal {
+                        session_id: self.session_id(),
+                    });
+                    self.activity = "Stopping goal…".into();
+                } else if self.running {
                     self.emit(TuiAction::Cancel {
                         session_id: self.session_id(),
                     });
@@ -767,6 +779,8 @@ impl App {
                     };
                     self.input.set_text(completion);
                     self.slash_selected = 0;
+                } else if self.try_complete_at_mention() {
+                    // Completed an `@file` reference in place.
                 }
                 return;
             }
@@ -875,6 +889,30 @@ impl App {
             return;
         }
         let trimmed = self.input.text.trim().to_string();
+        // Local `!cmd` shell escape (does not invoke the model; blocked in Plan mode).
+        if let Some(shell_cmd) = trimmed.strip_prefix('!') {
+            let shell_cmd = shell_cmd.trim();
+            if shell_cmd.is_empty() {
+                self.toast(NoticeLevel::Error, "Usage: !<shell command>");
+                return;
+            }
+            if self.session.meta.mode == PermissionMode::Plan {
+                self.toast(
+                    NoticeLevel::Warn,
+                    "Local `!cmd` shell escape is blocked in Plan mode.",
+                );
+                return;
+            }
+            let full = self.input.take_text();
+            self.input.push_history(&full, MAX_HISTORY);
+            self.write_history_line(&full);
+            self.toast(NoticeLevel::Info, format!("Running: {shell_cmd}"));
+            self.emit(TuiAction::ShellEscape {
+                session_id,
+                command: shell_cmd.to_string(),
+            });
+            return;
+        }
         // Slash commands run locally.
         if trimmed.starts_with('/') {
             let suggestions = self.slash_suggestions();
@@ -965,9 +1003,23 @@ impl App {
         match name {
             "help" => self.overlay = Some(Overlay::Info(topic_help(args, self.manages_providers))),
             "new" | "clear" => {
-                self.emit(TuiAction::CreateSession);
+                if self.running {
+                    self.toast(
+                        NoticeLevel::Warn,
+                        "Stop the current turn (Esc) before starting a new session.",
+                    );
+                } else {
+                    self.emit(TuiAction::CreateSession);
+                }
             }
-            "sessions" | "resume" => {
+            "sessions" | "resume" | "search" => {
+                if self.running && name != "search" {
+                    self.toast(
+                        NoticeLevel::Warn,
+                        "Stop the current turn (Esc) before switching sessions.",
+                    );
+                    return;
+                }
                 let query = args.trim();
                 if !query.is_empty() {
                     let matches: Vec<&SessionSummary> = self
@@ -1073,20 +1125,20 @@ impl App {
             }
             "mode" => {
                 if args.trim().is_empty() {
-                    let items: Vec<(String, PermissionMode)> =
-                        [PermissionMode::Default, PermissionMode::Yolo]
-                            .into_iter()
-                            .map(|m| {
-                                (
-                                    format!(
-                                        "{} — {}",
-                                        Theme::mode_label(m),
-                                        Theme::mode_description(m)
-                                    ),
-                                    m,
-                                )
-                            })
-                            .collect();
+                    let items: Vec<(String, PermissionMode)> = [
+                        PermissionMode::Default,
+                        PermissionMode::Yolo,
+                        PermissionMode::AcceptEdits,
+                        PermissionMode::Plan,
+                    ]
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("{} — {}", Theme::mode_label(m), Theme::mode_description(m)),
+                            m,
+                        )
+                    })
+                    .collect();
                     self.overlay = Some(Overlay::Modes(PickerState::new(
                         "Permission mode",
                         items,
@@ -1097,7 +1149,10 @@ impl App {
                         Some(mode) => self.emit(TuiAction::SetMode { session_id, mode }),
                         None => self.toast(
                             NoticeLevel::Error,
-                            format!("Unknown mode `{}`. Use auto or yolo.", args.trim()),
+                            format!(
+                                "Unknown mode `{}`. Use auto, yolo, accept-edits, or plan.",
+                                args.trim()
+                            ),
                         ),
                     }
                 }
@@ -1106,6 +1161,182 @@ impl App {
                 session_id,
                 mode: PermissionMode::Plan,
             }),
+            "effort" | "thinking" => {
+                let raw = args.trim();
+                if raw.is_empty() {
+                    let cur = self.session.meta.effort.as_deref().unwrap_or("default");
+                    self.toast(
+                        NoticeLevel::Info,
+                        format!(
+                            "Current effort: {cur}. Use /effort low|medium|high|max|off|default"
+                        ),
+                    );
+                } else {
+                    let effort = if matches!(
+                        raw.to_ascii_lowercase().as_str(),
+                        "default" | "auto" | "reset"
+                    ) {
+                        None
+                    } else {
+                        Some(raw.to_ascii_lowercase())
+                    };
+                    self.emit(TuiAction::SetEffort { session_id, effort });
+                }
+            }
+            "goal" => match parse_goal_args(args) {
+                Ok(ParsedGoalCommand::Status) => {
+                    if let Some(g) = self.session.active_goal.clone() {
+                        self.show_goal_modal(&g);
+                    } else {
+                        self.emit(TuiAction::GoalStatus { session_id });
+                    }
+                }
+                Ok(ParsedGoalCommand::Stop) => {
+                    self.emit(TuiAction::StopGoal { session_id });
+                }
+                Ok(ParsedGoalCommand::Start(spec)) => {
+                    self.emit(TuiAction::StartGoal { session_id, spec });
+                }
+                Err(msg) => self.toast(NoticeLevel::Error, msg),
+            },
+            "changes" => {
+                self.emit(TuiAction::SessionChanges { session_id });
+            }
+            "diff" => {
+                self.emit(TuiAction::InspectInfo {
+                    session_id,
+                    topic: "diff".into(),
+                    arg: args.trim().to_string(),
+                });
+            }
+            "review" => {
+                if self.running {
+                    self.toast(
+                        NoticeLevel::Warn,
+                        "Wait for the current turn before starting /review.",
+                    );
+                    return;
+                }
+                let scope = args.trim();
+                let prompt = if scope.is_empty() {
+                    "Review the current working tree changes (`git_status` and `git_diff`). Focus on bugs, security issues, missing edge cases, and test gaps. Keep findings concise and actionable.".to_string()
+                } else {
+                    format!(
+                        "Review the current changes scoped to `{scope}` (`git_diff`). Focus on bugs, security issues, missing edge cases, and test gaps. Keep findings concise and actionable."
+                    )
+                };
+                self.activity = "Starting review…".into();
+                self.emit(TuiAction::Submit {
+                    session_id,
+                    req: SubmitRequest {
+                        text: prompt,
+                        images: vec![],
+                        mode: SubmitMode::StartOrReject,
+                        client_id: None,
+                        idempotency_key: None,
+                        output_schema: None,
+                    },
+                });
+            }
+            "rename" | "name" => {
+                let title = args.trim();
+                if title.is_empty() {
+                    self.toast(NoticeLevel::Error, "Usage: /rename <title>");
+                } else {
+                    self.emit(TuiAction::RenameSession {
+                        session_id,
+                        title: title.to_string(),
+                    });
+                }
+            }
+            "expand" => match args.trim().to_ascii_lowercase().as_str() {
+                "all" | "open" | "" => {
+                    self.verbose_tools = true;
+                    self.show_thinking = true;
+                    for it in &self.session.items {
+                        if matches!(it.kind, ItemKind::UserMessage { .. }) {
+                            self.expanded_turns.insert(it.id.clone());
+                        } else {
+                            self.expanded_items.insert(it.id.clone());
+                        }
+                    }
+                    self.toast(NoticeLevel::Info, "Expanded all turns and details");
+                }
+                "collapse" | "close" | "none" => {
+                    self.verbose_tools = false;
+                    self.show_thinking = false;
+                    self.expanded_turns.clear();
+                    self.expanded_items.clear();
+                    self.toast(NoticeLevel::Info, "Collapsed all turns and details");
+                }
+                other => self.toast(
+                    NoticeLevel::Error,
+                    format!("Unknown /expand arg `{other}`; use `all` or `collapse`."),
+                ),
+            },
+            "copy" => {
+                let last_reply = self
+                    .session
+                    .items
+                    .iter()
+                    .rev()
+                    .find_map(|it| match &it.kind {
+                        ItemKind::AgentMessage { text } if !text.trim().is_empty() => {
+                            Some(text.as_str())
+                        }
+                        _ => None,
+                    });
+                let Some(reply) = last_reply else {
+                    self.toast(NoticeLevel::Info, "No assistant reply to copy yet.");
+                    return;
+                };
+                let target = if args.trim().eq_ignore_ascii_case("code") {
+                    extract_last_code_block(reply).unwrap_or_else(|| reply.to_string())
+                } else {
+                    reply.to_string()
+                };
+                let chars = target.chars().count();
+                self.clipboard = Some(target);
+                self.toast(
+                    NoticeLevel::Info,
+                    format!("Copied {chars} chars to clipboard"),
+                );
+            }
+            "memory" | "skills" | "mcp" | "doctor" => {
+                self.emit(TuiAction::InspectInfo {
+                    session_id,
+                    topic: name.to_string(),
+                    arg: args.trim().to_string(),
+                });
+            }
+            "usage" | "cost" => {
+                let m = &self.session.meta;
+                let lines = vec![
+                    format!("Model: {}/{}", m.provider, m.model),
+                    format!("Effort: {}", m.effort.as_deref().unwrap_or("default")),
+                    format!(
+                        "Context: {} / {} tokens ({}%)",
+                        format_tokens(self.session.context.used_tokens),
+                        format_tokens(self.session.context.context_window as u64),
+                        self.session.context.percent()
+                    ),
+                    format!("Input tokens: {}", format_tokens(m.usage.input_tokens)),
+                    format!("Output tokens: {}", format_tokens(m.usage.output_tokens)),
+                    format!(
+                        "Cache read tokens: {}",
+                        format_tokens(m.usage.cache_read_tokens)
+                    ),
+                    format!(
+                        "Estimated cost: ${:.4}",
+                        self.session.context.cost_usd.max(m.cost_usd)
+                    ),
+                ];
+                self.overlay = Some(Overlay::Info(InfoModal {
+                    title: "Usage & Cost".into(),
+                    lines,
+                    scroll: 0,
+                }));
+            }
             "compact" => {
                 if self.running {
                     self.toast(NoticeLevel::Warn, "Cannot compact while a turn is running");
@@ -1116,6 +1347,23 @@ impl App {
             "rewind" => {
                 if self.running {
                     self.toast(NoticeLevel::Warn, "Stop the current turn before rewinding");
+                    return;
+                }
+                if args.trim().eq_ignore_ascii_case("preview") {
+                    if let Some(last_user) = self
+                        .session
+                        .items
+                        .iter()
+                        .rev()
+                        .find(|it| matches!(it.kind, ItemKind::UserMessage { .. }))
+                    {
+                        self.emit(TuiAction::RewindPreview {
+                            session_id,
+                            entry_id: EntryId::from(last_user.id.0.clone()),
+                        });
+                    } else {
+                        self.toast(NoticeLevel::Info, "Nothing to rewind yet");
+                    }
                     return;
                 }
                 let items: Vec<(String, RewindChoice)> = self
@@ -1508,6 +1756,16 @@ impl App {
                 }
                 _ => self.overlay = Some(Overlay::Modes(p)),
             },
+            Overlay::Rewind(p) if key.code == KeyCode::Char('p') && ctrl => {
+                if let Some(choice) = p.current().cloned() {
+                    self.emit(TuiAction::RewindPreview {
+                        session_id: self.session_id(),
+                        entry_id: choice.entry_id,
+                    });
+                } else {
+                    self.overlay = Some(Overlay::Rewind(p));
+                }
+            }
             Overlay::Rewind(mut p) => match list_nav(&mut p, key) {
                 ListNav::Cancel => {}
                 ListNav::Enter => {
@@ -2009,6 +2267,14 @@ impl App {
                 self.session.meta.model = model.clone();
                 self.toast(NoticeLevel::Info, format!("Model: {provider}/{model}"));
             }
+            EventPayload::EffortChanged { effort } => {
+                self.session.meta.effort = effort.clone();
+                let label = effort.as_deref().unwrap_or("default");
+                self.toast(NoticeLevel::Info, format!("Effort: {label}"));
+            }
+            EventPayload::GoalUpdated { goal } => {
+                self.session.active_goal = Some(goal);
+            }
             EventPayload::TitleChanged { title } => {
                 self.session.meta.title = title;
             }
@@ -2018,6 +2284,7 @@ impl App {
                 let context = self.session.context.clone();
                 let branch = self.session.git_branch.clone();
                 let last_seq = self.session.last_seq;
+                let active_goal = self.session.active_goal.clone();
                 self.session = SessionView {
                     meta,
                     items,
@@ -2025,6 +2292,7 @@ impl App {
                     context,
                     git_branch: branch,
                     last_seq,
+                    active_goal,
                 };
             }
             EventPayload::PlanUpdated { todos } => {
@@ -2150,6 +2418,37 @@ impl App {
                 Ok(()) => self.toast(NoticeLevel::Info, "Default saved for future launches"),
                 Err(e) => self.toast(NoticeLevel::Error, e),
             },
+            ActionResult::InfoModal { title, lines } => {
+                self.overlay = Some(Overlay::Info(InfoModal {
+                    title,
+                    lines,
+                    scroll: 0,
+                }));
+            }
+            ActionResult::GoalState(res) => match res {
+                Ok(Some(goal)) => {
+                    let is_terminal = goal.status.is_terminal();
+                    self.session.active_goal = Some(goal.clone());
+                    if is_terminal || !self.running {
+                        self.show_goal_modal(&goal);
+                    } else {
+                        self.toast(
+                            NoticeLevel::Info,
+                            format!(
+                                "Goal {} (cycle {}/{})",
+                                goal.status.as_str(),
+                                goal.cycle.max(1),
+                                goal.max_cycles
+                            ),
+                        );
+                    }
+                }
+                Ok(None) => self.toast(
+                    NoticeLevel::Info,
+                    "No active or recent goal in this session.",
+                ),
+                Err(e) => self.toast(NoticeLevel::Error, format!("Goal error: {e}")),
+            },
             ActionResult::Unit(label, res) => {
                 if let Err(e) = res {
                     let prefix = label.unwrap_or_else(|| "Action failed".into());
@@ -2234,6 +2533,8 @@ impl App {
             self.pending_questions.clear();
             self.pending_submit_text = None;
             self.slash_selected = 0;
+            self.expanded_turns.clear();
+            self.expanded_items.clear();
             self.scroll = ScrollState::default();
             self.toast = None;
             self.running = snap.running;
@@ -2306,6 +2607,7 @@ impl SessionView {
                 parent: None,
                 provider: String::new(),
                 model: String::new(),
+                effort: None,
                 mode: PermissionMode::Default,
                 leaf: None,
                 leaf_authoritative: true,
@@ -2318,6 +2620,7 @@ impl SessionView {
             context: ContextUsage::default(),
             git_branch: None,
             last_seq: 0,
+            active_goal: None,
         }
     }
 }
@@ -2431,10 +2734,11 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
             ("Enter", "Send a message or steer a running turn"),
             (
                 "Tab",
-                "Complete a command or queue a follow-up during a turn",
+                "Complete `/cmd` or `@file`, or queue a follow-up during a turn",
             ),
+            ("!cmd", "Run a local workspace shell command directly"),
             ("Shift+Enter / Ctrl+J", "Insert a newline"),
-            ("Esc", "Dismiss the current menu or stop a turn"),
+            ("Esc", "Dismiss menu, stop a turn, or stop an active /goal"),
             ("Ctrl+C", "Cancel, clear input or press twice to exit"),
             ("Ctrl+P", "Open the command palette"),
             ("Shift+Tab", "Cycle auto ↔ yolo"),
@@ -2463,5 +2767,198 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
         title: "Help".into(),
         lines,
         scroll: 0,
+    }
+}
+
+fn extract_last_code_block(markdown: &str) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut cur = Vec::new();
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_fence {
+                blocks.push(cur.join("\n"));
+                cur.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+        } else if in_fence {
+            cur.push(line);
+        }
+    }
+    blocks.into_iter().rev().find(|b| !b.trim().is_empty())
+}
+
+impl App {
+    fn show_goal_modal(&mut self, goal: &GoalState) {
+        let mut lines = vec![
+            format!("Status:\t{}", goal.status.as_str()),
+            format!("Cycle:\t{} / {}", goal.cycle.max(1), goal.max_cycles),
+            format!("Goal:\t{}", goal.goal),
+            format!(
+                "Stats:\t{} steps · {} tools · ${:.4}",
+                goal.total_steps, goal.total_tool_calls, goal.total_cost_usd
+            ),
+        ];
+        if let Some(cmd) = &goal.verify_command {
+            let state = match &goal.last_verify_summary {
+                Some(s) if goal.last_verify_ok => format!("PASS ({s})"),
+                Some(s) => format!("FAIL ({s})"),
+                None => "pending".into(),
+            };
+            lines.push(format!("Verify:\t`{cmd}` — {state}"));
+        }
+        if let Some(err) = &goal.last_error {
+            lines.push(format!("Last error:\t{err}"));
+        }
+        if !goal.milestones.is_empty() {
+            lines.push(String::new());
+            lines.push("## Milestones".into());
+            for m in &goal.milestones {
+                lines.push(format!("  - {m}"));
+            }
+        }
+        if !goal.dead_ends.is_empty() {
+            lines.push(String::new());
+            lines.push("## Dead ends".into());
+            for d in &goal.dead_ends {
+                lines.push(format!("  - {d}"));
+            }
+        }
+        self.overlay = Some(Overlay::Info(InfoModal {
+            title: "Goal Status".into(),
+            lines,
+            scroll: 0,
+        }));
+    }
+
+    /// Complete an active `@path` token at the cursor against files in the
+    /// current session workspace.
+    fn try_complete_at_mention(&mut self) -> bool {
+        let cursor = self.input.cursor.min(self.input.text.len());
+        let before = &self.input.text[..cursor];
+        let Some(at_pos) = before.rfind('@') else {
+            return false;
+        };
+        if at_pos > 0 {
+            let prev = before[..at_pos].chars().next_back().unwrap_or(' ');
+            if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{' | ',') {
+                return false;
+            }
+        }
+        let prefix = &before[at_pos + 1..];
+        if prefix.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let ws = std::path::Path::new(&self.session.meta.cwd);
+        if !ws.is_dir() {
+            return false;
+        }
+        let matches = collect_mention_candidates(ws, prefix, 12);
+        let Some(first) = matches.first() else {
+            return false;
+        };
+        let replacement = if first.contains(' ') {
+            format!("@\"{first}\" ")
+        } else {
+            format!("@{first} ")
+        };
+        let after = self.input.text[cursor..].to_string();
+        let mut next = String::with_capacity(at_pos + replacement.len() + after.len());
+        next.push_str(&self.input.text[..at_pos]);
+        next.push_str(&replacement);
+        let new_cursor = next.len();
+        next.push_str(&after);
+        self.input.text = next;
+        self.input.cursor = new_cursor;
+        if matches.len() > 1 {
+            let others: Vec<&str> = matches.iter().skip(1).take(4).map(String::as_str).collect();
+            self.toast(
+                NoticeLevel::Info,
+                format!("Completed @{first} (also: {})", others.join(", ")),
+            );
+        }
+        true
+    }
+}
+
+fn collect_mention_candidates(
+    workspace: &std::path::Path,
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let mut files = Vec::new();
+    walk_mention_dir(workspace, workspace, 0, &mut files);
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(u8, String)> = files
+        .into_iter()
+        .filter_map(|rel| {
+            if q.is_empty() {
+                return Some((0, rel));
+            }
+            let lower = rel.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap_or(&lower);
+            if base.starts_with(&q) {
+                Some((0, rel))
+            } else if lower.starts_with(&q) {
+                Some((1, rel))
+            } else if base.contains(&q) {
+                Some((2, rel))
+            } else if lower.contains(&q) {
+                Some((3, rel))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+fn walk_mention_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    const SKIP: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+    ];
+    if depth > 5 || out.len() >= 1_000 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= 1_000 {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if ft.is_dir() {
+            if !SKIP.contains(&name_str.as_ref()) {
+                walk_mention_dir(root, &path, depth + 1, out);
+            }
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
     }
 }

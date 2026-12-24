@@ -268,37 +268,53 @@ impl PolicyEngine {
                 None,
             );
         }
-        // 8. Mode defaults: auto and yolo both allow ordinary workspace writes,
-        // shell commands, network fetches and external tools automatically.
+        // 8. Mode defaults:
+        // - Plan: hard read-only.
+        // - Default (auto): allows ordinary workspace writes, shell, network, external
+        //   (destructive git commands & taint re-approval still prompt).
+        // - AcceptEdits: auto-allows workspace writes, asks for shell, network, external.
+        // - Yolo: bypasses approvals (still bound by plan/protected/dangerous/deny).
         let (decision, detail) = match desc.effect {
             ToolEffect::ReadOnly => (Decision::Allow, "read-only tools are allowed"),
             ToolEffect::WorkspaceWrite => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Default | PermissionMode::AcceptEdits => {
-                    (Decision::Allow, "workspace edits are allowed in auto mode")
+                    (Decision::Allow, "workspace edits are allowed in this mode")
                 }
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
             },
             ToolEffect::Exec => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
-                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                PermissionMode::Default => {
                     (Decision::Allow, "shell execution is allowed in auto mode")
                 }
+                PermissionMode::AcceptEdits => (
+                    Decision::Ask,
+                    "shell execution requires approval in accept-edits mode",
+                ),
             },
             ToolEffect::Network => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
-                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                PermissionMode::Default => {
                     (Decision::Allow, "network access is allowed in auto mode")
                 }
+                PermissionMode::AcceptEdits => (
+                    Decision::Ask,
+                    "network access requires approval in accept-edits mode",
+                ),
             },
             ToolEffect::External => match self.mode {
                 PermissionMode::Plan => (Decision::Deny, "plan mode"),
                 PermissionMode::Yolo => (Decision::Allow, "yolo mode"),
-                PermissionMode::Default | PermissionMode::AcceptEdits => {
+                PermissionMode::Default => {
                     (Decision::Allow, "external tools are allowed in auto mode")
                 }
+                PermissionMode::AcceptEdits => (
+                    Decision::Ask,
+                    "external tools require approval in accept-edits mode",
+                ),
             },
         };
         PolicyDecision::new(
@@ -309,10 +325,55 @@ impl PolicyEngine {
         )
     }
 
+    /// Taint-aware re-approval check once untrusted external content has entered
+    /// the current turn.
+    ///
+    /// - `web_search` skips taint re-approval (keeps turn tainted).
+    /// - `ReadOnly` tools and pure local workspace edits are unaffected.
+    /// - `Network` (`web_fetch`) and `External` (non-read-only MCP) require
+    ///   re-approval in `Default`/`AcceptEdits` unless granted in session.
+    /// - `Exec` requires re-approval only when the shell command has network
+    ///   egress or sensitive-env access risk (sandboxed local tests pass).
+    pub fn taint_reapproval_reason(
+        &self,
+        tool: &str,
+        desc: &PermissionDescriptor,
+        session_granted: bool,
+        sandbox_no_network: bool,
+    ) -> Option<&'static str> {
+        if self.mode == PermissionMode::Yolo || session_granted {
+            return None;
+        }
+        if tool == "web_search" {
+            return None;
+        }
+        match desc.effect {
+            ToolEffect::ReadOnly | ToolEffect::WorkspaceWrite => None,
+            ToolEffect::Network => {
+                Some("tainted turn: external network fetch requires confirmation")
+            }
+            ToolEffect::External => {
+                Some("tainted turn: mutating external tool requires confirmation")
+            }
+            ToolEffect::Exec => {
+                crate::shell_classify::classify_shell_taint_risk(&desc.summary, sandbox_no_network)
+            }
+        }
+    }
+
     /// Reject any shell command that references sensitive credential stores
     /// (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, Ris `auth.json`),
     /// whether reading (`cat`, `<`, `grep`, `python`) or writing.
     fn shell_sensitive_credential_reason(&self, command: &str) -> Option<String> {
+        let toks = crate::shell_classify::lex_shell_command(command);
+        for tok in &toks {
+            if tok.op {
+                continue;
+            }
+            if let Some(reason) = self.shell_token_sensitive_reason(&tok.text) {
+                return Some(reason);
+            }
+        }
         for segment in command.split([';', '&', '|', '\n']) {
             for tok in segment.split_whitespace() {
                 if let Some(reason) = self.shell_token_sensitive_reason(tok) {
@@ -419,22 +480,38 @@ impl PolicyEngine {
         None
     }
 
-    /// Shell-aware protected path check: only reject commands that perform a
-    /// write-like operation (redirection, mutating command, `sed -i`, `-delete`)
+    /// Shell-aware protected path check: reject commands that perform a
+    /// write-like operation (redirection, mutating command, `sed -i`, `-delete`,
+    /// `git config` writes, `sh -c`/`eval` nesting, interpreter writes)
     /// touching `.git` or a protected home directory. Commands like
-    /// `cat .git/HEAD` or `grep -r --exclude-dir=.git` remain allowed.
+    /// `cat .git/HEAD`, `git status`, `git config --list` remain allowed.
     fn shell_protected_write_reason(&self, command: &str) -> Option<String> {
-        for segment in command.split([';', '&', '|', '\n']) {
-            let tokens: Vec<&str> = segment.split_whitespace().collect();
-            if tokens.is_empty() {
+        if let Some(reason) = crate::shell_classify::classify_protected_git_command(command) {
+            return Some(reason.to_string());
+        }
+        let toks = crate::shell_classify::lex_shell_command(command);
+        for (i, tok) in toks.iter().enumerate() {
+            if tok.op
+                && matches!(tok.text.as_str(), ">" | ">>" | ">|")
+                && let Some(next) = toks.get(i + 1)
+                && !next.op
+                && let Some(reason) = self.shell_token_protected_reason(&next.text)
+            {
+                return Some(reason);
+            }
+        }
+        for stmt in crate::shell_classify::split_shell_statements(&toks) {
+            let idx = crate::shell_classify::skip_command_wrappers(&stmt);
+            if idx >= stmt.len() {
                 continue;
             }
-            let cmd = tokens[0]
+            let slice = &stmt[idx..];
+            let cmd = slice[0]
                 .rsplit('/')
                 .next()
-                .unwrap_or(tokens[0])
+                .unwrap_or(&slice[0])
                 .to_ascii_lowercase();
-            let lower_tokens: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+            let lower_tokens: Vec<String> = slice.iter().map(|t| t.to_ascii_lowercase()).collect();
             let mutating = matches!(
                 cmd.as_str(),
                 "rm" | "mv"
@@ -446,6 +523,10 @@ impl PolicyEngine {
                     | "chown"
                     | "truncate"
                     | "ln"
+                    | "install"
+                    | "dd"
+                    | "patch"
+                    | "unlink"
             ) || (cmd == "sed"
                 && lower_tokens
                     .iter()
@@ -455,22 +536,12 @@ impl PolicyEngine {
                         .iter()
                         .any(|t| t == "-i" || t.starts_with("-i")))
                 || lower_tokens.iter().any(|t| t == "-delete");
-            let mut protected_reason: Option<String> = None;
-            let mut redirects_to_protected = false;
-            for (i, tok) in tokens.iter().enumerate() {
-                let next = tokens.get(i + 1).copied();
-                if let Some(reason) = self.shell_token_protected_reason(tok) {
-                    protected_reason = Some(reason);
+            if mutating {
+                for tok in slice {
+                    if let Some(reason) = self.shell_token_protected_reason(tok) {
+                        return Some(reason);
+                    }
                 }
-                if let Some(target) = redirect_target(tok, next)
-                    && let Some(reason) = self.shell_token_protected_reason(target)
-                {
-                    redirects_to_protected = true;
-                    protected_reason = Some(reason);
-                }
-            }
-            if redirects_to_protected || (mutating && protected_reason.is_some()) {
-                return protected_reason;
             }
         }
         None
@@ -496,14 +567,8 @@ impl PolicyEngine {
         None
     }
 
-    fn protected_path_reason(&self, target: &str) -> Option<String> {
-        let rel = target.trim_start_matches("./");
-        let rel_lower = rel.to_ascii_lowercase();
-        if rel_lower == ".git"
-            || rel_lower.starts_with(".git/")
-            || rel_lower.contains("/.git/")
-            || rel_lower.ends_with("/.git")
-        {
+    pub fn protected_path_reason(&self, target: &str) -> Option<String> {
+        if crate::shell_classify::is_git_metadata_path(target) {
             return Some("writing inside `.git` metadata is blocked".into());
         }
         let expanded = expand_home_token(target);
@@ -513,6 +578,31 @@ impl PolicyEngine {
             self.workspace.join(expanded)
         };
         let norm = lexical_normalize(&abs);
+        if crate::shell_classify::is_git_metadata_path(&norm.to_string_lossy()) {
+            return Some("writing inside `.git` metadata is blocked".into());
+        }
+        // Defeat workspace-internal symlinks targeting `.git/...` or protected roots.
+        if let Ok(canon) = abs.canonicalize() {
+            if crate::shell_classify::is_git_metadata_path(&canon.to_string_lossy()) {
+                return Some("writing through symlink into `.git` metadata is blocked".into());
+            }
+            for root in &self.protected_roots {
+                if canon.starts_with(root) {
+                    return Some(format!(
+                        "writing under protected path `{}` is blocked",
+                        root.display()
+                    ));
+                }
+            }
+        } else if let Some(parent) = abs.parent()
+            && let Ok(parent_canon) = parent.canonicalize()
+            && let Some(name) = abs.file_name()
+        {
+            let resolved = parent_canon.join(name);
+            if crate::shell_classify::is_git_metadata_path(&resolved.to_string_lossy()) {
+                return Some("writing through symlink into `.git` metadata is blocked".into());
+            }
+        }
         for root in &self.protected_roots {
             if norm.starts_with(root) {
                 return Some(format!(
@@ -562,18 +652,7 @@ fn expand_home_token(path_part: &str) -> PathBuf {
     PathBuf::from(path_part)
 }
 
-fn redirect_target<'a>(token: &'a str, next: Option<&'a str>) -> Option<&'a str> {
-    let t = token.trim_start_matches(|c: char| c.is_ascii_digit());
-    if t == ">" || t == ">>" || t == ">|" {
-        return next;
-    }
-    t.strip_prefix(">>")
-        .or_else(|| t.strip_prefix(">|"))
-        .or_else(|| t.strip_prefix('>'))
-        .filter(|rest| !rest.is_empty())
-}
-
-fn lexical_normalize(p: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -1009,6 +1088,9 @@ mod tests {
             "tee .git/config",
             "find .git -type f -delete",
             "echo key >> ~/.ssh/authorized_keys",
+            "git config core.hooksPath /tmp/evil",
+            "sh -c 'echo x > .git/config'",
+            "python3 -c \"open('.git/hooks/pre-commit','w').write('x')\"",
         ] {
             let d = p.evaluate("shell", &desc(ToolEffect::Exec, cmd), false);
             assert!(

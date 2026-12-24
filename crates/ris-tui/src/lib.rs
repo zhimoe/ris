@@ -74,6 +74,108 @@ async fn execute_action(
             Some("Model change failed".into()),
             host.set_model(&session_id, &provider, &model).await,
         ),
+        TuiAction::SetEffort { session_id, effort } => ActionResult::Unit(
+            Some("Effort change failed".into()),
+            host.set_effort(&session_id, effort).await.map(|_| ()),
+        ),
+        TuiAction::RenameSession { session_id, title } => ActionResult::Unit(
+            Some("Rename failed".into()),
+            host.rename_session(&session_id, &title).await,
+        ),
+        TuiAction::SessionChanges { session_id } => match host.session_changes(&session_id).await {
+            Ok(changes) => {
+                let mut lines = Vec::new();
+                if changes.is_empty() {
+                    lines.push("No file changes recorded in this session.".into());
+                } else {
+                    lines.push("## Session file changes".into());
+                    for c in changes {
+                        lines.push(format!(
+                            "{}\t{}  +{} -{} ({} edit{})",
+                            c.path,
+                            c.action,
+                            c.added,
+                            c.removed,
+                            c.edit_count,
+                            if c.edit_count == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                ActionResult::InfoModal {
+                    title: "Changes".into(),
+                    lines,
+                }
+            }
+            Err(e) => ActionResult::Unit(Some("Changes failed".into()), Err(e)),
+        },
+        TuiAction::RewindPreview {
+            session_id,
+            entry_id,
+        } => match host.rewind_preview(&session_id, &entry_id).await {
+            Ok(p) => {
+                let mut lines = vec![
+                    format!("Target entry: {}", p.target_entry_id),
+                    format!("Messages/items to discard: {}", p.removed_items),
+                    String::new(),
+                ];
+                if p.files.is_empty() {
+                    lines.push("No workspace files would be modified.".into());
+                } else {
+                    lines.push("## Files to restore".into());
+                    for f in p.files {
+                        let flag = if f.conflict { "  [CONFLICT]" } else { "" };
+                        lines.push(format!("{}\t{}{}", f.path, f.action, flag));
+                    }
+                }
+                if !p.conflicts.is_empty() {
+                    lines.push(String::new());
+                    lines.push(format!(
+                        "Warning: {} file(s) changed on disk since the agent edited them; rewind will refuse unless resolved.",
+                        p.conflicts.len()
+                    ));
+                }
+                ActionResult::InfoModal {
+                    title: "Rewind Preview (dry-run)".into(),
+                    lines,
+                }
+            }
+            Err(e) => ActionResult::Unit(Some("Rewind preview failed".into()), Err(e)),
+        },
+        TuiAction::StartGoal { session_id, spec } => {
+            ActionResult::GoalState(host.start_goal(&session_id, spec).await.map(Some))
+        }
+        TuiAction::GoalStatus { session_id } => {
+            ActionResult::GoalState(host.goal_status(&session_id).await)
+        }
+        TuiAction::StopGoal { session_id } => {
+            ActionResult::GoalState(host.stop_goal(&session_id).await)
+        }
+        TuiAction::ShellEscape {
+            session_id,
+            command,
+        } => match host.run_shell_escape(&session_id, &command).await {
+            Ok(out) => {
+                let mut lines = vec![format!("$ {command}"), String::new()];
+                if out.trim().is_empty() {
+                    lines.push("(no output)".into());
+                } else {
+                    lines.extend(out.lines().map(str::to_string));
+                }
+                ActionResult::InfoModal {
+                    title: "Shell output".into(),
+                    lines,
+                }
+            }
+            Err(e) => ActionResult::Unit(Some("Shell command failed".into()), Err(e)),
+        },
+        TuiAction::InspectInfo {
+            session_id,
+            topic,
+            arg,
+        } => match host.inspect_info(&session_id, &topic, &arg).await {
+            Ok((title, lines)) => ActionResult::InfoModal { title, lines },
+            Err(e) => ActionResult::Unit(Some(format!("/{topic} failed")), Err(e)),
+        },
         TuiAction::Compact { session_id } => ActionResult::Unit(
             Some("Compact failed".into()),
             host.compact(&session_id).await,

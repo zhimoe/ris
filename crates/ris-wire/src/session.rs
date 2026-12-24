@@ -1,10 +1,98 @@
 use crate::command::{ApprovalRequest, PermissionMode, QuestionRequest};
 use crate::content::InputImage;
 use crate::event::ContextUsage;
-use crate::ids::{EntryId, RequestId, SessionId};
+use crate::ids::{EntryId, SessionId};
 use crate::item::{Item, TodoItem};
 use crate::model::Usage;
 use serde::{Deserialize, Serialize};
+
+/// Status of an autonomous `/goal` outer verification loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    #[default]
+    Running,
+    Completed,
+    Blocked,
+    Cancelled,
+    BudgetExceeded,
+    MaxCycles,
+}
+
+impl GoalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GoalStatus::Running => "running",
+            GoalStatus::Completed => "completed",
+            GoalStatus::Blocked => "blocked",
+            GoalStatus::Cancelled => "cancelled",
+            GoalStatus::BudgetExceeded => "budget_exceeded",
+            GoalStatus::MaxCycles => "max_cycles",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, GoalStatus::Running)
+    }
+}
+
+/// Specification for starting an autonomous `/goal` verification loop on a session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoalSpec {
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    /// Maximum outer cycles (default 8, clamped 1..=30).
+    #[serde(default = "default_goal_max_cycles")]
+    pub max_cycles: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps_per_turn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
+    /// Consecutive cycles with no file changes and no todo progress before blocking (default 2).
+    #[serde(default = "default_goal_no_progress_limit")]
+    pub no_progress_limit: u32,
+}
+
+fn default_goal_max_cycles() -> u32 {
+    8
+}
+
+fn default_goal_no_progress_limit() -> u32 {
+    2
+}
+
+/// Live / most-recent state of a session's `/goal` loop (also persisted into
+/// compaction checkpoints as `[Active Goal Ledger]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GoalState {
+    pub id: String,
+    pub session_id: SessionId,
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    pub status: GoalStatus,
+    pub cycle: u32,
+    pub max_cycles: u32,
+    #[serde(default)]
+    pub total_steps: u32,
+    #[serde(default)]
+    pub total_tool_calls: u32,
+    #[serde(default)]
+    pub total_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub milestones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_ends: Vec<String>,
+    #[serde(default)]
+    pub last_verify_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verify_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub started_at: i64,
+    pub updated_at: i64,
+}
 
 /// Mutable per-session metadata exposed on snapshots and persisted next to the
 /// append-only entry log.
@@ -20,6 +108,9 @@ pub struct SessionMeta {
     pub parent: Option<SessionId>,
     pub provider: String,
     pub model: String,
+    /// Optional per-session reasoning effort (`low`, `medium`, `high`, `max`, `off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub mode: PermissionMode,
     /// Active leaf in the entry tree; `None` means the session is empty.
@@ -70,6 +161,8 @@ pub struct SessionSnapshot {
     pub git_branch: Option<String>,
     #[serde(default)]
     pub pending: PendingRequests,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_goal: Option<GoalState>,
 }
 
 /// A queued follow-up, durable enqueue, or pending steer.
@@ -107,10 +200,4 @@ pub struct PendingRequests {
     pub approvals: Vec<ApprovalRequest>,
     #[serde(default)]
     pub questions: Vec<QuestionRequest>,
-}
-
-/// Requests the TUI/server can forward to a client.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RequestRef {
-    pub request_id: RequestId,
 }

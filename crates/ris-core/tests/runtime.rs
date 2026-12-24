@@ -2840,3 +2840,252 @@ async fn mcp_resources_deferred_catalog_and_partitioned_tool_ordering() {
     assert!(read_res_ok, "expected mcp_read_resource output");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn goal_loop_verifies_and_recovers_across_cycles() {
+    let ws = tempfile::tempdir().unwrap();
+    // Cycle 1: writes wrong content -> verify fails -> Cycle 2: fixes content -> verify passes.
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("write", json!({"path": "flag.txt", "content": "bad\n"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("wrote initial flag"),
+        ScriptedTurn::new()
+            .with_tool("write", json!({"path": "flag.txt", "content": "ok\n"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("fixed flag"),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Yolo).await;
+    let sid = snap.meta.id.clone();
+
+    let state = rt
+        .run_goal_to_completion(
+            &sid,
+            GoalSpec {
+                goal: "Make flag.txt contain ok".into(),
+                verify_command: Some("grep -qx ok flag.txt".into()),
+                max_cycles: 4,
+                max_steps_per_turn: None,
+                max_cost_usd: None,
+                no_progress_limit: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(state.status, GoalStatus::Completed, "{state:?}");
+    assert_eq!(state.cycle, 2);
+    assert!(state.last_verify_ok);
+    assert!(
+        !state.dead_ends.is_empty(),
+        "cycle 1 verify failure should be recorded"
+    );
+    // Verify `[Active Goal Ledger]` was injected into model system prompt.
+    let reqs = mock.requests();
+    assert!(
+        reqs.iter()
+            .any(|r| r.system.join("\n").contains("[Active Goal Ledger]")),
+        "expected Active Goal Ledger in dynamic system prompt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("flag.txt")).unwrap(),
+        "ok\n"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn progressive_413_l1_pruning_recovers_without_compaction_call() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("big.txt"), "A".repeat(4_000)).unwrap();
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("read", json!({"path": "big.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("turn 1 done"),
+        ScriptedTurn::text("turn 2 done"),
+        // Turn 3 hits HTTP 413 -> L1 aggressive pruning clears turn 1's big tool result -> retry succeeds!
+        ScriptedTurn::fail_start(ProviderError::from_http_status(
+            413,
+            "payload too large",
+            None,
+        )),
+        ScriptedTurn::text("recovered via L1 pruning"),
+    ];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    for msg in ["first", "second", "third"] {
+        rt.submit(&sid, submit_req(msg)).await.unwrap();
+        let (_evs, done) = collect_turn(&mut sub).await;
+        assert_eq!(
+            done.status,
+            TurnStatus::Completed,
+            "{msg}: {:?}",
+            done.error
+        );
+    }
+    let reqs = mock.requests();
+    let last_req_json = serde_json::to_string(&reqs.last().unwrap().messages).unwrap();
+    assert!(
+        last_req_json.contains("old tool output omitted"),
+        "expected L1 pruned placeholder in retried request: {last_req_json}"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn semantic_loop_guard_stops_repeated_identical_tool_errors() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut scripts = Vec::new();
+    for _ in 0..8 {
+        scripts.push(
+            ScriptedTurn::new()
+                .with_tool("read", json!({"path": "does-not-exist.txt"}))
+                .with_stop(StopReason::ToolUse),
+        );
+    }
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    rt.submit(&sid, submit_req("read missing file"))
+        .await
+        .unwrap();
+    let (_evs, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Failed);
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Loop detected"),
+        "expected loop_detected error, got: {:?}",
+        done.error
+    );
+    assert!(
+        mock.requests().len() <= 4,
+        "loop guard must stop early instead of burning all steps"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn apply_patch_delete_move_and_rewind_preview_roundtrip() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(ws.path().join("obsolete.txt"), "bye\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n one\n-two\n+TWO\n*** Add File: b.txt\n+fresh\n*** End Patch";
+    let scripts = vec![
+        ScriptedTurn::new()
+            .with_tool("read", json!({"path": "a.txt"}))
+            .with_tool("read", json!({"path": "obsolete.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::new()
+            .with_tool("apply_patch", json!({"patch": patch}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::new()
+            .with_tool("move_file", json!({"src": "b.txt", "dst": "moved.txt"}))
+            .with_tool("delete_file", json!({"path": "obsolete.txt"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("all done"),
+    ];
+    let (rt, _mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Yolo).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    rt.submit(&sid, submit_req("patch move delete"))
+        .await
+        .unwrap();
+    let (_evs, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed, "{:?}", done.error);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "one\nTWO\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("moved.txt")).unwrap(),
+        "fresh\n"
+    );
+    assert!(!ws.path().join("b.txt").exists());
+    assert!(!ws.path().join("obsolete.txt").exists());
+
+    let changes = rt.session_changes(&sid).await.unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.path == "a.txt" && c.action == "modified")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.path == "moved.txt" && c.action == "created")
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.path == "obsolete.txt" && c.action == "deleted")
+    );
+
+    let after_snap = rt.snapshot(&sid).await.unwrap();
+    let first_user = after_snap
+        .items
+        .iter()
+        .find(|i| matches!(i.kind, ItemKind::UserMessage { .. }))
+        .unwrap();
+    let entry_id = EntryId::from(first_user.id.0.clone());
+    let preview = rt.rewind_preview(&sid, entry_id.clone()).await.unwrap();
+    assert!(preview.conflicts.is_empty(), "{preview:?}");
+    assert!(preview.files.len() >= 3, "{preview:?}");
+
+    rt.rewind(&sid, entry_id).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("obsolete.txt")).unwrap(),
+        "bye\n"
+    );
+    assert!(!ws.path().join("moved.txt").exists());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn at_file_mentions_and_per_session_effort_propagate_to_model_request() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ws.path().join("guide.md"),
+        "# Secretless Guide\nHello world\n",
+    )
+    .unwrap();
+    let scripts = vec![ScriptedTurn::text("summarized")];
+    let (rt, mock) = setup(ws.path(), scripts).await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+
+    let eff = rt.set_effort(&sid, Some("high".into())).await.unwrap();
+    assert_eq!(eff.as_deref(), Some("high"));
+
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("Summarize @guide.md please"))
+        .await
+        .unwrap();
+    let (_evs, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].effort.as_deref(), Some("high"));
+    let user_msg_json = serde_json::to_string(&reqs[0].messages).unwrap();
+    assert!(
+        user_msg_json.contains("<mentioned_file path=\\\"guide.md\\\">")
+            && user_msg_json.contains("Secretless Guide"),
+        "expected @guide.md content injected into request: {user_msg_json}"
+    );
+    rt.shutdown().await;
+}

@@ -86,6 +86,45 @@ impl TuiHost for RemoteHost {
         self.client.set_model(id, provider, model).await.map_err(e)
     }
 
+    async fn set_effort(
+        &self,
+        id: &SessionId,
+        effort: Option<String>,
+    ) -> Result<Option<String>, String> {
+        self.client
+            .set_effort(id, effort.as_deref())
+            .await
+            .map_err(e)
+    }
+
+    async fn rename_session(&self, id: &SessionId, title: &str) -> Result<(), String> {
+        self.client.rename_session(id, title).await.map_err(e)
+    }
+
+    async fn session_changes(&self, id: &SessionId) -> Result<Vec<FileChangeSummary>, String> {
+        self.client.session_changes(id).await.map_err(e)
+    }
+
+    async fn rewind_preview(
+        &self,
+        id: &SessionId,
+        entry_id: &EntryId,
+    ) -> Result<RewindPreviewResponse, String> {
+        self.client.rewind_preview(id, entry_id).await.map_err(e)
+    }
+
+    async fn start_goal(&self, id: &SessionId, spec: GoalSpec) -> Result<GoalState, String> {
+        self.client.start_goal(id, &spec).await.map_err(e)
+    }
+
+    async fn goal_status(&self, id: &SessionId) -> Result<Option<GoalState>, String> {
+        self.client.goal_status(id).await.map_err(e)
+    }
+
+    async fn stop_goal(&self, id: &SessionId) -> Result<Option<GoalState>, String> {
+        self.client.stop_goal(id).await.map_err(e)
+    }
+
     async fn compact(&self, id: &SessionId) -> Result<(), String> {
         self.client.compact(id).await.map_err(e)
     }

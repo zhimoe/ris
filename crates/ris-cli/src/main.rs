@@ -70,6 +70,9 @@ struct Cli {
     /// Trust project endpoints, hooks and local MCP servers.
     #[arg(long, global = true)]
     trust_project: bool,
+    /// Run a one-shot headless prompt and exit (shortcut for `ris run`).
+    #[arg(short = 'p', long = "print", value_name = "PROMPT")]
+    print_prompt: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -125,12 +128,14 @@ enum Commands {
     Doctor,
     /// Create a starter .ris/config.toml and AGENTS.md.
     Init(InitArgs),
+    /// Manage persistent trust for a project workspace.
+    Trust(TrustArgs),
     /// Internal mock MCP stdio server used by tests and demos.
     #[command(name = "debug-mcp-server", hide = true)]
     DebugMcpServer,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Default)]
 struct RunArgs {
     /// Omit to read the prompt from stdin.
     #[arg(value_name = "PROMPT")]
@@ -147,6 +152,30 @@ struct RunArgs {
     /// Validate the final response against a JSON Schema.
     #[arg(long, value_name = "JSON_OR_PATH")]
     output_schema: Option<String>,
+    /// Write the final response to a file.
+    #[arg(long, value_name = "PATH")]
+    output_file: Option<String>,
+    /// Attach an image file (repeatable).
+    #[arg(long = "image", value_name = "PATH")]
+    images: Vec<String>,
+    /// Run in autonomous goal loop mode.
+    #[arg(long)]
+    goal: bool,
+    /// Verification shell command for --goal mode.
+    #[arg(long, value_name = "CMD")]
+    verify: Option<String>,
+    /// Maximum outer cycles for --goal mode (default 8).
+    #[arg(long, value_name = "N")]
+    cycles: Option<u32>,
+    /// Maximum USD budget for --goal mode.
+    #[arg(long, value_name = "USD")]
+    budget: Option<f64>,
+    /// Skip connecting configured MCP servers for this run.
+    #[arg(long)]
+    no_mcp: bool,
+    /// Disable sandbox network access for this run.
+    #[arg(long)]
+    no_net: bool,
     /// Tool preset: minimal, coding, research, office, or custom.
     #[arg(long)]
     preset: Option<String>,
@@ -162,6 +191,16 @@ struct RunArgs {
     /// Authenticate to the remote server.
     #[arg(long, env = "RIS_TOKEN", hide_env_values = true)]
     token: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct TrustArgs {
+    /// Workspace directory (defaults to current directory).
+    #[arg(value_name = "DIR")]
+    dir: Option<String>,
+    /// Revoke trust for the workspace.
+    #[arg(long)]
+    revoke: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -371,7 +410,17 @@ async fn main() {
 
 async fn run(mut cli: Cli) -> i32 {
     match cli.command.take() {
-        None => cmd_tui(cli).await,
+        None => {
+            if let Some(prompt) = cli.print_prompt.take() {
+                let args = RunArgs {
+                    prompt: vec![prompt],
+                    ..Default::default()
+                };
+                cmd_run(cli, args).await
+            } else {
+                cmd_tui(cli).await
+            }
+        }
         Some(cmd) => match cmd {
             Commands::Run(args) => cmd_run(cli, args).await,
             Commands::Serve(args) => cmd_serve(cli, args).await,
@@ -412,6 +461,7 @@ async fn run(mut cli: Cli) -> i32 {
                 Err(e) => fail(e),
             },
             Commands::Init(args) => cmd_init(cli, args),
+            Commands::Trust(args) => cmd_trust(cli, args),
             Commands::DebugMcpServer => match ris_core::mcp::mock_server::run_stdio().await {
                 Ok(()) => 0,
                 Err(e) => {
@@ -674,6 +724,14 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
         eprintln!("ris: no prompt provided (pass it as an argument or on stdin)");
         return 1;
     }
+    let mut attached_images: Vec<InputImage> = Vec::new();
+    for path_str in &args.images {
+        match ris_core::tools::fs::load_input_image(Path::new(path_str)) {
+            Ok(img) => attached_images.push(img),
+            Err(e) => return fail(e),
+        }
+    }
+    let output_file = args.output_file.map(PathBuf::from);
     // Explicit --resume ID wins over -c; --resume without an ID and -c both mean
     // "latest session".
     let resume_spec: Option<String> = match (&cli.resume, cli.continue_) {
@@ -723,10 +781,12 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             client,
             create,
             prompt,
+            attached_images,
             format,
             args.quiet,
             resume,
             output_schema,
+            output_file,
         )
         .await;
     }
@@ -736,6 +796,12 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
     };
     if let Some(steps) = args.max_steps {
         cfg.agent.max_steps = steps.clamp(1, 500);
+    }
+    if args.no_net {
+        cfg.sandbox.network = false;
+    }
+    if args.no_mcp {
+        cfg.mcp_servers.clear();
     }
     let resume = match resume_spec {
         None => None,
@@ -748,16 +814,78 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             }
         }
     };
+    let goal_spec = if args.goal || args.verify.is_some() {
+        Some(GoalSpec {
+            goal: prompt.clone(),
+            verify_command: args.verify,
+            max_cycles: args.cycles.unwrap_or(8).clamp(1, 30),
+            max_steps_per_turn: args.max_steps,
+            max_cost_usd: args.budget,
+            no_progress_limit: 2,
+        })
+    } else {
+        None
+    };
     run_cmd::run_local(
         cfg,
         prompt,
+        attached_images,
         format,
         args.quiet,
         resume,
         output_schema,
         preset,
+        output_file,
+        goal_spec,
     )
     .await
+}
+
+fn cmd_trust(cli: Cli, args: TrustArgs) -> i32 {
+    let dir = match args.dir {
+        Some(d) => PathBuf::from(d),
+        None => match workspace_dir(&cli) {
+            Ok(d) => d,
+            Err(e) => return fail(e),
+        },
+    };
+    let canon = match dir.canonicalize() {
+        Ok(c) => c,
+        Err(e) => {
+            return fail(format!(
+                "workspace `{}` is not accessible: {e}",
+                dir.display()
+            ));
+        }
+    };
+    let data_dir = cli
+        .data_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(ris_core::config::default_data_dir);
+    if args.revoke {
+        return match ris_core::config::untrust_project(&data_dir, &canon) {
+            Ok(()) => {
+                println!("Revoked project trust for {}", canon.display());
+                0
+            }
+            Err(e) => fail(e.to_string()),
+        };
+    }
+    let project_cfg = canon.join(".ris").join("config.toml");
+    if !project_cfg.is_file() {
+        return fail(format!(
+            "no project config found at `{}` (run `ris init` first)",
+            project_cfg.display()
+        ));
+    }
+    match ris_core::config::trust_project(&data_dir, &canon, &project_cfg) {
+        Ok(digest) => {
+            println!("Trusted {} (sha256: {})", canon.display(), &digest[..12]);
+            0
+        }
+        Err(e) => fail(e.to_string()),
+    }
 }
 
 fn cmd_audit(cfg: RuntimeConfig, cmd: AuditCmd) -> i32 {

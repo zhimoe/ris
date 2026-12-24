@@ -610,6 +610,7 @@ impl SharedSession {
 
     pub fn snapshot(&self) -> SessionSnapshot {
         let st = self.state.lock().unwrap();
+        let active_goal = self.inner.goals.status(&st.meta.id);
         SessionSnapshot {
             meta: st.meta.clone(),
             items: st.items.clone(),
@@ -622,6 +623,7 @@ impl SharedSession {
                 approvals: st.pending_approvals.clone(),
                 questions: st.pending_questions.clone(),
             },
+            active_goal,
         }
     }
 

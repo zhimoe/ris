@@ -1,6 +1,6 @@
 # Repository Agent Guidance
 
-确定性约束由代码与 CI 强制执行；模型只负责任务判断。
+确定性约束由代码与 CI 强制执行；模型只负责任务判断。修改安全、沙箱、污点、引擎恢复、存储/回退或 TUI 代码前，先核对 [docs/PITFALLS.md](docs/PITFALLS.md)。
 
 ## 六项判断原则
 
@@ -11,23 +11,15 @@
 5. **依据失败信息调整方案**：读取真实错误与测试输出，修正根因；不要重复同一失败调用或伪造通过结果。
 6. **交付时报告真实验证结果与剩余风险**：列出实际运行过的命令/测试、结果，以及未覆盖或已声明的限制。
 
-## 确定性执行边界（不要依赖提示词约束模型）
+## 架构边界与硬不变量
 
-| 约束 | 强制执行位置 | 留给模型的判断 |
-|---|---|---|
-| 修改前读取/核对内容 | 文件版本/内容哈希前置检查、回滚预检 | 修改范围 |
-| 只读并发、修改串行 | 工具效果描述与调度器 | 任务依赖 |
-| Plan 禁写、路径隔离 | `PolicyEngine`、沙箱、工作区锚定的受限文件操作 | 目标与方案 |
-| 子代理不得越权 | 子代理模式派生与工具能力集合 | 是否委派 |
-| 凭据保护 | 输出/事件/审计脱敏与受保护路径规则 | 内容必要性 |
-| 拒绝后不得绕过 | 审批状态机与策略版本校验 | 说明限制与可行方案 |
-| 避免重复失败 | 调用签名、重试预算与取消感知退避 | 分析原因与调整策略 |
-| 验证与如实报告 | CI、工具执行记录、持久化失败暂停 | 补充业务测试、解释剩余风险 |
-| 格式、分层、废弃接口 | `rustfmt`、`scripts/check-workspace.py`、编译器和 Clippy | 架构取舍与迁移 |
+- **5-Crate 单向依赖**：`ris-wire`（L0）← `ris-core`（L1）← `ris-server`（L2）；`ris-tui`（L2）仅依赖 `ris-wire` DTO；`ris-cli`（L3）为唯一组合根。由 `python3 scripts/check-workspace.py` 强制校验。
+- **测试耦合文档**：`crates/ris-core/src/config.rs` 直接解析 [README.md](README.md) 中的 TOML 配置示例，修改 README 配置块后必须运行 `cargo test`。
+- **明确非目标**：Windows 不做原生 OS 文件/网络沙箱；多租户认证与租户隔离由外层网关承担，不在单实例 `ris serve` 内实现。
 
 ## 验证门禁
 
-提交前运行：
+提交前运行全部五项检查（未获明确授权不要提交或推送）：
 
 ```bash
 cargo fmt --all -- --check
@@ -37,4 +29,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-未获明确授权不要提交或推送。
+## 文档索引
+
+- [docs/PITFALLS.md](docs/PITFALLS.md)：踩坑记录与安全/沙箱/引擎/存储/TUI 硬不变量
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：模块边界、执行与持久化模型、HTTP/SSE 与 Mote 兼容契约
+- [README.md](README.md)：项目概览、快速开始、日常工作流与配置示例

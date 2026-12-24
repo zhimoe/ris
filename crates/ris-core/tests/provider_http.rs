@@ -93,6 +93,7 @@ fn req(model: &str) -> ModelRequest {
             input_schema: json!({"type": "object"}),
         }],
         max_output_tokens: 512,
+        effort: None,
     }
 }
 

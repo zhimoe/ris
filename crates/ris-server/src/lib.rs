@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::Stream;
 use ris_core::{AgentRuntime, RuntimeError};
@@ -100,8 +100,10 @@ async fn auth_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    let path = req.uri().path();
+    let needs_auth = path.starts_with("/v1/") || path.starts_with("/api/v1/") || path == "/metrics";
     if let Some(token) = &state.token
-        && (req.uri().path().starts_with("/v1/") || req.uri().path().starts_with("/api/v1/"))
+        && needs_auth
     {
         let provided = req
             .headers()
@@ -115,7 +117,31 @@ async fn auth_middleware(
                 .into_response();
         }
     }
-    next.run(req).await
+    let req_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && ris_core::redact::redact_secrets(s) == *s
+                && s.bytes().all(|b| b.is_ascii_graphic() && b != b' ')
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| RequestId::new().0);
+    let mut resp = next.run(req).await;
+    if let Ok(val) = HeaderValue::from_str(&req_id) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), val);
+    }
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
@@ -130,9 +156,13 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/", get(index_page))
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
+        .route("/metrics", get(get_metrics))
         .route("/v1/models", get(get_models))
         .route("/v1/diagnostics", get(get_diagnostics))
+        .route("/v1/skills", get(list_skills))
+        .route("/v1/mcp", get(list_mcp))
         .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route("/v1/sessions/search", get(search_sessions))
         .route(
             "/v1/sessions/{id}",
             get(get_session).delete(delete_session_handler),
@@ -149,10 +179,22 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         )
         .route("/v1/sessions/{id}/mode", post(set_mode))
         .route("/v1/sessions/{id}/model", post(set_model))
+        .route("/v1/sessions/{id}/effort", post(set_effort))
+        .route("/v1/sessions/{id}/rename", post(rename_session))
+        .route("/v1/sessions/{id}/usage", get(session_usage))
+        .route("/v1/sessions/{id}/changes", get(session_changes))
         .route("/v1/sessions/{id}/compact", post(compact))
         .route("/v1/sessions/{id}/rewind", post(rewind))
+        .route("/v1/sessions/{id}/rewind/preview", post(rewind_preview))
         .route("/v1/sessions/{id}/fork", post(fork))
-        .route("/v1/sessions/{id}/queue", delete(clear_queue))
+        .route(
+            "/v1/sessions/{id}/goal",
+            get(get_goal).post(start_goal).delete(stop_goal),
+        )
+        .route(
+            "/v1/sessions/{id}/queue",
+            get(get_queue).delete(clear_queue),
+        )
         .route(
             "/v1/sessions/{id}/queue/{queue_id}",
             patch(edit_queued).delete(remove_queued),
@@ -274,15 +316,36 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 async fn ready(State(state): State<Arc<ServerState>>) -> Response {
-    if state.runtime.is_ready() {
+    let ws_ok = state.workspace_root.is_dir();
+    if state.runtime.is_ready() && ws_ok {
         (StatusCode::OK, Json(json!({"ready": true}))).into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ready": false})),
+            Json(json!({"ready": false, "workspace_ok": ws_ok})),
         )
             .into_response()
     }
+}
+
+async fn get_metrics(State(state): State<Arc<ServerState>>) -> Response {
+    let d = state.runtime.diagnostics().await;
+    let body = format!(
+        "# TYPE ris_resident_actors gauge\nris_resident_actors {}\n\
+         # TYPE ris_running_turns gauge\nris_running_turns {}\n\
+         # TYPE ris_persisted_sessions gauge\nris_persisted_sessions {}\n\
+         # TYPE ris_evictions_total counter\nris_evictions_total {}\n",
+        d.resident_actors, d.running_turns, d.total_persisted_sessions, d.total_evictions
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
 }
 
 async fn get_diagnostics(State(state): State<Arc<ServerState>>) -> Json<RuntimeDiagnostics> {
@@ -774,4 +837,163 @@ async fn send_agent_event(
         .id(ev.seq.to_string())
         .data(data);
     tx.send(Ok(sse)).await.map_err(|_| ())
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct SearchSessionsQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub(crate) async fn search_sessions(
+    State(state): State<Arc<ServerState>>,
+    Query(query): Query<SearchSessionsQuery>,
+) -> Result<Json<SessionListResponse>, ApiError> {
+    let needle = query.q.trim().to_ascii_lowercase();
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let mut sessions = state.runtime.list_sessions().await?;
+    if !needle.is_empty() {
+        sessions.retain(|s| {
+            s.title.to_ascii_lowercase().contains(&needle)
+                || s.preview.to_ascii_lowercase().contains(&needle)
+                || s.id.as_str().to_ascii_lowercase().contains(&needle)
+        });
+    }
+    sessions.truncate(limit);
+    Ok(Json(SessionListResponse { sessions }))
+}
+
+pub(crate) async fn set_effort(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SetEffortRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let eff = state.runtime.set_effort(&sid, req.effort).await?;
+    Ok(Json(json!({"effort": eff})))
+}
+
+pub(crate) async fn rename_session(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(req): Json<RenameSessionRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    state.runtime.rename_session(&sid, &req.title).await?;
+    Ok(Json(json!({"title": req.title.trim()})))
+}
+
+pub(crate) async fn session_usage(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionUsageResponse>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let snap = state.runtime.snapshot(&sid).await?;
+    Ok(Json(SessionUsageResponse {
+        usage: snap.meta.usage,
+        cost_usd: snap.meta.cost_usd,
+        context_used_tokens: snap.context.used_tokens,
+        context_window: snap.context.context_window,
+    }))
+}
+
+pub(crate) async fn session_changes(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let changes = state.runtime.session_changes(&sid).await?;
+    Ok(Json(json!({"changes": changes})))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RewindPreviewBody {
+    pub entry_id: EntryId,
+}
+
+pub(crate) async fn rewind_preview(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(req): Json<RewindPreviewBody>,
+) -> Result<Json<RewindPreviewResponse>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let preview = state.runtime.rewind_preview(&sid, req.entry_id).await?;
+    Ok(Json(preview))
+}
+
+pub(crate) async fn get_queue(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<QueueState>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let snap = state.runtime.snapshot(&sid).await?;
+    Ok(Json(snap.queue))
+}
+
+pub(crate) async fn get_goal(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let _ = state.runtime.snapshot(&sid).await?;
+    Ok(Json(json!({"goal": state.runtime.goal_status(&sid)})))
+}
+
+pub(crate) async fn start_goal(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+    Json(spec): Json<GoalSpec>,
+) -> Result<(StatusCode, Json<GoalState>), ApiError> {
+    let sid = parse_session_id(&id)?;
+    let st = state.runtime.start_goal(&sid, spec).await?;
+    Ok((StatusCode::ACCEPTED, Json(st)))
+}
+
+pub(crate) async fn stop_goal(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let st = state.runtime.stop_goal(&sid).await?;
+    Ok(Json(json!({"goal": st})))
+}
+
+pub(crate) async fn list_skills(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {
+    let home = ris_core::config::home_dir();
+    let reg = ris_core::skills::SkillRegistry::discover(
+        &state.workspace_root,
+        home.as_deref(),
+        &state.runtime.config().skills_extra_dirs,
+    );
+    let skills: Vec<serde_json::Value> = reg
+        .skills()
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "path": s.path.display().to_string(),
+            })
+        })
+        .collect();
+    Json(json!({"skills": skills}))
+}
+
+pub(crate) async fn list_mcp(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {
+    let servers: Vec<serde_json::Value> = state
+        .runtime
+        .config()
+        .mcp_servers
+        .iter()
+        .map(|(name, cfg)| {
+            json!({
+                "name": name,
+                "enabled": cfg.enabled,
+                "deferred": cfg.deferred,
+            })
+        })
+        .collect();
+    Json(json!({"servers": servers}))
 }

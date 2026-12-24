@@ -1,7 +1,9 @@
 //! The turn engine: explicit step loop, streaming inference, tool batches,
 //! approvals, cancellation invariants, compaction and subagents.
 
-use crate::compaction::compact_session;
+use crate::compaction::{
+    compact_session, compact_session_with_input_limit, prune_tool_results_aggressive,
+};
 use crate::context::build_messages;
 use crate::policy::{Decision, call_signature, session_grant_key};
 use crate::prompt::{PromptContext, assemble_system_prompt};
@@ -28,7 +30,93 @@ use tokio_util::sync::CancellationToken;
 const MAX_INFER_ATTEMPTS: u32 = 4;
 const MAX_STOP_HOOK_BLOCKS: u32 = 8;
 const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
+const MAX_TRUNCATED_TOOL_RETRIES: u32 = 3;
 const OUTPUT_CONTINUATION_PROMPT: &str = "Your previous response was cut off at the model's maximum output token limit. Continue directly from where it stopped. Do not repeat text that was already produced, do not add any preamble, and finish the response.";
+const TRUNCATED_TOOL_ARGS_PROMPT: &str = "Your previous tool call arguments were truncated or malformed JSON (likely hitting the output token limit). Do NOT emit huge content in one tool call; instead split large changes into smaller `edit` / `apply_patch` calls or write in smaller chunks.";
+
+/// Tracks exact duplicate tool-call loops, repeated error fingerprints, and
+/// hot-file edit oscillation within a single turn.
+#[derive(Default)]
+struct LoopGuard {
+    recent_calls: std::collections::VecDeque<String>,
+    error_counts: std::collections::HashMap<String, u32>,
+    error_nudged: std::collections::HashSet<String>,
+    file_edit_counts: std::collections::HashMap<String, u32>,
+    file_edit_nudged: std::collections::HashSet<String>,
+}
+
+enum LoopAction {
+    Continue,
+    Nudge(String),
+    Stop(String),
+}
+
+impl LoopGuard {
+    fn record(&mut self, name: &str, args: &Value, is_error: bool, output: &str) -> LoopAction {
+        // 1. Exact duplicate call signature over a 12-call sliding window.
+        let args_str = serde_json::to_string(args).unwrap_or_default();
+        let out_prefix: String = output.chars().take(160).collect();
+        let exact_sig =
+            sha256_hex(format!("{name}\n{args_str}\n{is_error}\n{out_prefix}").as_bytes());
+        if self.recent_calls.len() >= 12 {
+            self.recent_calls.pop_front();
+        }
+        self.recent_calls.push_back(exact_sig.clone());
+        let exact_repeats = self
+            .recent_calls
+            .iter()
+            .filter(|s| *s == &exact_sig)
+            .count();
+        if exact_repeats >= 4 {
+            return LoopAction::Stop(format!(
+                "Loop detected: tool `{name}` produced the same result {exact_repeats} times in a row. Stopping to avoid wasting steps."
+            ));
+        }
+
+        // 2. Semantic error fingerprint (tool + normalized first non-empty line).
+        if is_error {
+            let first_line = output
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("error");
+            let norm_line: String = first_line.to_ascii_lowercase().chars().take(120).collect();
+            let fp = format!("{name}:{norm_line}");
+            let count = self.error_counts.entry(fp.clone()).or_insert(0);
+            *count += 1;
+            if *count >= 5 {
+                return LoopAction::Stop(format!(
+                    "Loop detected: `{name}` failed with the same error ({first_line}) {count} times. Stopping to prevent oscillation."
+                ));
+            }
+            if *count == 3 && self.error_nudged.insert(fp) {
+                return LoopAction::Nudge(format!(
+                    "You have hit the same `{name}` error 3 times (`{first_line}`). Stop repeating the same edit/command; re-read the exact error and reconsider the root cause."
+                ));
+            }
+        } else {
+            // A passing shell verification resets hot-file edit oscillation counters.
+            if name == "shell" {
+                self.file_edit_counts.clear();
+            }
+            // 3. Hot-file repeated edits without passing verification.
+            if matches!(name, "edit" | "write" | "apply_patch")
+                && let Some(path) = args.get("path").and_then(|v| v.as_str())
+            {
+                let key = path.trim().to_string();
+                let count = self.file_edit_counts.entry(key.clone()).or_insert(0);
+                *count += 1;
+                if *count >= 5 && self.file_edit_nudged.insert(key.clone()) {
+                    return LoopAction::Nudge(format!(
+                        "You have edited `{key}` {count} times without a passing verification command. Step back, inspect the full relevant section, and run a focused test before making further edits."
+                    ));
+                }
+            }
+        }
+
+        LoopAction::Continue
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TurnReport {
@@ -215,6 +303,15 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
     let catalog = shared.skills.catalog_prompt();
     let workspace = std::path::PathBuf::from(&meta.cwd);
     let mut combined_extra = shared.inner.host.extra_instructions.clone();
+    if shared.inner.host.include_workspace_env
+        && std::env::var_os("RIS_DISABLE_MEMORY").is_none()
+        && let Some(mem) = crate::memory::MemoryStore::default_store().prompt_section()
+    {
+        combined_extra.push(mem);
+    }
+    if let Some(ledger) = shared.inner.goals.ledger_summary(&meta.id) {
+        combined_extra.push(ledger);
+    }
     if let Some(deferred_note) = shared.inner.tools.deferred_catalog_note() {
         combined_extra.push(deferred_note);
     }
@@ -352,11 +449,24 @@ async fn run_turn_inner(
             None,
         );
     }
-    let prompt_hook_reminder = hook.additional_context.map(|ctx| {
-        format!(
+    let mut turn_reminders: Vec<String> = Vec::new();
+    if let Some(ctx) = hook.additional_context {
+        turn_reminders.push(format!(
             "<system-reminder>\nHook context from user_prompt_submit:\n{ctx}\n</system-reminder>"
-        )
-    });
+        ));
+    }
+    if shared.inner.host.include_workspace_env
+        && text.contains('@')
+        && let Some((mentioned_block, _paths)) =
+            crate::mentions::expand_mentions(&shared.workspace(), &text)
+    {
+        turn_reminders.push(mentioned_block);
+    }
+    let prompt_hook_reminder = if turn_reminders.is_empty() {
+        None
+    } else {
+        Some(turn_reminders.join("\n"))
+    };
 
     let turn_user_item = emit_user_item(&shared, &turn_id, text, images).await;
     let turn_user_entry_id = EntryId::from(turn_user_item.id.0);
@@ -366,13 +476,22 @@ async fn run_turn_inner(
     let mut cost_usd = 0.0f64;
     let mut final_text: Option<String> = None;
     let mut web_failures = 0usize;
+    let mut tainted = false;
+    let mut loop_guard = LoopGuard::default();
     let mut compact_failures = 0u32;
-    let mut emergency_compactions = 0u32;
+    let mut overflow_stage = 0u8; // 0=none, 1=pruned(L1), 2=compacted(L2), 3=halved-compacted(L3)
+    let mut prune_old_tool_outputs = false;
     let mut stop_blocks = 0u32;
     let mut continuation_count = 0u32;
+    let mut truncated_tool_retries = 0u32;
+    let mut output_boost_active = false;
+    let mut output_boost_rejected = false;
+    let mut token_scale: f64 = 1.0;
     let mut pending_continuation: Option<String> = None;
+    let mut pending_nudge: Option<String> = None;
     let mut appending_final_text = false;
     let max_steps = shared.inner.config.agent.max_steps;
+    let compact_max_failures = shared.inner.config.agent.compact_max_failures;
 
     loop {
         if control.cancel.is_cancelled() {
@@ -528,13 +647,22 @@ async fn run_turn_inner(
                     if let Some(note) = &pending_continuation {
                         msgs.push(Message::user(note.clone()));
                     }
+                    if let Some(nudge) = &pending_nudge {
+                        msgs.push(Message::user(format!(
+                            "<system-reminder>\n{nudge}\n</system-reminder>"
+                        )));
+                    }
+                    if prune_old_tool_outputs {
+                        let _ = prune_tool_results_aggressive(&mut msgs, 2);
+                    }
                     msgs
                 };
                 let system = assemble_system(&shared, &meta, &extra_sections);
                 let tools = visible_tools_for_step(&shared, &control);
                 let window = info.context_window.max(1) as u64;
-                let estimate = estimate_tokens_messages(&system, &messages)
+                let raw_estimate = estimate_tokens_messages(&system, &messages)
                     + estimate_tools_for_window(&tools, window);
+                let estimate = ((raw_estimate as f64) * token_scale).round().max(1.0) as u64;
                 let used = if from_provider && reported > 0 {
                     reported
                 } else {
@@ -544,16 +672,17 @@ async fn run_turn_inner(
                 let over = (used as f64) > (window as f64 * threshold);
                 if over
                     && shared.inner.config.agent.auto_compact
-                    && compact_failures < 2
+                    && compact_failures < compact_max_failures
                     && tries <= 4
                 {
                     match compact_session(&shared, Some(turn_id.clone()), false).await {
                         Ok(Some(_)) => {
                             compact_failures = 0;
+                            prune_old_tool_outputs = false;
                             continue;
                         }
                         Ok(None) => {
-                            compact_failures = 2;
+                            compact_failures = compact_max_failures;
                         }
                         Err(e) => {
                             compact_failures += 1;
@@ -568,7 +697,9 @@ async fn run_turn_inner(
                         }
                     }
                 }
-                if (used as f64) > (window as f64 * 0.98) && compact_failures >= 2 {
+                if (used as f64) > (window as f64 * 0.98)
+                    && compact_failures >= compact_max_failures
+                {
                     let msg = format!(
                         "Context window exhausted (~{used} of {window} tokens) and compaction did not reduce it. Start a new session or switch to a larger-context model."
                     );
@@ -593,12 +724,21 @@ async fn run_turn_inner(
             }
         };
 
+        let base_max_output = max_output_for(&shared, &prepared.info);
+        let max_output_tokens = if output_boost_active && !output_boost_rejected {
+            let boost = shared.inner.config.agent.max_output_tokens_boost;
+            let cap = prepared.info.max_output_tokens.max(32_768);
+            base_max_output.saturating_add(boost).min(cap)
+        } else {
+            base_max_output
+        };
         let request = ModelRequest {
             model: prepared.meta.model.clone(),
             system: prepared.system.clone(),
             messages: prepared.messages.clone(),
             tools: prepared.tools.clone(),
-            max_output_tokens: max_output_for(&shared, &prepared.info),
+            max_output_tokens,
+            effort: prepared.meta.effort.clone(),
         };
         control.emit_progress(&format!(
             "thinking with {}/{}",
@@ -609,18 +749,23 @@ async fn run_turn_inner(
         let outcome = infer_step(&shared, &control, &request, &mut timing).await;
         timing.add_model(infer_started.elapsed());
         pending_continuation = None;
+        pending_nudge = None;
 
-        // Accounting + context usage.
+        // Accounting + context usage + online EMA token estimator calibration.
         total_usage += outcome.usage;
         let step_cost = prepared.info.cost_usd(&outcome.usage);
         cost_usd += step_cost;
         let reported_ctx = outcome.usage.context_tokens() + outcome.usage.output_tokens;
-        let est_ctx = estimate_tokens_messages(&prepared.system, &prepared.messages)
+        let est_input = estimate_tokens_messages(&prepared.system, &prepared.messages)
             + estimate_tools_for_window(
                 &prepared.tools,
                 prepared.info.context_window.max(1) as u64,
-            )
-            + estimate_tokens_text(&outcome.text);
+            );
+        if outcome.usage.context_tokens() > 0 && est_input > 64 {
+            let ratio = (outcome.usage.context_tokens() as f64) / (est_input as f64);
+            token_scale = (0.7 * token_scale + 0.3 * ratio).clamp(0.5, 2.5);
+        }
+        let est_ctx = est_input + estimate_tokens_text(&outcome.text);
         let (used_ctx, estimated) = if outcome.usage.context_tokens() > 0 {
             (reported_ctx, false)
         } else {
@@ -661,11 +806,34 @@ async fn run_turn_inner(
                 );
             }
             InferStatus::ContextOverflow => {
-                if shared.inner.config.agent.auto_compact && emergency_compactions == 0 {
-                    emergency_compactions += 1;
+                // 3-level progressive 413 recovery ladder:
+                // L1: Zero-LLM-cost aggressive tool-output pruning.
+                if overflow_stage < 1 {
+                    let mut probe_msgs = prepared.messages.clone();
+                    let freed = prune_tool_results_aggressive(&mut probe_msgs, 2);
+                    overflow_stage = 1;
+                    if freed > 0 {
+                        prune_old_tool_outputs = true;
+                        shared.emit(
+                            Some(turn_id.clone()),
+                            EventPayload::Notice {
+                                level: NoticeLevel::Warn,
+                                message: format!(
+                                    "Context overflow (413): pruned {freed} bytes of old tool output and retrying (L1)."
+                                ),
+                            },
+                        );
+                        step_no += 1;
+                        continue;
+                    }
+                }
+                // L2: Standard structured compaction.
+                if shared.inner.config.agent.auto_compact && overflow_stage < 2 {
+                    overflow_stage = 2;
                     match compact_session(&shared, Some(turn_id.clone()), false).await {
                         Ok(Some(_)) => {
                             compact_failures = 0;
+                            prune_old_tool_outputs = false;
                             step_no += 1;
                             continue;
                         }
@@ -675,13 +843,51 @@ async fn run_turn_inner(
                                 Some(turn_id.clone()),
                                 EventPayload::Notice {
                                     level: NoticeLevel::Warn,
-                                    message: format!("Emergency compaction failed: {e}"),
+                                    message: format!("Overflow compaction (L2) failed: {e}"),
                                 },
                             );
                         }
                     }
                 }
-                let msg = "The model reported that the context length was exceeded, and compaction could not recover it.".to_string();
+                // L3: Halved-budget fallback compaction (protects against compactor itself hitting 413).
+                if shared.inner.config.agent.auto_compact && overflow_stage < 3 {
+                    overflow_stage = 3;
+                    let window = prepared.info.context_window.max(1) as usize;
+                    let halved = ((window.saturating_mul(3)).clamp(8_000, 360_000) / 2).max(8_000);
+                    match compact_session_with_input_limit(
+                        &shared,
+                        Some(turn_id.clone()),
+                        false,
+                        Some(halved),
+                    )
+                    .await
+                    {
+                        Ok(Some(_)) => {
+                            compact_failures = 0;
+                            prune_old_tool_outputs = false;
+                            shared.emit(
+                                Some(turn_id.clone()),
+                                EventPayload::Notice {
+                                    level: NoticeLevel::Warn,
+                                    message: "Context overflow recovered with halved-budget compaction (L3).".into(),
+                                },
+                            );
+                            step_no += 1;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            shared.emit(
+                                Some(turn_id.clone()),
+                                EventPayload::Notice {
+                                    level: NoticeLevel::Warn,
+                                    message: format!("Halved-budget compaction (L3) failed: {e}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                let msg = "The model reported that the context length was exceeded, and progressive recovery (pruning + compaction) could not recover it.".to_string();
                 emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                 return build_report(
                     &shared,
@@ -694,6 +900,28 @@ async fn run_turn_inner(
                 );
             }
             InferStatus::Error(e) => {
+                // Automatic fallback if boosted `max_output_tokens` was rejected by the upstream API.
+                let lower = e.to_ascii_lowercase();
+                if output_boost_active
+                    && !output_boost_rejected
+                    && (lower.contains("max_tokens")
+                        || lower.contains("max_output_tokens")
+                        || lower.contains("max_completion_tokens")
+                        || lower.contains("too large")
+                        || lower.contains("exceeds"))
+                {
+                    output_boost_rejected = true;
+                    output_boost_active = false;
+                    shared.emit(
+                        Some(turn_id.clone()),
+                        EventPayload::Notice {
+                            level: NoticeLevel::Warn,
+                            message: "Provider rejected boosted max_output_tokens; retrying with original output limit.".into(),
+                        },
+                    );
+                    step_no += 1;
+                    continue;
+                }
                 let msg = format!("Provider error: {e}");
                 emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
                 return build_report(
@@ -719,11 +947,34 @@ async fn run_turn_inner(
         }
         appending_final_text = false;
         let stop_reason = outcome.stop_reason.unwrap_or(StopReason::EndTurn);
+        let has_truncated_tool_calls = outcome.has_partial_tool_calls
+            || outcome
+                .tool_calls
+                .iter()
+                .any(|c| c.arguments.is_null() || !c.arguments.is_object());
         if stop_reason == StopReason::MaxTokens {
+            if shared.inner.config.agent.max_output_tokens_boost > 0 && !output_boost_rejected {
+                output_boost_active = true;
+            }
+            if has_truncated_tool_calls && truncated_tool_retries < MAX_TRUNCATED_TOOL_RETRIES {
+                truncated_tool_retries += 1;
+                pending_continuation = Some(TRUNCATED_TOOL_ARGS_PROMPT.to_string());
+                shared.emit(
+                    Some(turn_id.clone()),
+                    EventPayload::Notice {
+                        level: NoticeLevel::Warn,
+                        message: format!(
+                            "Tool arguments were truncated at max_output_tokens; retrying with chunked guidance ({truncated_tool_retries}/{MAX_TRUNCATED_TOOL_RETRIES})."
+                        ),
+                    },
+                );
+                step_no += 1;
+                continue;
+            }
             if continuation_count < MAX_OUTPUT_CONTINUATIONS {
                 continuation_count += 1;
                 pending_continuation = Some(OUTPUT_CONTINUATION_PROMPT.to_string());
-                appending_final_text = true;
+                appending_final_text = !outcome.text.trim().is_empty();
                 shared.emit(
                     Some(turn_id.clone()),
                     EventPayload::Notice {
@@ -815,12 +1066,34 @@ async fn run_turn_inner(
             timing.note_first_tool();
             timing.tool_calls += outcome.tool_calls.len() as u32;
             let tool_started = Instant::now();
-            let batch =
-                execute_tool_batch(&shared, &control, outcome.tool_calls, &mut web_failures).await;
+            let batch = execute_tool_batch(
+                &shared,
+                &control,
+                outcome.tool_calls,
+                &mut web_failures,
+                &mut tainted,
+                &mut loop_guard,
+            )
+            .await;
             timing.add_tool(tool_started.elapsed());
             timing.approval_wait += batch.approval_wait;
             if batch.had_useful_result {
                 timing.note_first_useful_result();
+            }
+            if let Some(nudge) = batch.loop_nudge {
+                pending_nudge = Some(nudge);
+            }
+            if let Some(stop_msg) = batch.loop_stop {
+                emit_error_item(&shared, &turn_id, ItemStatus::Failed, &stop_msg).await;
+                return build_report(
+                    &shared,
+                    &timing,
+                    TurnStatus::Failed,
+                    total_usage,
+                    cost_usd,
+                    Some(stop_msg),
+                    final_text,
+                );
             }
             step_no += 1;
             if let Some(err) = shared.persist_failure() {
@@ -930,6 +1203,7 @@ struct InferenceOutcome {
     status: InferStatus,
     text: String,
     tool_calls: Vec<InferredToolCall>,
+    has_partial_tool_calls: bool,
     usage: Usage,
     stop_reason: Option<StopReason>,
 }
@@ -940,6 +1214,7 @@ impl InferenceOutcome {
             status: InferStatus::Cancelled,
             text,
             tool_calls: Vec::new(),
+            has_partial_tool_calls: false,
             usage,
             stop_reason,
         }
@@ -949,6 +1224,7 @@ impl InferenceOutcome {
             status: InferStatus::Error(msg.into()),
             text,
             tool_calls: Vec::new(),
+            has_partial_tool_calls: false,
             usage,
             stop_reason: None,
         }
@@ -993,6 +1269,7 @@ async fn infer_step(
                         status: InferStatus::ContextOverflow,
                         text: String::new(),
                         tool_calls: vec![],
+                        has_partial_tool_calls: false,
                         usage: Usage::default(),
                         stop_reason: None,
                     };
@@ -1020,6 +1297,8 @@ async fn infer_step(
         let mut thinking_item: Option<Item> = None;
         let mut text_item: Option<Item> = None;
         let mut text = String::new();
+        let mut thinking_redactor = crate::redact::StreamRedactor::new();
+        let mut text_redactor = crate::redact::StreamRedactor::new();
         let mut tool_acc: BTreeMap<u32, ToolAcc> = BTreeMap::new();
         let mut usage = Usage::default();
         let mut stop_reason: Option<StopReason> = None;
@@ -1061,11 +1340,14 @@ async fn infer_step(
                         {
                             acc.push_str(&t);
                         }
-                        shared.item_delta(
-                            &id,
-                            ItemDelta::Thinking { delta: t },
-                            Some(turn_id.clone()),
-                        );
+                        let safe_delta = thinking_redactor.push(&t);
+                        if !safe_delta.is_empty() {
+                            shared.item_delta(
+                                &id,
+                                ItemDelta::Thinking { delta: safe_delta },
+                                Some(turn_id.clone()),
+                            );
+                        }
                         visible = true;
                     }
                     StreamEvent::ThinkingCompleted {
@@ -1074,6 +1356,7 @@ async fn infer_step(
                         signature,
                         redacted,
                     } => {
+                        let flushed_thinking = thinking_redactor.flush();
                         if thinking_item.is_none() {
                             let item = Item::new(
                                 ItemKind::Reasoning {
@@ -1093,11 +1376,19 @@ async fn infer_step(
                             ItemKind::Reasoning { text: acc, .. } => acc.chars().count(),
                             _ => 0,
                         };
-                        if current_len == 0 && !completed_text.is_empty() {
+                        if !flushed_thinking.is_empty() {
                             shared.item_delta(
                                 &item.id,
                                 ItemDelta::Thinking {
-                                    delta: completed_text.clone(),
+                                    delta: flushed_thinking,
+                                },
+                                Some(turn_id.clone()),
+                            );
+                        } else if current_len == 0 && !completed_text.is_empty() {
+                            shared.item_delta(
+                                &item.id,
+                                ItemDelta::Thinking {
+                                    delta: crate::redact::redact_secrets(&completed_text),
                                 },
                                 Some(turn_id.clone()),
                             );
@@ -1134,7 +1425,14 @@ async fn infer_step(
                         {
                             acc.push_str(&t);
                         }
-                        shared.item_delta(&id, ItemDelta::Text { delta: t }, Some(turn_id.clone()));
+                        let safe_delta = text_redactor.push(&t);
+                        if !safe_delta.is_empty() {
+                            shared.item_delta(
+                                &id,
+                                ItemDelta::Text { delta: safe_delta },
+                                Some(turn_id.clone()),
+                            );
+                        }
                         visible = true;
                     }
                     StreamEvent::ToolCallStarted { index, id, name } => {
@@ -1179,11 +1477,27 @@ async fn infer_step(
             }
         }
 
-        // Finalize any partial reasoning/text items (also covers cancel and errors).
+        // Flush any buffered stream redactor tails and finalize partial items.
         if let Some(item) = thinking_item.take() {
+            let tail = thinking_redactor.flush();
+            if !tail.is_empty() {
+                shared.item_delta(
+                    &item.id,
+                    ItemDelta::Thinking { delta: tail },
+                    Some(turn_id.clone()),
+                );
+            }
             let _ = finalize_reasoning(shared, item).await;
         }
         if let Some(item) = text_item.take() {
+            let tail = text_redactor.flush();
+            if !tail.is_empty() {
+                shared.item_delta(
+                    &item.id,
+                    ItemDelta::Text { delta: tail },
+                    Some(turn_id.clone()),
+                );
+            }
             let _ = shared.finish_item(item).await;
         }
 
@@ -1196,6 +1510,7 @@ async fn infer_step(
                     status: InferStatus::ContextOverflow,
                     text,
                     tool_calls: vec![],
+                    has_partial_tool_calls: false,
                     usage,
                     stop_reason,
                 };
@@ -1232,6 +1547,7 @@ async fn infer_step(
             return InferenceOutcome::error("provider stream ended before completion", usage, text);
         }
 
+        let has_partial_tool_calls = tool_acc.values().any(|acc| !acc.completed);
         let tool_calls: Vec<InferredToolCall> = tool_acc
             .into_iter()
             .filter_map(|(index, acc)| {
@@ -1255,6 +1571,7 @@ async fn infer_step(
             status: InferStatus::Ok,
             text,
             tool_calls,
+            has_partial_tool_calls,
             usage,
             stop_reason,
         };
@@ -1298,6 +1615,8 @@ struct ToolBatchResult {
     cancelled: bool,
     approval_wait: Duration,
     had_useful_result: bool,
+    loop_nudge: Option<String>,
+    loop_stop: Option<String>,
 }
 
 struct CallPlan {
@@ -1415,6 +1734,107 @@ impl ToolHost for RuntimeToolHost {
         }
         Ok(out)
     }
+
+    async fn search_sessions(&self, query: &str, limit: usize) -> Result<String, String> {
+        let summaries = self
+            .shared
+            .inner
+            .store
+            .list()
+            .await
+            .map_err(|e| format!("failed to list sessions: {e}"))?;
+        let needle = query.to_ascii_lowercase();
+        let ws_str = self.shared.workspace().to_string_lossy().to_string();
+        let mut hits = Vec::new();
+        for s in summaries {
+            if s.cwd != ws_str {
+                continue;
+            }
+            let title_match = s.title.to_ascii_lowercase().contains(&needle);
+            let preview_match = s.preview.to_ascii_lowercase().contains(&needle);
+            if title_match || preview_match {
+                hits.push(format!(
+                    "- `{}` ({}) — {} [{} items]",
+                    s.id.as_str(),
+                    if s.title.is_empty() {
+                        "(untitled)"
+                    } else {
+                        &s.title
+                    },
+                    ris_wire::preview_text(&s.preview, 90),
+                    s.item_count
+                ));
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if hits.is_empty() {
+            Ok(format!("No matching sessions found for `{query}`."))
+        } else {
+            Ok(hits.join("\n"))
+        }
+    }
+
+    async fn publish_artifact(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        content_type: Option<&str>,
+    ) -> Result<String, String> {
+        let workspace = self.shared.workspace();
+        let (_, rel) = crate::tools::fs::resolve_workspace_path(&workspace, path)
+            .map_err(|e| e.to_string())?;
+        use crate::safe_fs::{FileOps, SafeWorkspace};
+        let safe = SafeWorkspace::new(&workspace)?;
+        let Some(bytes) = safe.read(&rel)? else {
+            return Err(format!("file not found: `{rel}`"));
+        };
+        let sid = self.shared.session_id();
+        let clean_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::store::safe_component)
+            .unwrap_or_else(|| {
+                std::path::Path::new(&rel)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(crate::store::safe_component)
+                    .unwrap_or_else(|| "artifact.bin".into())
+            });
+        let sha = sha256_hex(&bytes);
+        let now = now_ms();
+        let ct = content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let record = ArtifactRecord {
+            id: format!("art_{}", uuid::Uuid::new_v4().simple()),
+            session_id: sid.clone(),
+            kind: ArtifactKind::Output,
+            name: clean_name.clone(),
+            content_type: ct,
+            size_bytes: bytes.len() as u64,
+            sha256: sha.clone(),
+            etag: format!("\"{sha}\""),
+            source_turn_id: Some(self.control.turn_id.clone()),
+            created_at: now,
+            expires_at: None,
+        };
+        let quota = self.shared.inner.host.artifact_quota_bytes;
+        let saved = self
+            .shared
+            .inner
+            .store
+            .put_artifact(&sid, record, &bytes, quota)
+            .await
+            .map_err(|e| format!("failed to publish artifact: {e}"))?;
+        Ok(format!(
+            "Published output artifact `{}` (id: `{}`, {} bytes, sha256: `{}`).",
+            saved.name, saved.id, saved.size_bytes, saved.sha256
+        ))
+    }
 }
 
 fn make_tool_context(
@@ -1459,9 +1879,9 @@ fn make_tool_context(
 
 fn tool_presentation_for_name(name: &str) -> ToolPresentation {
     let kind = match name {
-        "read" | "ls" => ToolKind::Read,
-        "write" | "edit" => ToolKind::Edit,
-        "glob" | "grep" | "web_search" => ToolKind::Search,
+        "read" | "ls" | "git_status" | "git_diff" | "git_log" => ToolKind::Read,
+        "write" | "edit" | "apply_patch" | "delete_file" | "move_file" => ToolKind::Edit,
+        "glob" | "grep" | "web_search" | "search_sessions" => ToolKind::Search,
         "shell" | "shell_output" | "shell_kill" => ToolKind::Exec,
         "web_fetch" => ToolKind::Fetch,
         "task" => ToolKind::Task,
@@ -1644,11 +2064,28 @@ async fn finalize_failed_plan(
     finalize_tool_item(shared, item, status, outcome, 0).await;
 }
 
+fn tool_produces_untrusted_data(name: &str, effect: ToolEffect) -> bool {
+    matches!(name, "web_fetch" | "web_search")
+        || effect == ToolEffect::Network
+        || name.starts_with("mcp__")
+        || name == "mcp_read_resource"
+}
+
+fn apply_untrusted_framing(name: &str, effect: ToolEffect, outcome: &mut ToolOutcome) -> bool {
+    if !outcome.output.is_error && tool_produces_untrusted_data(name, effect) {
+        outcome.output.content = crate::redact::frame_untrusted_data(name, &outcome.output.content);
+        return true;
+    }
+    false
+}
+
 async fn execute_tool_batch(
     shared: &Arc<SharedSession>,
     control: &TurnControl,
     calls: Vec<InferredToolCall>,
     web_failures: &mut usize,
+    tainted: &mut bool,
+    loop_guard: &mut LoopGuard,
 ) -> ToolBatchResult {
     let turn_id = control.turn_id.clone();
     let batch_count = calls.len();
@@ -1656,6 +2093,8 @@ async fn execute_tool_batch(
         && calls
             .iter()
             .all(|call| matches!(call.name.as_str(), "web_fetch" | "web_search"));
+    let active_mode = shared.active_mode();
+    let sandbox_no_network = !shared.sandbox.policy().network;
     let mut plans: Vec<CallPlan> = Vec::new();
 
     for call in calls {
@@ -1772,12 +2211,42 @@ async fn execute_tool_batch(
             }
         }
         let tool = plan.tool.clone().unwrap();
-        let descriptor = tool.permission(&plan.call.arguments);
+        let mut descriptor = tool.permission(&plan.call.arguments);
+        if plan.call.name == "shell" {
+            let info = shared.sandbox.info();
+            let net = if shared.sandbox.policy().network {
+                "allowed"
+            } else {
+                "denied"
+            };
+            descriptor.preview = Some(format!(
+                "Sandbox: {} ({}) | network: {}\n$ {}",
+                info.backend,
+                if info.enforced { "enforced" } else { "host" },
+                net,
+                descriptor.summary
+            ));
+        }
         plan.grant_key = session_grant_key(&plan.call.name, &plan.call.arguments, &descriptor);
         let granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
-        let decision = shared
-            .current_policy()
-            .evaluate(&plan.call.name, &descriptor, granted);
+        let policy = shared.current_policy();
+        let mut decision = policy.evaluate(&plan.call.name, &descriptor, granted);
+        if matches!(decision.decision, Decision::Allow)
+            && *tainted
+            && let Some(taint_reason) = policy.taint_reapproval_reason(
+                &plan.call.name,
+                &descriptor,
+                granted,
+                sandbox_no_network,
+            )
+        {
+            decision.decision = Decision::Ask;
+            decision.provenance = PermissionProvenance::new(
+                "taint_reapproval",
+                Some("untrusted_data"),
+                Some(taint_reason),
+            );
+        }
         plan.descriptor = Some(descriptor);
         if matches!(decision.decision, Decision::Deny) {
             plan.pre_error = Some((policy_denied_message(&decision), ItemStatus::Denied));
@@ -1785,7 +2254,6 @@ async fn execute_tool_batch(
         plans.push(plan);
     }
 
-    let active_mode = shared.active_mode();
     let parallel_ok = plans.len() > 1
         && plans.iter().all(|p| {
             if p.pre_error.is_some() {
@@ -1801,10 +2269,19 @@ async fn execute_tool_batch(
                 return false;
             }
             let granted = shared.has_grant(&p.grant_key) || shared.has_grant(&p.sig);
-            let decision = shared
-                .current_policy()
-                .evaluate(&p.call.name, desc, granted);
-            matches!(decision.decision, Decision::Allow)
+            let policy = shared.current_policy();
+            let decision = policy.evaluate(&p.call.name, desc, granted);
+            if !matches!(decision.decision, Decision::Allow) {
+                return false;
+            }
+            if *tainted
+                && policy
+                    .taint_reapproval_reason(&p.call.name, desc, granted, sandbox_no_network)
+                    .is_some()
+            {
+                return false;
+            }
+            true
         });
 
     if parallel_ok && shared.persist_failure().is_none() {
@@ -1861,6 +2338,11 @@ async fn execute_tool_batch(
                 }
             };
             crate::redact::redact_tool_outcome(&mut outcome);
+            if let Some(desc) = &plan.descriptor
+                && apply_untrusted_framing(&name, desc.effect, &mut outcome)
+            {
+                *tainted = true;
+            }
             staged.push((plan, status, outcome, duration_ms));
         }
         *web_failures = if web_only && !had_useful_result && !cancelled_now {
@@ -1870,11 +2352,28 @@ async fn execute_tool_batch(
         };
         let batch_web_hint = web_recovery_hint(*web_failures).map(str::to_string);
         let total_staged = staged.len();
+        let mut loop_nudge: Option<String> = None;
+        let mut loop_stop: Option<String> = None;
         for (idx, (plan, status, mut outcome, duration_ms)) in staged.into_iter().enumerate() {
             let name = plan.call.name.clone();
             let args = plan.call.arguments.clone();
             let text = outcome.output.content.clone();
             let is_err = outcome.output.is_error;
+            if !cancelled_now {
+                match loop_guard.record(&name, &args, is_err, &text) {
+                    LoopAction::Continue => {}
+                    LoopAction::Nudge(msg) => {
+                        if loop_nudge.is_none() {
+                            loop_nudge = Some(msg);
+                        }
+                    }
+                    LoopAction::Stop(msg) => {
+                        if loop_stop.is_none() {
+                            loop_stop = Some(msg);
+                        }
+                    }
+                }
+            }
             let post_ctx = run_post_hook(shared, control, &name, &args, &text, is_err).await;
             let mut reminders = Vec::new();
             if let Some(pre) = plan.pre_hook_context {
@@ -1895,6 +2394,8 @@ async fn execute_tool_batch(
             cancelled: cancelled_now,
             approval_wait: Duration::ZERO,
             had_useful_result,
+            loop_nudge,
+            loop_stop,
         };
     }
 
@@ -1902,6 +2403,8 @@ async fn execute_tool_batch(
     let mut batch_cancelled = false;
     let mut approval_wait = Duration::ZERO;
     let mut had_useful_result = false;
+    let mut loop_nudge: Option<String> = None;
+    let mut loop_stop: Option<String> = None;
     let total_plans = plans.len();
     for (idx, mut plan) in plans.into_iter().enumerate() {
         let is_last = idx + 1 == total_plans;
@@ -1972,9 +2475,24 @@ async fn execute_tool_batch(
         // Evaluate against the live mode at each step; session grants added
         // earlier in this batch are honored.
         let granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
-        let decision = shared
-            .current_policy()
-            .evaluate(&plan.call.name, &descriptor, granted);
+        let policy = shared.current_policy();
+        let mut decision = policy.evaluate(&plan.call.name, &descriptor, granted);
+        if matches!(decision.decision, Decision::Allow)
+            && *tainted
+            && let Some(taint_reason) = policy.taint_reapproval_reason(
+                &plan.call.name,
+                &descriptor,
+                granted,
+                sandbox_no_network,
+            )
+        {
+            decision.decision = Decision::Ask;
+            decision.provenance = PermissionProvenance::new(
+                "taint_reapproval",
+                Some("untrusted_data"),
+                Some(taint_reason),
+            );
+        }
         let mut approved_version: Option<u64> = None;
         match decision.decision {
             Decision::Deny => {
@@ -2202,8 +2720,26 @@ async fn execute_tool_batch(
             batch_cancelled = true;
         }
         crate::redact::redact_tool_outcome(&mut outcome);
+        if apply_untrusted_framing(&name, descriptor.effect, &mut outcome) {
+            *tainted = true;
+        }
         let text = outcome.output.content.clone();
         let is_err = outcome.output.is_error;
+        if !batch_cancelled {
+            match loop_guard.record(&name, &args, is_err, &text) {
+                LoopAction::Continue => {}
+                LoopAction::Nudge(msg) => {
+                    if loop_nudge.is_none() {
+                        loop_nudge = Some(msg);
+                    }
+                }
+                LoopAction::Stop(msg) => {
+                    if loop_stop.is_none() {
+                        loop_stop = Some(msg);
+                    }
+                }
+            }
+        }
         let post_ctx = run_post_hook(shared, control, &name, &args, &text, is_err).await;
         let web_hint = compute_last_web_hint(web_failures, had_useful_result, batch_cancelled);
         let mut reminders = Vec::new();
@@ -2224,6 +2760,8 @@ async fn execute_tool_batch(
         cancelled: batch_cancelled,
         approval_wait,
         had_useful_result,
+        loop_nudge,
+        loop_stop,
     }
 }
 
@@ -2252,11 +2790,7 @@ pub async fn run_subagent(
     let mode = if req.read_only || matches!(parent_meta.mode, PermissionMode::Plan) {
         PermissionMode::Plan
     } else {
-        match parent_meta.mode {
-            PermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
-            PermissionMode::Yolo => PermissionMode::Yolo,
-            _ => PermissionMode::Plan,
-        }
+        parent_meta.mode
     };
     let now = now_ms();
     let meta = SessionMeta {
@@ -2271,6 +2805,7 @@ pub async fn run_subagent(
         parent: Some(parent_meta.id.clone()),
         provider: parent_meta.provider.clone(),
         model: parent_meta.model.clone(),
+        effort: parent_meta.effort.clone(),
         mode,
         leaf: None,
         leaf_authoritative: true,
@@ -2325,7 +2860,7 @@ pub async fn run_subagent(
         sandbox: parent.sandbox.clone(),
         hooks: parent.hooks.clone(),
         git_branch: parent.git_branch.clone(),
-        file_state_cache: parent.file_state_cache.clone(),
+        file_state_cache: Arc::new(parent.file_state_cache.snapshot_clone()),
         bg_shells: Arc::new(crate::tools::shell::BackgroundShellManager::new()),
         auto_deny_approvals: true,
         mode_gate: tokio::sync::Mutex::new(()),

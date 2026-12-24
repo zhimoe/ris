@@ -94,17 +94,16 @@ impl RenderCache {
         } else {
             width
         };
-        let emit_line = |out: &mut FlatTranscript,
-                         mut line: Line<'static>,
-                         target: Option<ClickTarget>| {
-            if let Some(pref) = &prefix {
-                let mut spans = Vec::with_capacity(line.spans.len() + 1);
-                spans.push(pref.clone());
-                spans.extend(line.spans);
-                line = Line::from(spans);
-            }
-            out.push_line(line, cur_user, cur_user_start, target);
-        };
+        let emit_line =
+            |out: &mut FlatTranscript, mut line: Line<'static>, target: Option<ClickTarget>| {
+                if let Some(pref) = &prefix {
+                    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                    spans.push(pref.clone());
+                    spans.extend(line.spans);
+                    line = Line::from(spans);
+                }
+                out.push_line(line, cur_user, cur_user_start, target);
+            };
         while i < end_idx {
             let need_blank = i > start_idx
                 && !out.lines.is_empty()
@@ -405,11 +404,7 @@ fn turn_rollup_range(
     Some(final_idx)
 }
 
-fn render_turn_summary_header(
-    proc_items: &[Item],
-    expanded: bool,
-    width: usize,
-) -> Line<'static> {
+fn render_turn_summary_header(proc_items: &[Item], expanded: bool, width: usize) -> Line<'static> {
     let mut reads = 0usize;
     let mut searches = 0usize;
     let mut listings = 0usize;
@@ -424,10 +419,7 @@ fn render_turn_summary_header(
     let mut tool_refs: Vec<&Item> = Vec::new();
 
     for item in proc_items {
-        let ItemKind::ToolCall {
-            name, is_error, ..
-        } = &item.kind
-        else {
+        let ItemKind::ToolCall { name, is_error, .. } = &item.kind else {
             continue;
         };
         let Some(cat) = tool_category_of(item) else {
@@ -466,7 +458,11 @@ fn render_turn_summary_header(
             parts.push(many.replace("{}", &n.to_string()));
         }
     };
-    add(searches, "searched for 1 pattern", "searched for {} patterns");
+    add(
+        searches,
+        "searched for 1 pattern",
+        "searched for {} patterns",
+    );
     add(reads, "read 1 file", "read {} files");
     add(listings, "listed 1 directory", "listed {} directories");
     add(edits, "edited 1 file", "edited {} files");
@@ -641,7 +637,10 @@ fn shorten_web_url(raw: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| s.strip_prefix("http://"))
         .unwrap_or(s);
-    let without_query = without_scheme.split(['?', '#']).next().unwrap_or(without_scheme);
+    let without_query = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
     let mut parts = without_query.split('/').filter(|p| !p.is_empty());
     let Some(host) = parts.next() else {
         return one_line(s, 40);
@@ -789,10 +788,7 @@ fn render_agent_group(
         if let Some(p) = presentation
             && !p.title.trim().is_empty()
         {
-            return one_line(
-                p.title.strip_prefix("Subagent: ").unwrap_or(&p.title),
-                56,
-            );
+            return one_line(p.title.strip_prefix("Subagent: ").unwrap_or(&p.title), 56);
         }
         name.clone()
     };
@@ -860,7 +856,9 @@ fn render_agent_group(
                         Span::styled(one_line(p, width.saturating_sub(6)), Theme::muted()),
                     ]));
                 }
-            } else if (*is_error || item.status == ItemStatus::Failed || item.status == ItemStatus::Denied)
+            } else if (*is_error
+                || item.status == ItemStatus::Failed
+                || item.status == ItemStatus::Denied)
                 && let Some(first) = output
                     .as_deref()
                     .and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
@@ -914,7 +912,10 @@ fn render_agent_group(
         };
         header_spans.push(Span::styled(format!("{glyph} "), gstyle));
         header_spans.push(Span::styled(
-            format!("{} finished", counted(visible.len(), "subagent", "subagents")),
+            format!(
+                "{} finished",
+                counted(visible.len(), "subagent", "subagents")
+            ),
             title_style,
         ));
         if failed_count > 0 {
@@ -994,7 +995,9 @@ fn render_agent_group(
                     Span::styled(cont, Theme::faint()),
                     Span::styled(one_line(status, width.saturating_sub(10)), Theme::muted()),
                 ]));
-            } else if (*is_error || item.status == ItemStatus::Failed || item.status == ItemStatus::Denied)
+            } else if (*is_error
+                || item.status == ItemStatus::Failed
+                || item.status == ItemStatus::Denied)
                 && let Some(first) = output
                     .as_deref()
                     .and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
@@ -1154,10 +1157,7 @@ fn render_tool_group(
                 let elapsed = (app.now_ms() - item.created_at).max(0) as u64;
                 if elapsed > slowest_cmd_ms {
                     slowest_cmd_ms = elapsed;
-                    slowest_cmd_lines = output
-                        .as_deref()
-                        .map(|o| o.lines().count())
-                        .unwrap_or(0);
+                    slowest_cmd_lines = output.as_deref().map(|o| o.lines().count()).unwrap_or(0);
                 }
                 if let Some(out_txt) = output.as_deref().filter(|o| !o.trim().is_empty()) {
                     let clean = sanitize_text(out_txt);
@@ -1342,10 +1342,7 @@ fn render_tool_group(
                 }
             }
             ToolCat::Mcp => {
-                let srv = mcp_servers
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or("MCP");
+                let srv = mcp_servers.first().map(String::as_str).unwrap_or("MCP");
                 format!("Querying {srv}…")
             }
             _ => "Running tool…".to_string(),
@@ -2174,10 +2171,7 @@ fn render_reasoning(
     };
     let header_prefix = vec![
         Span::styled(format!("{glyph} "), header_style),
-        Span::styled(
-            "Thinking",
-            header_style.add_modifier(Modifier::ITALIC),
-        ),
+        Span::styled("Thinking", header_style.add_modifier(Modifier::ITALIC)),
         Span::styled(format!(" · {dur}"), Theme::faint()),
     ];
     if !expanded {
@@ -3079,10 +3073,11 @@ fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Sp
     )];
     if !app.session.meta.model.is_empty() {
         spans.push(status_sep());
-        spans.push(Span::styled(
-            app.session.meta.model.clone(),
-            Style::new().fg(Theme::TEXT),
-        ));
+        let label = match app.session.meta.effort.as_deref() {
+            Some(eff) if !eff.is_empty() => format!("{}:{eff}", app.session.meta.model),
+            _ => app.session.meta.model.clone(),
+        };
+        spans.push(Span::styled(label, Style::new().fg(Theme::TEXT)));
     }
     if let Some(max_w) = cwd_width {
         let cwd = shorten_cwd(&app.session.meta.cwd, max_w);
@@ -3112,6 +3107,15 @@ fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Sp
             spans.push(status_sep());
             spans.push(Span::styled(
                 format!("{running_subs} sub"),
+                Style::new().fg(Theme::CYAN),
+            ));
+        }
+        if let Some(goal) = &app.session.active_goal
+            && goal.status == GoalStatus::Running
+        {
+            spans.push(status_sep());
+            spans.push(Span::styled(
+                format!("goal {}/{}", goal.cycle.max(1), goal.max_cycles),
                 Style::new().fg(Theme::CYAN),
             ));
         }

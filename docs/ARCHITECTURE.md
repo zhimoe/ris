@@ -1,79 +1,64 @@
-# Ris 架构
+# Ris 架构与契约
 
 ## 一个执行内核，两种宿主
 
 ```text
-CLI     ris / ris run ─────────────────────────────┐
+CLI     ris / ris -p / ris run ────────────────────┐
                                                    ▼
                                               AgentRuntime
                                                    ▲
 Cloud   Web / SDK / ris attach ── HTTP/SSE ── ris serve
 ```
 
-图中两条路径复用同一套运行时实现。每次本地启动和每个服务进程各自创建实例。连接远程会话时，工具在服务端工作区执行，终端只发送命令并接收状态。切换客户端不涉及复制本地会话目录或迁移进程。
+本地 CLI 与 Cloud 服务复用同一套执行内核（会话、回合调度、工具、权限策略、上下文恢复、持久化与审计）。连接远程会话时，工具在服务端工作区执行，终端仅负责交互展示。
 
-- **运行时**以 Session 管理历史和权限，以 Turn 表示一次执行，以 Item 记录消息、工具调用等内容。模型提出工具调用，运行时检查策略、调度执行并保存结果。
-- **宿主**通过 `RuntimeBuilder` 选择模型、存储、工具和上下文来源。CLI 默认面向本地工作区，Cloud 服务可按业务限制可用能力。身份、租户和工作区调度由部署方处理。
-- **客户端**从 `SessionSnapshot` 建立视图，再处理 `AgentEvent`。折叠、滚动和输入草稿属于界面。审批是否有效、任务能否启动、队列如何消费由运行时判断。
+## 模块分层与依赖边界
 
-## 模块边界
+工作区按部署边界与重依赖隔离划分为 5 个 crate，生产依赖严格单向并由 [scripts/check-workspace.py](../scripts/check-workspace.py) 强制检查：
 
-| 模块 | 职责 |
+| 层 | Crate | 职责 | 允许内部生产依赖 |
+|---|---|---|---|
+| L0 | [ris-wire](../crates/ris-wire/src) | HTTP/SSE Wire DTO、事件、快照，及按 `client` feature 提供的 `RisClient` | 无 |
+| L1 | [ris-core](../crates/ris-core/src) | 运行时、Actor、回合引擎、`/goal` 循环、工具、权限/污点/Shell 分类、流式脱敏、上下文压缩与 413 恢复、个人记忆、回退、审计、Provider、存储、OS 沙箱、MCP、Skills、Schema | `ris-wire`（仅 DTO） |
+| L2 | [ris-tui](../crates/ris-tui/src) | 全屏终端界面（`ratatui`/`crossterm`），经 `TuiHost` 与本地/远程宿主通信 | `ris-wire`（仅 DTO） |
+| L2 | [ris-server](../crates/ris-server/src) | HTTP/SSE、Prometheus `/metrics`、内嵌 Web UI 与 Mote 兼容层（`axum`） | `ris-wire`（仅 DTO）、`ris-core` |
+| L3 | [ris-cli](../crates/ris-cli/src) | 组合根：CLI 入口、`LocalHost`/`RemoteHost`、交互登录与 `ris serve` | 全部内部 crate |
+
+## 执行与事件流
+
+1. **提交与幂等**：本地调用方或 HTTP 接口提交 `SubmitRequest`（可带 `Idempotency-Key`）。同一会话内同键同文复用受理结果，同键异文返回冲突。
+2. **会话 Actor**：[runtime.rs](../crates/ris-core/src/runtime.rs) 为每个常驻会话运行单 Actor 串行处理命令；空闲 Actor 在达到容量时按 LRU 回收，运行并发槽单独受控。
+3. **回合引擎**：[turn.rs](../crates/ris-core/src/turn.rs) 构建稳定前缀的系统提示与工具列表，流式执行推理（带 `StreamRedactor`），并发执行只读工具、串行执行变更工具，并按原调用顺序回填结果。
+4. **长程恢复与 `/goal`**：命中 413 时依次执行 L1 工具输出裁剪 → L2 结构化压缩 → L3 折半预算压缩；`LoopGuard` 阻断精确与语义死循环；[goal.rs](../crates/ris-core/src/goal.rs) 在外层驱动多轮验证闭环并向提示词与压缩检查点注入 `[Active Goal Ledger]`。
+5. **事件与重连**：每会话事件带单调递增 `seq`，SSE 支持 `Last-Event-ID` 续传；超出重放窗口时发送 `resync` 通知客户端拉取新快照。
+
+| `SubmitMode` | 会话忙时的行为 |
 |---|---|
-| [ris-wire](../crates/ris-wire/src) | 定义跨进程/跨网络的 HTTP/SSE Wire DTO、事件、快照，以及按 `client` feature 提供的 Rust HTTP/SSE 客户端 |
-| [ris-core](../crates/ris-core/src) | 完整执行内核：运行时、会话与回合调度、工具、权限、回退、审计，以及内部模块 `provider`、`store`、`sandbox`、`mcp`、`skills`、`schema` |
-| [ris-server](../crates/ris-server/src) | 提供 HTTP、SSE 和内嵌 Web 页面，不依赖终端 UI crate |
-| [ris-tui](../crates/ris-tui/src) | 终端界面，隔离 `ratatui`/`crossterm` 依赖，通过 `TuiHost` 发送命令 |
-| [ris-cli](../crates/ris-cli/src) | 薄入口与组合根，连接本地运行时、远程客户端、TUI 与 `ris serve` |
-
-工作区内部，`ris-core`、`ris-tui` 和 `ris-server` 仅依赖 `ris-wire` 的纯 DTO 层（禁用默认 `client` feature）。服务端依赖核心与协议层，不引入任何终端 UI 依赖。完整的生产依赖约束由 [工作区检查脚本](../scripts/check-workspace.py) 执行。
-
-## 从提交到完成
-
-1. [HTTP 路由](../crates/ris-server/src/lib.rs) 或本地调用方提交 [SubmitRequest](../crates/ris-wire/src/command.rs)。远程重试可携带 `Idempotency-Key`。在同一会话中，相同键和相同请求复用受理结果，复用键但改变请求内容会产生冲突。未指定显式键时，运行时可使用 `client_id`。
-2. [Session Actor](../crates/ris-core/src/runtime.rs) 串行处理本会话的命令。空闲时启动回合，忙时根据下表处理。常驻会话容量与运行并发分别控制，达到容量时可回收空闲 Actor。
-3. [回合引擎](../crates/ris-core/src/turn.rs) 从活动分支构建上下文，流式接收文本和工具请求。只读调用可并发，修改操作串行执行。模型按原调用顺序收到工具结果。上下文接近上限时可生成摘要检查点。
-4. 客户端按会话内的 `seq` 消费事件。重连时从快照的 `last_seq` 继续订阅。收到 SSE `resync` 后重新获取快照，再用新游标订阅。运行记录可通过 `GET /v1/sessions/{id}/runs` 查询。
-
-| 提交模式 | 会话忙时的行为 |
-|---|---|
-| `start_or_steer` | 在当前回合的步骤边界注入补充输入 |
-| `start_or_queue` | 加入后续队列，当前回合成功后自动消费 |
+| `start_or_steer` | 在下一步边界注入补充输入 |
+| `start_or_queue` | 加入后续队列，仅在前一回合成功后自动消费 |
 | `enqueue` | 持久排队，前一回合取消、失败或服务重启后仍可调度 |
-| `start_or_reject` | 拒绝提交，HTTP 返回 409 |
-
-队列修改可携带 `expected_revision` 检测并发冲突。原生接口使用 `/v1`。[Mote 适配层](../crates/ris-server/src/compat_mote.rs) 提供 `/api/v1`，省略提交模式时忙则拒绝，权限值 `auto` 映射为默认审批模式。
-
-## TUI 如何连接两种宿主
-
-[TuiHost](../crates/ris-tui/src/host.rs) 定义提交、取消、审批、加载快照和订阅等操作。[LocalHost](../crates/ris-cli/src/local_host.rs) 调用本地运行时，[RemoteHost](../crates/ris-cli/src/remote_host.rs) 通过 Rust 客户端访问服务端，连接中断时携带游标重连。
-
-1. [事件循环](../crates/ris-tui/src/lib.rs) 同时接收终端输入、运行时事件、异步操作结果和时钟信号。按键和粘贴可触发立即绘制，常规更新按 33 ms 时钟合并，错过的时钟信号会跳过。
-2. [App](../crates/ris-tui/src/app.rs) 将输入转换为命令，忽略其他会话的事件，在收到 `ResyncRequired` 时请求新快照。快照中的待处理请求用于重建交互界面。
-3. [渲染层](../crates/ris-tui/src/render.rs) 按条目版本、宽度、展开状态和动画帧缓存行。上滚阅读时停止自动跟随，回到底部恢复。缓存命中后仍会复制并汇总历史行，长会话的绘制成本需要单独测量。
-
-相关故障案例与回归方法见 [工程经验](LESSONS.md)。
+| `start_or_reject` | 拒绝提交（HTTP 409） |
 
 ## 持久化与恢复
 
-[JsonlStore](../crates/ris-core/src/store/jsonl.rs) 将每个会话保存在数据目录的 `sessions/<id>/` 下。
+[JsonlStore](../crates/ris-core/src/store/jsonl.rs) 将每个会话存放在 `<data_dir>/sessions/<id>/`：
 
-| 文件 | 用途 |
-|---|---|
-| `session.jsonl`、`meta.json` | 追加式历史树和当前分支游标 `leaf` |
-| `runtime.json` | 幂等记录、运行状态、队列和交互状态 |
-| `events.jsonl` | 持久事件与重连回放 |
-| `blobs/` | 按内容摘要引用的文件版本 |
+- `session.jsonl`、`meta.json`：追加式历史树与分支游标 `leaf`（含 `leaf_authoritative` 标记）
+- `runtime.json`：幂等记录、运行状态、队列与交互状态
+- `events.jsonl`：持久事件与重连回放日志
+- `blobs/`：按 SHA-256 寻址的文件版本快照（供 `/rewind` 与 `/fork` 使用）
 
-提交时，存储层在会话锁内先追加事件，再以重命名替换运行状态文件。两步之间发生故障时，事件可能领先于运行状态。调用方应检查受理结果和运行记录，避免直接重复外部操作。历史截断、损坏或权威游标悬空时，先备份并修复数据再续写。
+回退（[rewind.rs](../crates/ris-core/src/rewind.rs)）支持无副作用预检（`rewind_preview`）及折叠恢复，全部工作区写入与删除均经 [safe_fs.rs](../crates/ris-core/src/safe_fs.rs) 执行。
 
-重启后旧审批失效。中断任务可通过 `POST /v1/sessions/{id}/runs/{turn_id}/retry` 显式重试。若外部写入结果未知，先核对实际状态，再决定是否传入 `confirm_side_effects=true`。重试会建立关联原回合的新记录。
+## HTTP API 概览
 
-[回退](../crates/ris-core/src/rewind.rs) 将同一路径的多次修改折叠为一次恢复，用最新版本校验冲突，用最早的修改前版本恢复内容。文件替换或游标提交失败时尝试补偿。补偿失败后应按错误报告核查受影响路径。分叉会复制所引用的快照，父会话删除后仍可恢复。
+非回环地址监听强制要求 Bearer 令牌（`RIS_SERVER_TOKEN` / `--token`）。所有响应自动附带 `X-Request-ID`、`X-Content-Type-Options: nosniff` 和 `X-Frame-Options: DENY`。
 
-## 权限与扩展
+- **探针与观测**：`GET /healthz`、`GET /readyz`、`GET /metrics`（Bearer 保护）、`GET /v1/diagnostics`
+- **目录与扩展**：`GET /v1/models`、`GET /v1/skills`、`GET /v1/mcp`
+- **会话与回合**：`GET/POST /v1/sessions`、`GET /v1/sessions/search`、`GET/DELETE /v1/sessions/{id}`、`POST /v1/sessions/{id}/messages`、`GET /v1/sessions/{id}/events`、`POST /v1/sessions/{id}/cancel`、`GET /v1/sessions/{id}/runs`、`POST /v1/sessions/{id}/runs/{turn_id}/retry`
+- **会话控制与检查**：`POST /v1/sessions/{id}/{mode,model,effort,rename,compact,fork,rewind,rewind/preview}`、`GET /v1/sessions/{id}/{usage,changes,queue}`、`GET/POST/DELETE /v1/sessions/{id}/goal`、`DELETE /v1/sessions/{id}/queue`、`PATCH/DELETE /v1/sessions/{id}/queue/{queue_id}`
+- **审批、提问与产物**：`POST /v1/sessions/{id}/approvals/{request_id}`、`POST /v1/sessions/{id}/questions/{request_id}`、`/v1/sessions/{id}/artifacts*`
+- **Mote 兼容层**：[compat_mote.rs](../crates/ris-server/src/compat_mote.rs) 在 `/api/v1/*` 暴露兼容路由（含 `POST /api/v1/sessions/{id}/prompt`、`GET /api/v1/sessions/{id}/state`、`GET /api/v1/capabilities` 等）。
 
-- 宿主通过 `RuntimeBuilder` 注入模型、存储和工具，选择 `minimal`、`coding`、`research`、`office` 或 `custom` 预设。业务工具注入示例见 [宿主测试](../crates/ris-core/tests/builder_and_presets.rs)。
-- [权限策略](../crates/ris-core/src/policy.rs) 在工具启动前检查当前模式和规则。Plan 限制修改，Yolo 仍受硬性拒绝规则约束。会话授权只匹配相同工具和规范化参数。模式变化使待处理的旧审批失效。
-- [工作区文件操作](../crates/ris-core/src/safe_fs.rs) 在 Unix 上逐级打开目录并拒绝跟随符号链接。其他平台逐级检查路径，检查与使用之间仍存在竞态。子进程隔离能力取决于平台和实际启用的沙箱后端。
-- 上传的输入文件和显式发布的输出文件按会话管理。下载使用已保存的内容快照，调用方可按摘要核对内容。跨会话访问、重启下载和配额行为见 [文件契约测试](../crates/ris-server/tests/artifacts_contract.rs)。
+关键安全边界、沙箱陷阱与恢复不变量见 [PITFALLS.md](PITFALLS.md)。

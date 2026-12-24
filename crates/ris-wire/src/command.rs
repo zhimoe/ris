@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The four approval modes. `Plan` is a hard read-only boundary, not merely a
-/// default. The cycle order is Default → AcceptEdits → Plan → Yolo.
+/// default. `Default` (displayed as `auto`) allows workspace writes/shell/net
+/// with prompts on destructive git and taint; `AcceptEdits` auto-allows edits
+/// and prompts on shell/net/external; `Yolo` bypasses approvals except hard
+/// blocks. Shift+Tab toggles `auto ↔ yolo`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
@@ -462,7 +465,51 @@ pub struct RunsResponse {
     pub runs: Vec<RunRecord>,
 }
 
-pub type SessionIdAlias = SessionId;
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SetEffortRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RenameSessionRequest {
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FileChangeSummary {
+    pub path: String,
+    pub action: String,
+    pub added: u32,
+    pub removed: u32,
+    #[serde(default)]
+    pub edit_count: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RewindPreviewFile {
+    pub path: String,
+    pub action: String,
+    #[serde(default)]
+    pub conflict: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RewindPreviewResponse {
+    pub target_entry_id: String,
+    pub removed_items: usize,
+    pub files: Vec<RewindPreviewFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsageResponse {
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub context_used_tokens: u64,
+    pub context_window: u32,
+}
 
 #[cfg(test)]
 mod tests {

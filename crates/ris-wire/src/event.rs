@@ -3,7 +3,7 @@ use crate::command::{
 };
 use crate::ids::{ItemId, RequestId, SessionId, TurnId};
 use crate::item::{Item, ItemDelta, TodoItem};
-use crate::session::{QueueState, SessionMeta};
+use crate::session::{GoalState, QueueState, SessionMeta};
 use serde::{Deserialize, Serialize};
 
 /// A sequenced event from a session's event log. `seq` is monotonic per session
@@ -118,6 +118,13 @@ pub enum EventPayload {
     ModelChanged {
         provider: String,
         model: String,
+    },
+    EffortChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    GoalUpdated {
+        goal: GoalState,
     },
     TitleChanged {
         title: String,
