@@ -795,9 +795,22 @@ async fn run_turn_inner(
         }
 
         if stop_reason != StopReason::MaxTokens && !outcome.tool_calls.is_empty() {
+            let tool_preview: Vec<&str> = outcome
+                .tool_calls
+                .iter()
+                .take(2)
+                .map(|c| c.name.as_str())
+                .collect();
+            let suffix = if outcome.tool_calls.len() > 2 {
+                format!(", +{}", outcome.tool_calls.len() - 2)
+            } else {
+                String::new()
+            };
             control.emit_progress(&format!(
-                "running {} tool call(s)",
-                outcome.tool_calls.len()
+                "{} tools · {}{}",
+                timing.tool_calls as usize + outcome.tool_calls.len(),
+                tool_preview.join(", "),
+                suffix
             ));
             timing.note_first_tool();
             timing.tool_calls += outcome.tool_calls.len() as u32;

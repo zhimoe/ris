@@ -1225,7 +1225,7 @@ fn process_steps_are_compact_and_final_output_has_blank_line_above() {
     let thinking = find("Thinking");
     let shell_line = find("Ran 1 command");
     let interim_line = find("Checking one more file.");
-    let fetch_line = find("Fetch example.com");
+    let fetch_line = find("Fetched 1 page (example.com)");
     let final_line = find("Everything is healthy.");
     assert_eq!(shell_line, thinking + 1, "{text}");
     assert_eq!(interim_line, shell_line + 1, "{text}");
@@ -1242,7 +1242,7 @@ fn process_steps_are_compact_and_final_output_has_blank_line_above() {
         lines[fetch_line]
     );
     assert!(
-        lines[fetch_line].contains("✓ Fetch example.com"),
+        lines[fetch_line].contains("✓ Fetched 1 page (example.com)"),
         "{}",
         lines[fetch_line]
     );
@@ -1285,4 +1285,252 @@ fn mouse_drag_selects_transcript_text_and_queues_clipboard_copy() {
     });
     assert_eq!(app.clipboard.as_deref(), Some("Fix"));
     assert!(app.selection.is_none());
+}
+
+#[test]
+fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
+    let tid = Some(TurnId::from("turn_spec_1"));
+    let think = Item::new(
+        ItemKind::Reasoning {
+            text: "Compare web docs and MCP results.".into(),
+            signature: None,
+            redacted: None,
+            model: None,
+            duration_ms: Some(1500),
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+
+    // SilentMeta (mcp_search_tools) bridges consecutive Explore calls.
+    let read_a = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("r1"),
+            name: "read".into(),
+            arguments: json!({"path": "src/a.rs"}),
+            output: Some("fn a() {}".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Read, "Read src/a.rs")),
+            progress: None,
+            duration_ms: Some(10),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+    let search_meta = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("m0"),
+            name: "mcp_search_tools".into(),
+            arguments: json!({"query": "github"}),
+            output: Some("mcp__github__list_prs".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Mcp, "Search MCP tools")),
+            progress: None,
+            duration_ms: Some(5),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+    let read_b = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("r2"),
+            name: "read".into(),
+            arguments: json!({"path": "src/b.rs"}),
+            output: Some("fn b() {}".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Read, "Read src/b.rs")),
+            progress: None,
+            duration_ms: Some(15),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+
+    // Web group with mixed web_search + web_fetch and one failure inline.
+    let mut web_s = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("w1"),
+            name: "web_search".into(),
+            arguments: json!({"query": "ratatui tui"}),
+            output: Some("results".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Search, "Web search: ratatui tui")),
+            progress: None,
+            duration_ms: Some(200),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+    web_s.created_at = 1_000;
+    web_s.completed_at = Some(1_200);
+    let mut web_f = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("w2"),
+            name: "web_fetch".into(),
+            arguments: json!({"url": "https://private.local/api"}),
+            output: Some("blocked by egress policy".into()),
+            is_error: true,
+            presentation: Some(ToolPresentation::new(ToolKind::Fetch, "Fetch private.local")),
+            progress: None,
+            duration_ms: Some(40),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Failed);
+    web_f.created_at = 1_050;
+    web_f.completed_at = Some(1_090);
+
+    // MCP grouped by server name.
+    let mcp1 = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("m1"),
+            name: "mcp__github__list_prs".into(),
+            arguments: json!({}),
+            output: Some("[]".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Mcp, "list_prs")),
+            progress: None,
+            duration_ms: Some(90),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+    let mcp2 = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("m2"),
+            name: "mcp__github__get_issue".into(),
+            arguments: json!({}),
+            output: Some("{}".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Mcp, "get_issue")),
+            progress: None,
+            duration_ms: Some(110),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+
+    // Standalone skill tool (single icon, no stacked double icon).
+    let skill = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("sk1"),
+            name: "use_skill".into(),
+            arguments: json!({"name": "modern-rust"}),
+            output: Some("loaded".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Skill, "Use skill").with_summary("modern-rust")),
+            progress: None,
+            duration_ms: Some(5),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+
+    let (mut app, mut terminal, mut cache) = harness(
+        snapshot_with(
+            vec![think, read_a, search_meta, read_b, web_s, web_f, mcp1, mcp2, skill],
+            vec![],
+            false,
+        ),
+        140,
+        36,
+    );
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("✧ Thinking · 1.5s"), "{text}");
+    assert!(text.contains("Explored 2 files (a.rs, b.rs)"), "{text}");
+    assert!(
+        !text.contains("mcp_search_tools"),
+        "SilentMeta should be hidden when collapsed:\n{text}"
+    );
+    assert!(
+        text.contains("✗ Browsed web · 1 search, 1 page (\"ratatui tui\", private.local/api) · 1 failed · 0.2s"),
+        "expected mixed Web group with wall-clock 0.2s and inline error:\n{text}"
+    );
+    assert!(
+        text.contains("⎿ ✗ web_fetch (private.local/api): blocked by egress policy"),
+        "{text}"
+    );
+    assert!(
+        text.contains("✓ Queried github 2 times (list_prs, get_issue)"),
+        "{text}"
+    );
+    assert!(text.contains("✓ Loaded skill  modern-rust"), "{text}");
+    assert!(
+        !text.contains("◈") && !text.contains("✓ ✦"),
+        "must not stack double icons or ambiguous glyph ◈:\n{text}"
+    );
+
+    // Expanding thinking switches ✧ → ✦.
+    app.show_thinking = true;
+    let expanded = render(&mut app, &mut terminal, &mut cache);
+    assert!(expanded.contains("✦ Thinking · 1.5s"), "{expanded}");
+}
+
+#[test]
+fn parallel_subagent_tree_and_status_badge() {
+    let tid = Some(TurnId::from("turn_sub"));
+    let sub1 = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("t1"),
+            name: "task".into(),
+            arguments: json!({"description": "Inspect router", "read_only": true}),
+            output: Some("found 3 routes".into()),
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Task, "Subagent: Inspect router")),
+            progress: None,
+            duration_ms: Some(420),
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid.clone(),
+    )
+    .finish(ItemStatus::Completed);
+    let sub2 = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("t2"),
+            name: "task".into(),
+            arguments: json!({"description": "Audit egress policy", "read_only": true}),
+            output: None,
+            is_error: false,
+            presentation: Some(ToolPresentation::new(ToolKind::Task, "Subagent: Audit egress policy")),
+            progress: Some("3 tools · read, grep".into()),
+            duration_ms: None,
+            file_changes: vec![],
+            images: vec![],
+        },
+        tid,
+    );
+
+    let (mut app, mut terminal, mut cache) = harness(
+        snapshot_with(vec![sub1, sub2], vec![], true),
+        130,
+        30,
+    );
+    let text = render(&mut app, &mut terminal, &mut cache);
+    assert!(text.contains("Running 2 subagents (1/2 done)"), "{text}");
+    assert!(text.contains("├─ ✓ Inspect router · 0.4s · Done"), "{text}");
+    assert!(text.contains("└─ "), "{text}");
+    assert!(text.contains("Audit egress policy"), "{text}");
+    assert!(text.contains("⎿ 3 tools · read, grep"), "{text}");
+    assert!(text.contains("1 sub"), "status bar should show active subagent badge:\n{text}");
+    assert!(
+        !text.contains("Ran 2 tools") && !text.contains("◈"),
+        "parallel subagents must never collapse into Ran N tools or use ◈:\n{text}"
+    );
 }
