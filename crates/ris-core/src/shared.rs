@@ -538,9 +538,10 @@ impl SharedSession {
 
     /// Mark deferred tools as discovered so their schemas are offered next step.
     pub fn discover_tools(&self, names: &[String]) {
+        let tools = self.inner.tools.read().unwrap();
         let mut st = self.state.lock().unwrap();
         for name in names {
-            if self.inner.tools.is_deferred(name) {
+            if tools.is_deferred(name) {
                 st.discovered_tools.insert(name.clone());
             }
         }

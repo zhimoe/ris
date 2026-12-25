@@ -334,13 +334,74 @@ impl LiveProviders {
 pub struct RuntimeInner {
     pub config: RuntimeConfig,
     pub providers: LiveProviders,
-    pub tools: ToolRegistry,
+    pub tools: std::sync::RwLock<ToolRegistry>,
     pub store: DynStore,
     pub mcp: Arc<McpManager>,
+    pub mcp_ready_rx: tokio::sync::watch::Receiver<bool>,
     pub audit: Arc<crate::audit::AuditLog>,
     pub goals: Arc<crate::goal::GoalManager>,
     pub startup_warnings: Vec<String>,
     pub host: HostOptions,
+}
+
+impl RuntimeInner {
+    pub fn mcp_ready(&self) -> bool {
+        *self.mcp_ready_rx.borrow()
+    }
+
+    pub async fn wait_for_mcp(&self) {
+        if self.mcp_ready() {
+            return;
+        }
+        let mut rx = self.mcp_ready_rx.clone();
+        let _ = rx.wait_for(|&ready| ready).await;
+    }
+
+    pub async fn wait_for_mcp_cancellable(&self, cancel: &CancellationToken) {
+        if self.mcp_ready() {
+            return;
+        }
+        let mut rx = self.mcp_ready_rx.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = rx.wait_for(|&ready| ready) => {}
+        }
+    }
+}
+
+fn register_mcp_tools(inner: &RuntimeInner) {
+    let deferred_servers: HashMap<String, bool> = inner
+        .config
+        .mcp_servers
+        .iter()
+        .map(|(name, cfg)| (name.clone(), cfg.is_deferred()))
+        .collect();
+    let mcp_tools = inner.mcp.tools();
+    let has_resources = inner.mcp.has_resources();
+    let mut tools = inner.tools.write().unwrap();
+    for t in mcp_tools {
+        let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
+            registered: t.clone(),
+            manager: inner.mcp.clone(),
+        });
+        if deferred_servers.get(&t.server).copied().unwrap_or(false) {
+            tools.register_deferred(t.server.clone(), adapter);
+        } else {
+            tools.register_eager_mcp(adapter);
+        }
+    }
+    if tools.has_deferred() {
+        tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
+    }
+    if has_resources {
+        tools.register(Arc::new(crate::tools::mcp::McpListResourcesTool {
+            manager: inner.mcp.clone(),
+        }));
+        tools.register(Arc::new(crate::tools::mcp::McpReadResourceTool {
+            manager: inner.mcp.clone(),
+        }));
+    }
 }
 
 pub struct SessionHandle {
@@ -607,6 +668,8 @@ pub struct AgentRuntime {
     total_evictions: Arc<std::sync::atomic::AtomicU64>,
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_locks: StdMutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    mcp_cancel: CancellationToken,
+    mcp_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AgentRuntime {
@@ -662,54 +725,46 @@ impl AgentRuntime {
         let audit = crate::audit::AuditLog::open(&config.paths.data_dir);
 
         let mcp = Arc::new(McpManager::new());
-        let mut startup_warnings = config.config_warnings.clone();
+        let startup_warnings = config.config_warnings.clone();
         let mut tools = ToolRegistry::for_preset(host.tool_preset);
         for t in custom_tools {
             tools.register(t);
         }
-        if connect_mcp {
-            startup_warnings.extend(mcp.connect_all(&config.mcp_servers).await);
-            let deferred_servers: HashMap<String, bool> = config
-                .mcp_servers
-                .iter()
-                .map(|(name, cfg)| (name.clone(), cfg.is_deferred()))
-                .collect();
-            for t in mcp.tools() {
-                let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
-                    registered: t.clone(),
-                    manager: mcp.clone(),
-                });
-                if deferred_servers.get(&t.server).copied().unwrap_or(false) {
-                    tools.register_deferred(t.server.clone(), adapter);
-                } else {
-                    tools.register_eager_mcp(adapter);
-                }
-            }
-            if tools.has_deferred() {
-                tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
-            }
-            if mcp.has_resources() {
-                tools.register(Arc::new(crate::tools::mcp::McpListResourcesTool {
-                    manager: mcp.clone(),
-                }));
-                tools.register(Arc::new(crate::tools::mcp::McpReadResourceTool {
-                    manager: mcp.clone(),
-                }));
-            }
-        }
+        let has_enabled_mcp = connect_mcp && config.mcp_servers.iter().any(|(_, c)| c.enabled);
+        let (mcp_ready_tx, mcp_ready_rx) = tokio::sync::watch::channel(!has_enabled_mcp);
         let max_sessions = config.server.max_sessions;
         let max_concurrent_runs = max_sessions.clamp(1, 16);
         let inner = Arc::new(RuntimeInner {
             providers: LiveProviders::new(providers, &config),
-            tools,
+            tools: std::sync::RwLock::new(tools),
             store,
             mcp,
+            mcp_ready_rx,
             audit,
             goals: Arc::new(crate::goal::GoalManager::new()),
             config,
             startup_warnings,
             host,
         });
+        let mcp_cancel = CancellationToken::new();
+        let mcp_task = if has_enabled_mcp {
+            let inner_bg = inner.clone();
+            let cancel_bg = mcp_cancel.clone();
+            Some(tokio::spawn(async move {
+                let servers = inner_bg.config.mcp_servers.clone();
+                let completed = tokio::select! {
+                    biased;
+                    _ = cancel_bg.cancelled() => false,
+                    _warnings = inner_bg.mcp.connect_all(&servers) => true,
+                };
+                if completed && !cancel_bg.is_cancelled() {
+                    register_mcp_tools(&inner_bg);
+                }
+                let _ = mcp_ready_tx.send(true);
+            }))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             inner,
             sessions: StdMutex::new(HashMap::new()),
@@ -719,6 +774,8 @@ impl AgentRuntime {
             total_evictions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lifecycle_locks: StdMutex::new(HashMap::new()),
+            mcp_cancel,
+            mcp_task: tokio::sync::Mutex::new(mcp_task),
         }))
     }
 
@@ -851,6 +908,17 @@ impl AgentRuntime {
 
     pub fn mcp(&self) -> &Arc<McpManager> {
         &self.inner.mcp
+    }
+
+    /// Returns `true` once background MCP startup (if any) has finished.
+    pub fn mcp_ready(&self) -> bool {
+        self.inner.mcp_ready()
+    }
+
+    /// Wait until background MCP startup finishes. Returns immediately when no
+    /// MCP servers are enabled or startup has already completed.
+    pub async fn wait_for_mcp(&self) {
+        self.inner.wait_for_mcp().await;
     }
 
     pub async fn create_session(
@@ -1685,6 +1753,10 @@ impl AgentRuntime {
     pub async fn shutdown(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        self.mcp_cancel.cancel();
+        if let Some(task) = self.mcp_task.lock().await.take() {
+            let _ = task.await;
+        }
         let active: Vec<ActiveSession> = self
             .sessions
             .lock()

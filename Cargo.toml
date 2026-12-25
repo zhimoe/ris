@@ -13,6 +13,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[profile.release]
+strip = "debuginfo"
+
 [workspace.lints.rust]
 unused_must_use = "deny"
 unreachable_pub = "warn"

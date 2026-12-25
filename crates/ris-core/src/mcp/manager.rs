@@ -1,7 +1,8 @@
-use super::client::{McpCallResult, McpClient, McpPrompt, McpResource};
+use super::client::{McpCallResult, McpClient, McpPrompt, McpResource, McpTool};
 use super::config::McpServerConfig;
 use super::error::McpError;
 use super::transport::{HttpTransport, StdioTransport, Transport};
+use futures::future::join_all;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -46,21 +47,36 @@ impl McpManager {
         }
     }
 
-    /// Connect to all enabled servers. Failures are captured as warnings and do
-    /// not prevent other servers (or the agent) from working.
+    /// Connect to all enabled servers concurrently. Failures are captured as
+    /// warnings in configuration order and do not prevent other servers (or the
+    /// agent) from working.
     pub async fn connect_all(&self, configs: &[(String, McpServerConfig)]) -> Vec<String> {
+        let enabled: Vec<(String, McpServerConfig)> = configs
+            .iter()
+            .filter(|(_, cfg)| cfg.enabled)
+            .cloned()
+            .collect();
+        if enabled.is_empty() {
+            return Vec::new();
+        }
+        let outcomes = join_all(enabled.into_iter().map(|(name, cfg)| async move {
+            let res = Self::dial_server(&name, &cfg).await;
+            (name, res)
+        }))
+        .await;
+
         let mut warnings = Vec::new();
-        for (name, cfg) in configs {
-            if !cfg.enabled {
-                continue;
-            }
-            if let Err(e) = self.connect_server(name, cfg).await {
-                let w = format!("MCP server `{name}` unavailable: {e}");
-                tracing::warn!("{w}");
-                warnings.push(w);
+        for (name, res) in outcomes {
+            match res {
+                Ok(fetched) => self.install_server(&name, fetched),
+                Err(e) => {
+                    let w = format!("MCP server `{name}` unavailable: {e}");
+                    tracing::warn!("{w}");
+                    warnings.push(w);
+                }
             }
         }
-        {
+        if !warnings.is_empty() {
             let mut w = self.warnings.write().unwrap();
             w.extend(warnings.iter().cloned());
         }
@@ -68,6 +84,23 @@ impl McpManager {
     }
 
     pub async fn connect_server(&self, name: &str, cfg: &McpServerConfig) -> Result<(), McpError> {
+        let fetched = Self::dial_server(name, cfg).await?;
+        self.install_server(name, fetched);
+        Ok(())
+    }
+
+    async fn dial_server(
+        name: &str,
+        cfg: &McpServerConfig,
+    ) -> Result<
+        (
+            Arc<McpClient>,
+            Vec<McpTool>,
+            Vec<McpResource>,
+            Vec<McpPrompt>,
+        ),
+        McpError,
+    > {
         let timeout = cfg.timeout();
         let transport: Box<dyn Transport> = if cfg.command.is_some() {
             Box::new(StdioTransport::spawn(name, cfg)?)
@@ -79,30 +112,51 @@ impl McpManager {
             )));
         };
         let client = Arc::new(McpClient::connect(name, transport, timeout).await?);
-        let mut state = ServerState {
-            client: client.clone(),
-            tools: Vec::new(),
-            resources: Vec::new(),
-            prompts: Vec::new(),
-        };
-        self.refresh_state(&mut state, name).await?;
-        self.clients
-            .write()
-            .unwrap()
-            .insert(name.to_string(), Arc::new(state));
-        Ok(())
+        let (raw_tools, resources, prompts) = Self::fetch_capabilities(&client, name).await?;
+        Ok((client, raw_tools, resources, prompts))
     }
 
-    async fn refresh_state(&self, state: &mut ServerState, name: &str) -> Result<(), McpError> {
-        let raw_tools = state.client.list_tools().await?;
-        // Existing qualified names from OTHER servers, to avoid collisions.
-        let reserved: HashSet<String> = {
-            let map = self.clients.read().unwrap();
-            map.iter()
-                .filter(|(k, _)| k.as_str() != name)
-                .flat_map(|(_, s)| s.tools.iter().map(|t| t.qualified_name.clone()))
-                .collect()
+    async fn fetch_capabilities(
+        client: &Arc<McpClient>,
+        name: &str,
+    ) -> Result<(Vec<McpTool>, Vec<McpResource>, Vec<McpPrompt>), McpError> {
+        let raw_tools = client.list_tools().await?;
+        let resources = match client.list_resources().await {
+            Ok(r) => r,
+            Err(McpError::Rpc { code: -32601, .. }) => Vec::new(),
+            Err(e) => {
+                tracing::debug!(server = %name, "resources/list failed: {e}");
+                Vec::new()
+            }
         };
+        let prompts = match client.list_prompts().await {
+            Ok(p) => p,
+            Err(McpError::Rpc { code: -32601, .. }) => Vec::new(),
+            Err(e) => {
+                tracing::debug!(server = %name, "prompts/list failed: {e}");
+                Vec::new()
+            }
+        };
+        Ok((raw_tools, resources, prompts))
+    }
+
+    fn install_server(
+        &self,
+        name: &str,
+        (client, raw_tools, resources, prompts): (
+            Arc<McpClient>,
+            Vec<McpTool>,
+            Vec<McpResource>,
+            Vec<McpPrompt>,
+        ),
+    ) {
+        let mut map = self.clients.write().unwrap();
+        // Existing qualified names from OTHER servers, to avoid collisions.
+        let reserved: HashSet<String> = map
+            .iter()
+            .filter(|(k, _)| k.as_str() != name)
+            .flat_map(|(_, s)| s.tools.iter().map(|t| t.qualified_name.clone()))
+            .collect();
         let mut local_used: HashSet<String> = HashSet::new();
         let mut tools = Vec::new();
         for tool in &raw_tools {
@@ -135,47 +189,28 @@ impl McpManager {
                 open_world_hint: ann.open_world_hint.unwrap_or(true),
             });
         }
-        state.tools = tools;
-        state.resources = match state.client.list_resources().await {
-            Ok(r) => r,
-            Err(McpError::Rpc { code: -32601, .. }) => Vec::new(),
-            Err(e) => {
-                tracing::debug!(server = %name, "resources/list failed: {e}");
-                Vec::new()
-            }
-        };
-        state.prompts = match state.client.list_prompts().await {
-            Ok(p) => p,
-            Err(McpError::Rpc { code: -32601, .. }) => Vec::new(),
-            Err(e) => {
-                tracing::debug!(server = %name, "prompts/list failed: {e}");
-                Vec::new()
-            }
-        };
-        Ok(())
+        map.insert(
+            name.to_string(),
+            Arc::new(ServerState {
+                client,
+                tools,
+                resources,
+                prompts,
+            }),
+        );
     }
 
     /// Re-fetch tools/resources/prompts for one server.
     pub async fn refresh(&self, name: &str) -> Result<(), McpError> {
-        let state = self
+        let client = self
             .clients
             .read()
             .unwrap()
             .get(name)
-            .cloned()
+            .map(|s| s.client.clone())
             .ok_or_else(|| McpError::NotConnected(name.to_string()))?;
-        // Clone the Arc<ServerState> contents into a fresh state to refresh, then replace.
-        let mut fresh = ServerState {
-            client: state.client.clone(),
-            tools: Vec::new(),
-            resources: Vec::new(),
-            prompts: Vec::new(),
-        };
-        self.refresh_state(&mut fresh, name).await?;
-        self.clients
-            .write()
-            .unwrap()
-            .insert(name.to_string(), Arc::new(fresh));
+        let (raw_tools, resources, prompts) = Self::fetch_capabilities(&client, name).await?;
+        self.install_server(name, (client, raw_tools, resources, prompts));
         Ok(())
     }
 
@@ -325,12 +360,14 @@ impl McpManager {
     }
 
     pub async fn close_all(&self) {
-        let states: Vec<Arc<ServerState>> =
-            self.clients.read().unwrap().values().cloned().collect();
-        for s in states {
+        let states: Vec<Arc<ServerState>> = {
+            let mut map = self.clients.write().unwrap();
+            map.drain().map(|(_, s)| s).collect()
+        };
+        join_all(states.into_iter().map(|s| async move {
             s.client.close().await;
-        }
-        self.clients.write().unwrap().clear();
+        }))
+        .await;
     }
 }
 

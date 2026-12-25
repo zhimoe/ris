@@ -312,7 +312,7 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
     if let Some(ledger) = shared.inner.goals.ledger_summary(&meta.id) {
         combined_extra.push(ledger);
     }
-    if let Some(deferred_note) = shared.inner.tools.deferred_catalog_note() {
+    if let Some(deferred_note) = shared.inner.tools.read().unwrap().deferred_catalog_note() {
         combined_extra.push(deferred_note);
     }
     combined_extra.extend(extra.iter().cloned());
@@ -354,7 +354,12 @@ fn estimate_tools_for_window(tools: &[ToolSpec], window: u64) -> u64 {
 
 fn visible_tools_for_step(shared: &SharedSession, control: &TurnControl) -> Vec<ToolSpec> {
     let discovered = shared.discovered_tools();
-    let mut specs = shared.inner.tools.specs_with_discovered(&discovered);
+    let mut specs = shared
+        .inner
+        .tools
+        .read()
+        .unwrap()
+        .specs_with_discovered(&discovered);
     let hide_ask = ask_user_gated(shared, control);
     let hide_net = !shared.sandbox.policy().network;
     if hide_ask || hide_net {
@@ -470,6 +475,10 @@ async fn run_turn_inner(
 
     let turn_user_item = emit_user_item(&shared, &turn_id, text, images).await;
     let turn_user_entry_id = EntryId::from(turn_user_item.id.0);
+
+    // Ensure background MCP startup has settled before the first inference step
+    // builds tool schemas, while remaining responsive to user cancellation.
+    shared.inner.wait_for_mcp_cancellable(&control.cancel).await;
 
     let mut step_no = 0u32;
     let mut total_usage = Usage::default();
@@ -1689,23 +1698,28 @@ impl ToolHost for RuntimeToolHost {
         query: &str,
         server: Option<&str>,
     ) -> Result<String, String> {
-        let (specs, total) = self.shared.inner.tools.search_deferred_specs(query, server);
+        let (specs, total, available_if_empty) = {
+            let tools = self.shared.inner.tools.read().unwrap();
+            let (specs, total) = tools.search_deferred_specs(query, server);
+            let available = if specs.is_empty() && total > 0 {
+                tools
+                    .deferred_specs()
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (specs, total, available)
+        };
         if specs.is_empty() {
             if total == 0 {
                 return Ok("No deferred MCP tools are configured (the server filter may exclude all of them).".into());
             }
-            let available: Vec<String> = self
-                .shared
-                .inner
-                .tools
-                .deferred_specs()
-                .iter()
-                .map(|s| s.name.clone())
-                .collect();
             return Ok(format!(
                 "No deferred MCP tools matched `{}`. Available deferred tools: {}. Use an empty query to load all.",
                 query.trim(),
-                available.join(", ")
+                available_if_empty.join(", ")
             ));
         }
         const MAX_RESULTS: usize = 20;
@@ -2115,15 +2129,20 @@ async fn execute_tool_batch(
         );
         shared.item_started(&item);
         let sig = call_signature(&call.name, &call.arguments);
-        let hidden_deferred = shared.inner.tools.is_deferred(&call.name)
-            && !shared.discovered_tools().contains(&call.name);
+        let (hidden_deferred, registered_tool) = {
+            let tools = shared.inner.tools.read().unwrap();
+            let hidden =
+                tools.is_deferred(&call.name) && !shared.discovered_tools().contains(&call.name);
+            let tool = if hidden { None } else { tools.get(&call.name) };
+            (hidden, tool)
+        };
         let ask_blocked = call.name == "ask_user" && ask_user_gated(shared, control);
         let net_blocked = !shared.sandbox.policy().network
             && matches!(call.name.as_str(), "web_fetch" | "web_search");
         let tool = if hidden_deferred || ask_blocked || net_blocked {
             None
         } else {
-            shared.inner.tools.get(&call.name)
+            registered_tool
         };
         let mut plan = CallPlan {
             tool,

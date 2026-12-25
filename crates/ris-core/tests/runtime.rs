@@ -3089,3 +3089,147 @@ async fn at_file_mentions_and_per_session_effort_propagate_to_model_request() {
     );
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn mcp_connects_in_background_without_blocking_startup_and_cancels_on_shutdown() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_delayed_mcp(init_delay: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let mut total = 0usize;
+                    loop {
+                        let Ok(n) = sock.read(&mut buf[total..]).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        total += n;
+                        let text = String::from_utf8_lossy(&buf[..total]);
+                        if let Some(hdr_end) = text.find("\r\n\r\n") {
+                            let hdrs = &text[..hdr_end];
+                            let content_len = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            let body_start = hdr_end + 4;
+                            if total >= body_start + content_len {
+                                let body_slice = &buf[body_start..body_start + content_len];
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(body_slice).unwrap_or_default();
+                                if req.get("method").and_then(|v| v.as_str()) == Some("initialize")
+                                {
+                                    tokio::time::sleep(init_delay).await;
+                                }
+                                match ris_core::mcp::mock_server::handle_message(&req) {
+                                    Some(resp) => {
+                                        let resp_str = resp.to_string();
+                                        let http = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            resp_str.len(),
+                                            resp_str
+                                        );
+                                        let _ = sock.write_all(http.as_bytes()).await;
+                                    }
+                                    None => {
+                                        let _ = sock
+                                            .write_all(
+                                                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                            )
+                                            .await;
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    // 1. Startup returns immediately while two delayed MCP servers connect concurrently in background.
+    let url_a = spawn_delayed_mcp(Duration::from_millis(250)).await;
+    let url_b = spawn_delayed_mcp(Duration::from_millis(250)).await;
+    let ws = tempfile::tempdir().unwrap();
+    let t0 = std::time::Instant::now();
+    let (rt, mock) = setup_with_models(
+        ws.path(),
+        vec![ScriptedTurn::text("ready with mcp")],
+        vec![ModelInfo::simple("mock", 128_000)],
+        |cfg| {
+            cfg.mcp_servers = vec![
+                (
+                    "slow_a".into(),
+                    ris_core::mcp::McpServerConfig::http(&url_a),
+                ),
+                (
+                    "slow_b".into(),
+                    ris_core::mcp::McpServerConfig::http(&url_b),
+                ),
+            ];
+        },
+    )
+    .await;
+    let startup_ms = t0.elapsed().as_millis();
+    assert!(
+        startup_ms < 180,
+        "AgentRuntime::new must not block on MCP startup (took {startup_ms}ms)"
+    );
+    assert!(
+        !rt.mcp_ready(),
+        "delayed MCP should still be connecting in background right after startup"
+    );
+
+    // 2. First turn waits for background MCP so step 0 still sees both MCP servers' tools.
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("hello")).await.unwrap();
+    let (_, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+    assert!(rt.mcp_ready());
+
+    let reqs = mock.requests();
+    let tool_names: Vec<&str> = reqs[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        tool_names.contains(&"mcp__slow_a__echo") && tool_names.contains(&"mcp__slow_b__echo"),
+        "first turn must see both background-connected MCP servers: {tool_names:?}"
+    );
+    rt.shutdown().await;
+
+    // 3. Fast shutdown cancels in-flight MCP startup cleanly without waiting for slow servers.
+    let hanging_url = spawn_delayed_mcp(Duration::from_secs(5)).await;
+    let ws2 = tempfile::tempdir().unwrap();
+    let (rt2, _) = setup_with_models(
+        ws2.path(),
+        vec![],
+        vec![ModelInfo::simple("mock", 128_000)],
+        |cfg| {
+            cfg.mcp_servers = vec![(
+                "hanging".into(),
+                ris_core::mcp::McpServerConfig::http(&hanging_url),
+            )];
+        },
+    )
+    .await;
+    let shut_t0 = std::time::Instant::now();
+    rt2.shutdown().await;
+    assert!(
+        shut_t0.elapsed() < Duration::from_secs(1),
+        "shutdown must cancel background MCP startup promptly (took {:?})",
+        shut_t0.elapsed()
+    );
+}

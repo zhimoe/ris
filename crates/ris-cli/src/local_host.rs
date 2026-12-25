@@ -301,23 +301,40 @@ impl TuiHost for LocalHost {
             }
             "mcp" => {
                 let servers = &self.runtime.config().mcp_servers;
-                let lines = if servers.is_empty() {
+                let ready = self.runtime.mcp_ready();
+                let connected: HashMap<String, usize> = self
+                    .runtime
+                    .mcp()
+                    .servers_summary()
+                    .into_iter()
+                    .map(|s| (s.name, s.tool_count))
+                    .collect();
+                let warnings = self.runtime.mcp().warnings();
+                let mut lines = if servers.is_empty() {
                     vec!["No MCP servers configured.".into()]
                 } else {
                     servers
                         .iter()
                         .map(|(name, cfg)| {
                             let state = if !cfg.enabled {
-                                "disabled"
-                            } else if cfg.deferred {
-                                "enabled (deferred)"
+                                "disabled".to_string()
+                            } else if let Some(count) = connected.get(name) {
+                                let suffix = if cfg.is_deferred() { ", deferred" } else { "" };
+                                format!("connected ({count} tools{suffix})")
+                            } else if !ready {
+                                "connecting…".to_string()
                             } else {
-                                "enabled"
+                                "unavailable".to_string()
                             };
                             format!("{name}\t{state}")
                         })
                         .collect()
                 };
+                if !warnings.is_empty() {
+                    lines.push(String::new());
+                    lines.push("## Warnings".into());
+                    lines.extend(warnings);
+                }
                 Ok(("MCP Servers".into(), lines))
             }
             "doctor" => {

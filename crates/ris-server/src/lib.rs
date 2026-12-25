@@ -982,18 +982,33 @@ pub(crate) async fn list_skills(State(state): State<Arc<ServerState>>) -> Json<s
 }
 
 pub(crate) async fn list_mcp(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {
+    let ready = state.runtime.mcp_ready();
+    let connected: std::collections::HashMap<String, usize> = state
+        .runtime
+        .mcp()
+        .servers_summary()
+        .into_iter()
+        .map(|s| (s.name, s.tool_count))
+        .collect();
     let servers: Vec<serde_json::Value> = state
         .runtime
         .config()
         .mcp_servers
         .iter()
         .map(|(name, cfg)| {
+            let tool_count = connected.get(name).copied();
             json!({
                 "name": name,
                 "enabled": cfg.enabled,
-                "deferred": cfg.deferred,
+                "deferred": cfg.is_deferred(),
+                "connected": tool_count.is_some(),
+                "tool_count": tool_count.unwrap_or(0),
             })
         })
         .collect();
-    Json(json!({"servers": servers}))
+    Json(json!({
+        "ready": ready,
+        "servers": servers,
+        "warnings": state.runtime.mcp().warnings(),
+    }))
 }

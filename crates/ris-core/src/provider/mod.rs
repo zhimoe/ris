@@ -47,14 +47,18 @@ pub trait ModelProvider: Send + Sync {
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError>;
 }
 
-/// Shared HTTP client used by all network providers.
+/// Shared HTTP client reused by all network providers so TLS root
+/// certificates and connection pools are initialized at most once per process.
 pub fn default_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .pool_idle_timeout(std::time::Duration::from_secs(90))
-        .user_agent(format!("ris/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .pool_idle_timeout(std::time::Duration::from_secs(90))
+            .user_agent(format!("ris/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    CLIENT.clone()
 }
 
 #[derive(Clone, Default)]
