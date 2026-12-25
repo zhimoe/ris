@@ -974,6 +974,58 @@ fn connection_aliases_bypass_history_and_model_controls_are_distinct() {
 }
 
 #[test]
+fn slash_model_default_saves_current_or_custom_model_and_guards_remote() {
+    let (mut app, _, _) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+
+    // `/model default` with no args saves the active session model without emitting SetModel.
+    app.run_command("model", "default");
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SaveDefault { provider, model }
+            if provider == "anthropic" && model == "claude-opus-5-5"
+    )));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::SetModel { .. }))
+    );
+
+    // `/model default <provider/model>` matching current model saves default without redundant SetModel.
+    app.run_command("model", "default anthropic/claude-opus-5-5");
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SaveDefault { provider, model }
+            if provider == "anthropic" && model == "claude-opus-5-5"
+    )));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, TuiAction::SetModel { .. }))
+    );
+
+    // `/model default <provider/model>` supports unlisted custom model IDs, switching and saving.
+    app.run_command("model", "default anthropic/claude-custom-flash");
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SetModel { provider, model, .. }
+            if provider == "anthropic" && model == "claude-custom-flash"
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::SaveDefault { provider, model }
+            if provider == "anthropic" && model == "claude-custom-flash"
+    )));
+
+    // Remote sessions do not emit SaveDefault.
+    app.manages_providers = false;
+    app.run_command("model", "default anthropic/claude-custom-flash");
+    assert!(app.take_actions().is_empty());
+}
+
+#[test]
 fn welcome_and_topic_help_adapt_to_available_space() {
     for (width, height) in [(20, 8), (36, 12), (58, 18), (79, 24), (110, 32), (144, 42)] {
         let (mut app, mut terminal, mut cache) =

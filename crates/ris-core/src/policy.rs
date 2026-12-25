@@ -93,7 +93,11 @@ pub struct PolicyEngine {
     allow: Vec<Rule>,
     deny: Vec<Rule>,
     workspace: PathBuf,
+    home_dir: Option<PathBuf>,
+    xdg_config_home: Option<PathBuf>,
+    data_dir: PathBuf,
     protected_roots: Vec<PathBuf>,
+    ris_config_roots: Vec<PathBuf>,
     sensitive_read_roots: Vec<PathBuf>,
     sensitive_read_files: Vec<PathBuf>,
     pub warnings: Vec<String>,
@@ -101,6 +105,32 @@ pub struct PolicyEngine {
 
 impl PolicyEngine {
     pub fn new(mode: PermissionMode, allow: &[String], deny: &[String], workspace: &Path) -> Self {
+        let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        Self::new_with_dirs(
+            mode,
+            allow,
+            deny,
+            workspace,
+            crate::config::home_dir(),
+            xdg_config_home,
+            crate::config::config_home_dir(),
+            crate::config::default_data_dir(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_dirs(
+        mode: PermissionMode,
+        allow: &[String],
+        deny: &[String],
+        workspace: &Path,
+        home_dir: Option<PathBuf>,
+        xdg_config_home: Option<PathBuf>,
+        config_home: PathBuf,
+        data_dir: PathBuf,
+    ) -> Self {
         let mut warnings = Vec::new();
         let mut parse_rules = |rules: &[String]| -> Vec<Rule> {
             rules
@@ -120,9 +150,10 @@ impl PolicyEngine {
             .canonicalize()
             .unwrap_or_else(|_| workspace.to_path_buf());
         let mut protected_roots = Vec::new();
+        let mut ris_config_roots = Vec::new();
         let mut sensitive_read_roots = Vec::new();
         let mut sensitive_read_files = Vec::new();
-        if let Some(home) = crate::config::home_dir() {
+        if let Some(home) = &home_dir {
             for rel in [
                 ".ssh",
                 ".aws",
@@ -133,27 +164,31 @@ impl PolicyEngine {
                 ".config/ris",
                 ".config/gh",
             ] {
-                protected_roots.push(lexical_normalize(&home.join(rel)));
+                push_path_variants(&mut protected_roots, &home.join(rel));
             }
+            push_path_variants(&mut ris_config_roots, &home.join(".config/ris"));
             for rel in [".ssh", ".aws", ".gnupg", ".kube"] {
-                sensitive_read_roots.push(lexical_normalize(&home.join(rel)));
+                push_path_variants(&mut sensitive_read_roots, &home.join(rel));
             }
             for rel in [".netrc", ".config/ris/auth.json", ".ris/auth.json"] {
-                sensitive_read_files.push(lexical_normalize(&home.join(rel)));
+                push_path_variants(&mut sensitive_read_files, &home.join(rel));
             }
         }
-        sensitive_read_files.push(lexical_normalize(
-            &crate::config::config_home_dir().join("auth.json"),
-        ));
-        sensitive_read_files.push(lexical_normalize(
-            &crate::config::default_data_dir().join("auth.json"),
-        ));
+        push_path_variants(&mut protected_roots, &config_home);
+        push_path_variants(&mut ris_config_roots, &config_home);
+        push_path_variants(&mut protected_roots, &data_dir);
+        push_path_variants(&mut sensitive_read_files, &config_home.join("auth.json"));
+        push_path_variants(&mut sensitive_read_files, &data_dir.join("auth.json"));
         Self {
             mode,
             allow: allow_rules,
             deny: deny_rules,
             workspace,
+            home_dir,
+            xdg_config_home,
+            data_dir,
             protected_roots,
+            ris_config_roots,
             sensitive_read_roots,
             sensitive_read_files,
             warnings,
@@ -450,19 +485,42 @@ impl PolicyEngine {
         if lower.ends_with("/.config/ris/auth.json")
             || lower.ends_with("/.ris/auth.json")
             || lower.ends_with("/ris/auth.json")
+            || matches!(
+                lower.as_str(),
+                "$xdg_config_home/ris/auth.json"
+                    | "${xdg_config_home}/ris/auth.json"
+                    | "$ris_home/auth.json"
+                    | "${ris_home}/auth.json"
+            )
         {
             return Some("accessing Ris credential store `auth.json` is blocked".to_string());
         }
 
-        let expanded = expand_home_token(trimmed);
+        let expanded = self.expand_path_token(trimmed);
         let abs = if expanded.is_absolute() {
             expanded
         } else {
             self.workspace.join(expanded)
         };
         let norm = lexical_normalize(&abs);
+        if let Some(reason) = self.match_sensitive_path(&norm) {
+            return Some(reason);
+        }
+        if let Ok(canon) = abs.canonicalize()
+            && let Some(reason) = self.match_sensitive_path(&canon)
+        {
+            return Some(reason);
+        } else if let Some(resolved) = resolve_existing_ancestor(&abs)
+            && let Some(reason) = self.match_sensitive_path(&resolved)
+        {
+            return Some(reason);
+        }
+        None
+    }
+
+    fn match_sensitive_path(&self, path: &Path) -> Option<String> {
         for root in &self.sensitive_read_roots {
-            if norm.starts_with(root) {
+            if path.starts_with(root) {
                 return Some(format!(
                     "accessing sensitive credential path `{}` is blocked",
                     root.display()
@@ -470,7 +528,7 @@ impl PolicyEngine {
             }
         }
         for file in &self.sensitive_read_files {
-            if &norm == file {
+            if path == file {
                 return Some(format!(
                     "accessing sensitive credential file `{}` is blocked",
                     file.display()
@@ -480,68 +538,51 @@ impl PolicyEngine {
         None
     }
 
+    fn match_protected_root(&self, path: &Path) -> Option<String> {
+        for root in &self.protected_roots {
+            if path.starts_with(root) {
+                if self.ris_config_roots.iter().any(|r| r == root) {
+                    return Some(format!(
+                        "writing under protected path `{}` is blocked; use `/model default [provider/model]`, `ris models default <provider/model>`, or `ris auth login` to update Ris settings safely",
+                        root.display()
+                    ));
+                }
+                return Some(format!(
+                    "writing under protected path `{}` is blocked",
+                    root.display()
+                ));
+            }
+        }
+        None
+    }
+
     /// Shell-aware protected path check: reject commands that perform a
     /// write-like operation (redirection, mutating command, `sed -i`, `-delete`,
     /// `git config` writes, `sh -c`/`eval` nesting, interpreter writes)
-    /// touching `.git` or a protected home directory. Commands like
-    /// `cat .git/HEAD`, `git status`, `git config --list` remain allowed.
+    /// touching `.git` or a protected home/config directory. Commands like
+    /// `cat .git/HEAD`, `git status`, `git config --list`, and
+    /// `cat ~/.config/ris/config.toml` remain allowed.
     fn shell_protected_write_reason(&self, command: &str) -> Option<String> {
         if let Some(reason) = crate::shell_classify::classify_protected_git_command(command) {
             return Some(reason.to_string());
         }
-        let toks = crate::shell_classify::lex_shell_command(command);
-        for (i, tok) in toks.iter().enumerate() {
-            if tok.op
-                && matches!(tok.text.as_str(), ">" | ">>" | ">|")
-                && let Some(next) = toks.get(i + 1)
-                && !next.op
-                && let Some(reason) = self.shell_token_protected_reason(&next.text)
-            {
-                return Some(reason);
-            }
+        crate::shell_classify::classify_protected_write_command(command, |word| {
+            self.shell_word_protected_reason(word)
+        })
+    }
+
+    fn shell_word_protected_reason(&self, word: &str) -> Option<String> {
+        if let Some(reason) = self.shell_token_protected_reason(word) {
+            return Some(reason);
         }
-        for stmt in crate::shell_classify::split_shell_statements(&toks) {
-            let idx = crate::shell_classify::skip_command_wrappers(&stmt);
-            if idx >= stmt.len() {
+        // Inspect embedded path literals inside inline scripts (e.g.
+        // `python3 -c "open('~/.config/ris/config.toml','w').write('x')"`).
+        for fragment in word.split(['\'', '"', '`', '(', ')', ',', ';', '\n', '\r', '\t', ' ']) {
+            if fragment.is_empty() || fragment == word {
                 continue;
             }
-            let slice = &stmt[idx..];
-            let cmd = slice[0]
-                .rsplit('/')
-                .next()
-                .unwrap_or(&slice[0])
-                .to_ascii_lowercase();
-            let lower_tokens: Vec<String> = slice.iter().map(|t| t.to_ascii_lowercase()).collect();
-            let mutating = matches!(
-                cmd.as_str(),
-                "rm" | "mv"
-                    | "cp"
-                    | "tee"
-                    | "touch"
-                    | "mkdir"
-                    | "chmod"
-                    | "chown"
-                    | "truncate"
-                    | "ln"
-                    | "install"
-                    | "dd"
-                    | "patch"
-                    | "unlink"
-            ) || (cmd == "sed"
-                && lower_tokens
-                    .iter()
-                    .any(|t| t == "-i" || t.starts_with("-i")))
-                || (cmd == "perl"
-                    && lower_tokens
-                        .iter()
-                        .any(|t| t == "-i" || t.starts_with("-i")))
-                || lower_tokens.iter().any(|t| t == "-delete");
-            if mutating {
-                for tok in slice {
-                    if let Some(reason) = self.shell_token_protected_reason(tok) {
-                        return Some(reason);
-                    }
-                }
+            if let Some(reason) = self.shell_token_protected_reason(fragment) {
+                return Some(reason);
             }
         }
         None
@@ -552,16 +593,11 @@ impl PolicyEngine {
         if let Some(reason) = self.protected_path_reason(path_part) {
             return Some(reason);
         }
-        let expanded = expand_home_token(path_part);
+        let expanded = self.expand_path_token(path_part);
         if expanded.is_absolute() {
             let norm = lexical_normalize(&expanded);
-            for root in &self.protected_roots {
-                if norm.starts_with(root) {
-                    return Some(format!(
-                        "writing under protected path `{}` is blocked",
-                        root.display()
-                    ));
-                }
+            if let Some(reason) = self.match_protected_root(&norm) {
+                return Some(reason);
             }
         }
         None
@@ -571,7 +607,7 @@ impl PolicyEngine {
         if crate::shell_classify::is_git_metadata_path(target) {
             return Some("writing inside `.git` metadata is blocked".into());
         }
-        let expanded = expand_home_token(target);
+        let expanded = self.expand_path_token(target);
         let abs = if expanded.is_absolute() {
             expanded
         } else {
@@ -581,38 +617,95 @@ impl PolicyEngine {
         if crate::shell_classify::is_git_metadata_path(&norm.to_string_lossy()) {
             return Some("writing inside `.git` metadata is blocked".into());
         }
-        // Defeat workspace-internal symlinks targeting `.git/...` or protected roots.
+        // Defeat workspace-internal symlinks targeting `.git/...` or protected roots,
+        // including newly created files whose parent (or deeper ancestor) is a symlink.
         if let Ok(canon) = abs.canonicalize() {
             if crate::shell_classify::is_git_metadata_path(&canon.to_string_lossy()) {
                 return Some("writing through symlink into `.git` metadata is blocked".into());
             }
-            for root in &self.protected_roots {
-                if canon.starts_with(root) {
-                    return Some(format!(
-                        "writing under protected path `{}` is blocked",
-                        root.display()
-                    ));
-                }
+            if let Some(reason) = self.match_protected_root(&canon) {
+                return Some(reason);
             }
-        } else if let Some(parent) = abs.parent()
-            && let Ok(parent_canon) = parent.canonicalize()
-            && let Some(name) = abs.file_name()
-        {
-            let resolved = parent_canon.join(name);
+        } else if let Some(resolved) = resolve_existing_ancestor(&abs) {
             if crate::shell_classify::is_git_metadata_path(&resolved.to_string_lossy()) {
                 return Some("writing through symlink into `.git` metadata is blocked".into());
             }
-        }
-        for root in &self.protected_roots {
-            if norm.starts_with(root) {
-                return Some(format!(
-                    "writing under protected path `{}` is blocked",
-                    root.display()
-                ));
+            if let Some(reason) = self.match_protected_root(&resolved) {
+                return Some(reason);
             }
         }
-        None
+        self.match_protected_root(&norm)
     }
+
+    fn expand_path_token(&self, path_part: &str) -> PathBuf {
+        if let Some(home) = &self.home_dir {
+            if path_part == "~" || path_part == "$HOME" || path_part == "${HOME}" {
+                return home.clone();
+            }
+            if let Some(rest) = path_part
+                .strip_prefix("~/")
+                .or_else(|| path_part.strip_prefix("$HOME/"))
+                .or_else(|| path_part.strip_prefix("${HOME}/"))
+            {
+                return home.join(rest);
+            }
+        }
+        if let Some(xdg) = &self.xdg_config_home {
+            if path_part == "$XDG_CONFIG_HOME" || path_part == "${XDG_CONFIG_HOME}" {
+                return xdg.clone();
+            }
+            if let Some(rest) = path_part
+                .strip_prefix("$XDG_CONFIG_HOME/")
+                .or_else(|| path_part.strip_prefix("${XDG_CONFIG_HOME}/"))
+            {
+                return xdg.join(rest);
+            }
+        }
+        if path_part == "$RIS_HOME" || path_part == "${RIS_HOME}" {
+            return self.data_dir.clone();
+        }
+        if let Some(rest) = path_part
+            .strip_prefix("$RIS_HOME/")
+            .or_else(|| path_part.strip_prefix("${RIS_HOME}/"))
+        {
+            return self.data_dir.join(rest);
+        }
+        PathBuf::from(path_part)
+    }
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+fn push_path_variants(list: &mut Vec<PathBuf>, path: &Path) {
+    push_unique_path(list, lexical_normalize(path));
+    if let Ok(canon) = path.canonicalize() {
+        push_unique_path(list, canon);
+    } else if let Some(resolved) = resolve_existing_ancestor(path) {
+        push_unique_path(list, lexical_normalize(&resolved));
+    }
+}
+
+fn resolve_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path;
+    let mut suffix = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(canon) = parent.canonicalize() {
+            let mut resolved = canon;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Some(resolved);
+        }
+        cur = parent;
+    }
+    None
 }
 
 fn clean_shell_path_token(token: &str) -> Option<&str> {
@@ -634,22 +727,6 @@ fn clean_shell_path_token(token: &str) -> Option<&str> {
     } else {
         Some(path_part)
     }
-}
-
-fn expand_home_token(path_part: &str) -> PathBuf {
-    if let Some(home) = crate::config::home_dir() {
-        if path_part == "~" || path_part == "$HOME" || path_part == "${HOME}" {
-            return home;
-        }
-        if let Some(rest) = path_part
-            .strip_prefix("~/")
-            .or_else(|| path_part.strip_prefix("$HOME/"))
-            .or_else(|| path_part.strip_prefix("${HOME}/"))
-        {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(path_part)
 }
 
 pub(crate) fn lexical_normalize(p: &Path) -> PathBuf {
@@ -1281,5 +1358,123 @@ mod tests {
             &desc(ToolEffect::Exec, "cargo test -p ris-tui"),
         );
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn ris_config_writes_are_deeply_blocked_with_hint_while_reads_stay_allowed() {
+        let ws = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let xdg = fake_home.path().join("custom-xdg");
+        let config_home = xdg.join("ris");
+        let data_dir = fake_home.path().join("custom-ris-home");
+        std::fs::create_dir_all(&config_home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let p = PolicyEngine::new_with_dirs(
+            PermissionMode::Yolo,
+            &[],
+            &[],
+            ws.path(),
+            Some(fake_home.path().to_path_buf()),
+            Some(xdg.clone()),
+            config_home.clone(),
+            data_dir.clone(),
+        );
+
+        let cfg_file = config_home.join("config.toml");
+        let cfg_str = cfg_file.to_string_lossy().to_string();
+        let data_file = data_dir.join("trusted_projects.json");
+        let data_str = data_file.to_string_lossy().to_string();
+
+        // Reading config.toml (via shell or python) stays allowed.
+        for cmd in [
+            "cat ~/.config/ris/config.toml".to_string(),
+            format!("cat {cfg_str}"),
+            format!("python3 -c \"print(open('{cfg_str}').read())\""),
+        ] {
+            let d = p.evaluate("shell", &desc(ToolEffect::Exec, &cmd), false);
+            assert!(
+                matches!(d.decision, Decision::Allow),
+                "read-only config access should be allowed: {cmd} -> {d:?}"
+            );
+        }
+
+        // Direct writes, wrapped writes, sh -c / eval, find -exec, awk -i, and interpreter writes
+        // targeting ~/.config/ris, custom XDG_CONFIG_HOME/ris, or RIS_HOME are all blocked in YOLO.
+        for cmd in [
+            "printf 'model = {}' > ~/.config/ris/config.toml".to_string(),
+            "sh -c 'printf x > ~/.config/ris/config.toml'".to_string(),
+            "eval \"echo x > ~/.config/ris/config.toml\"".to_string(),
+            "python3 -c \"open('~/.config/ris/config.toml','w').write('x')\"".to_string(),
+            format!("node -e \"require('fs').writeFileSync('{cfg_str}', 'x')\""),
+            "echo x > $XDG_CONFIG_HOME/ris/config.toml".to_string(),
+            "echo x > $RIS_HOME/trusted_projects.json".to_string(),
+            format!("awk -i inplace '{{print}}' {cfg_str}"),
+            format!(
+                "find {} -name config.toml -exec rm {{}} +",
+                config_home.display()
+            ),
+            format!("env tee {data_str}"),
+        ] {
+            let d = p.evaluate("shell", &desc(ToolEffect::Exec, &cmd), false);
+            assert!(
+                matches!(d.decision, Decision::Deny),
+                "protected write should be denied in yolo: {cmd} -> {d:?}"
+            );
+            assert_eq!(d.provenance.stage, "protected_path", "{cmd}");
+        }
+
+        // Blocking writes under Ris config root includes actionable safe-settings guidance.
+        let direct = p.evaluate("write", &desc(ToolEffect::WorkspaceWrite, &cfg_str), false);
+        assert!(matches!(direct.decision, Decision::Deny));
+        let detail = direct.provenance.detail.unwrap_or_default();
+        assert!(
+            detail.contains("/model default") && detail.contains("ris models default"),
+            "expected actionable Ris settings hint, got: {detail}"
+        );
+
+        // Custom XDG/RIS_HOME auth.json reads remain blocked too.
+        for cmd in [
+            "cat $XDG_CONFIG_HOME/ris/auth.json",
+            "cat $RIS_HOME/auth.json",
+        ] {
+            let d = p.evaluate("shell", &desc(ToolEffect::Exec, cmd), false);
+            assert!(
+                matches!(d.decision, Decision::Deny),
+                "custom auth.json read should be denied: {cmd} -> {d:?}"
+            );
+            assert_eq!(d.provenance.stage, "protected_path", "{cmd}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_protected_root_blocks_creating_new_files() {
+        let ws = tempfile::tempdir().unwrap();
+        let fake_home = tempfile::tempdir().unwrap();
+        let config_home = fake_home.path().join(".config").join("ris");
+        std::fs::create_dir_all(&config_home).unwrap();
+        let link = ws.path().join("ris_cfg_link");
+        std::os::unix::fs::symlink(&config_home, &link).unwrap();
+
+        let p = PolicyEngine::new_with_dirs(
+            PermissionMode::Yolo,
+            &[],
+            &[],
+            ws.path(),
+            Some(fake_home.path().to_path_buf()),
+            None,
+            config_home,
+            fake_home.path().join(".ris"),
+        );
+
+        for target in ["ris_cfg_link/new.toml", "ris_cfg_link/nested/new.toml"] {
+            let d = p.evaluate("write", &desc(ToolEffect::WorkspaceWrite, target), false);
+            assert!(
+                matches!(d.decision, Decision::Deny),
+                "new file through symlink to protected root must be denied: {target} -> {d:?}"
+            );
+            assert_eq!(d.provenance.stage, "protected_path", "{target}");
+        }
     }
 }

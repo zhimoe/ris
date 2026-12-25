@@ -1088,7 +1088,8 @@ impl App {
                 }
             }
             "model" | "models" | "provider" | "providers" => {
-                if args.trim().is_empty() {
+                let trimmed = args.trim();
+                if trimmed.is_empty() {
                     let mut picker = PickerState::new(
                         "Models",
                         model_items(&self.models),
@@ -1106,8 +1107,56 @@ impl App {
                     }
                     self.overlay = Some(Overlay::Models(picker));
                     self.emit(TuiAction::ListModels);
+                } else if matches!(name, "model" | "models")
+                    && let Some(default_arg) = parse_model_default_arg(trimmed)
+                {
+                    if !self.manages_providers {
+                        self.toast(
+                            NoticeLevel::Info,
+                            "Default model is managed on the server. Use /model for this session.",
+                        );
+                    } else if default_arg.is_empty() {
+                        let provider = self.session.meta.provider.clone();
+                        let model = self.session.meta.model.clone();
+                        if provider.is_empty() || model.is_empty() {
+                            self.toast(NoticeLevel::Error, "No active model to save as default.");
+                        } else {
+                            self.toast(
+                                NoticeLevel::Info,
+                                format!("Saving {provider}/{model} as default"),
+                            );
+                            self.emit(TuiAction::SaveDefault { provider, model });
+                        }
+                    } else {
+                        match self.model_target("model", default_arg) {
+                            Ok((provider, model)) => {
+                                let changed = provider != self.session.meta.provider
+                                    || model != self.session.meta.model;
+                                if changed {
+                                    self.toast(
+                                        NoticeLevel::Info,
+                                        format!(
+                                            "Switching to {provider}/{model} and saving as default"
+                                        ),
+                                    );
+                                    self.emit(TuiAction::SetModel {
+                                        session_id,
+                                        provider: provider.clone(),
+                                        model: model.clone(),
+                                    });
+                                } else {
+                                    self.toast(
+                                        NoticeLevel::Info,
+                                        format!("Saving {provider}/{model} as default"),
+                                    );
+                                }
+                                self.emit(TuiAction::SaveDefault { provider, model });
+                            }
+                            Err(e) => self.toast(NoticeLevel::Error, e),
+                        }
+                    }
                 } else {
-                    match self.model_target(name, args.trim()) {
+                    match self.model_target(name, trimmed) {
                         Ok((provider, model)) => {
                             self.toast(
                                 NoticeLevel::Info,
@@ -2711,7 +2760,7 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
             "model" if !local => "/model\tChoose a model offered by the server",
             "connect" if !local => "Connections are managed on the server.",
             "model" => {
-                "/model openai/gpt-5\tSwitch this session only\nCtrl+D\tSave the selected model for future launches\nCtrl+N\tConnect another provider locally"
+                "/model openai/gpt-5\tSwitch this session only\n/model default [provider/model]\tSave current or given model for future launches\nCtrl+D\tSave the selected model in picker for future launches\nCtrl+N\tConnect another provider locally"
             }
             "connect" => {
                 "/connect openai\tEnter a key in the hidden field. Remote connections are managed on the server."
@@ -2961,4 +3010,12 @@ fn walk_mention_dir(
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
+}
+
+fn parse_model_default_arg(trimmed: &str) -> Option<&str> {
+    if trimmed.eq_ignore_ascii_case("default") {
+        return Some("");
+    }
+    let (head, rest) = trimmed.split_once(char::is_whitespace)?;
+    head.eq_ignore_ascii_case("default").then_some(rest.trim())
 }

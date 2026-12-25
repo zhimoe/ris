@@ -507,9 +507,9 @@ fn segment_references_git(words: &[String]) -> bool {
     words.iter().any(|w| is_git_metadata_path(w))
 }
 
-fn mutating_command_touches_git(words: &[String]) -> Option<&'static str> {
-    if words.is_empty() || !segment_references_git(words) {
-        return None;
+fn is_mutating_shell_invocation(words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
     }
     let cmd = command_base(&words[0]);
     let args = &words[1..];
@@ -518,44 +518,32 @@ fn mutating_command_touches_git(words: &[String]) -> Option<&'static str> {
         "tee" | "cp" | "mv" | "install" | "ln" | "link" | "rm" | "unlink" | "touch"
         | "truncate" | "mkdir" | "rmdir" | "chmod" | "chown" | "chgrp" | "dd" | "patch"
         | "rsync" | "scp" | "ed" | "ex" | "vi" | "vim" | "nvim" | "nano" | "emacs" | "sponge" => {
-            return Some("shell command modifies protected Git metadata");
+            return true;
         }
         "sed" => {
-            if has_in_place_flag(args) {
-                return Some("shell command modifies protected Git metadata");
-            }
-            return None;
+            return has_in_place_flag(args);
         }
         "perl" | "ruby" => {
-            if has_in_place_flag(args) || interpreter_write_markers(&segment) {
-                return Some("shell command modifies protected Git metadata");
-            }
-            return None;
+            return has_in_place_flag(args) || interpreter_write_markers(&segment);
         }
         "awk" | "gawk" | "mawk" => {
             let in_place = args.iter().any(|a| {
                 let l = a.to_ascii_lowercase();
                 l == "-i" || l.starts_with("--in-place") || l.contains("inplace")
             });
-            if in_place || interpreter_write_markers(&segment) {
-                return Some("shell command modifies protected Git metadata");
-            }
-            return None;
+            return in_place || interpreter_write_markers(&segment);
         }
         "find" => {
-            if args.iter().any(|a| {
+            return args.iter().any(|a| {
                 matches!(
                     a.to_ascii_lowercase().as_str(),
                     "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
                 )
-            }) {
-                return Some("shell command modifies protected Git metadata");
-            }
-            return None;
+            });
         }
         _ => {}
     }
-    if (cmd == "python"
+    (cmd == "python"
         || cmd.starts_with("python")
         || cmd.starts_with("pypy")
         || matches!(
@@ -563,10 +551,87 @@ fn mutating_command_touches_git(words: &[String]) -> Option<&'static str> {
             "node" | "nodejs" | "deno" | "bun" | "php" | "lua" | "luajit"
         ))
         && interpreter_write_markers(&segment)
-    {
-        return Some("shell command modifies protected Git metadata");
+}
+
+fn mutating_command_touches_git(words: &[String]) -> Option<&'static str> {
+    if words.is_empty() || !segment_references_git(words) {
+        return None;
+    }
+    is_mutating_shell_invocation(words).then_some("shell command modifies protected Git metadata")
+}
+
+fn classify_protected_write_command_depth<F>(
+    cmd: &str,
+    depth: usize,
+    match_protected: &mut F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if depth > 4 || cmd.trim().is_empty() {
+        return None;
+    }
+    let toks = lex_shell_command(cmd);
+    if toks.is_empty() {
+        return None;
+    }
+    for (i, tok) in toks.iter().enumerate() {
+        if tok.op
+            && matches!(tok.text.as_str(), ">" | ">>" | ">|")
+            && let Some(next) = toks.get(i + 1)
+            && !next.op
+            && let Some(reason) = match_protected(&next.text)
+        {
+            return Some(reason);
+        }
+    }
+    for stmt in split_shell_statements(&toks) {
+        let idx = skip_command_wrappers(&stmt);
+        if idx >= stmt.len() {
+            continue;
+        }
+        let slice = &stmt[idx..];
+        if let Some(code) = shell_inline_code(slice) {
+            if let Some(reason) =
+                classify_protected_write_command_depth(&code, depth + 1, match_protected)
+            {
+                return Some(reason);
+            }
+            continue;
+        }
+        if command_base(&slice[0]) == "eval" && slice.len() > 1 {
+            let joined = slice[1..].join(" ");
+            if let Some(reason) =
+                classify_protected_write_command_depth(&joined, depth + 1, match_protected)
+            {
+                return Some(reason);
+            }
+            if let Some(reason) = match_protected(&joined) {
+                return Some(reason);
+            }
+            continue;
+        }
+        if is_mutating_shell_invocation(slice) {
+            for word in slice {
+                if let Some(reason) = match_protected(word) {
+                    return Some(reason);
+                }
+            }
+        }
     }
     None
+}
+
+/// Detect shell writes to any path matched by `match_protected`, including
+/// redirections, mutating commands, in-place editors (`sed -i`, `perl -i`,
+/// `ruby -i`, `awk -i`), `find -delete/-exec`, `sh -c`/`eval` nesting,
+/// wrapper commands, and interpreter writes (`python`, `node`, etc.).
+/// Read-only commands remain allowed.
+pub fn classify_protected_write_command<F>(cmd: &str, mut match_protected: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    classify_protected_write_command_depth(cmd, 0, &mut match_protected)
 }
 
 fn classify_protected_git_command_depth(cmd: &str, depth: usize) -> Option<&'static str> {

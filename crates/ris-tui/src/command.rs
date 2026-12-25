@@ -50,8 +50,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         group: "Models",
         name: "model",
-        args: "[model]",
-        description: "Choose a model or use provider/model",
+        args: "[model | default [model]]",
+        description: "Choose a model, switch with provider/model, or save default",
     },
     SlashCommand {
         group: "Controls",
