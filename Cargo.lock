@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "ris-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2174,7 +2174,7 @@ dependencies = [
 
 [[package]]
 name = "ris-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "ris-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "ris-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "crossterm",
@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "ris-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
