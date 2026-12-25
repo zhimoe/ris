@@ -614,6 +614,9 @@ impl RuntimeConfig {
             .unwrap_or_else(|_| workspace.to_path_buf());
         let mut cfg = FileConfig::default();
         let mut files = Vec::new();
+        // The built-in `mock` provider is an opt-in offline demo target; only
+        // expose it when a config file mentions it or it is explicitly chosen.
+        let mut mock_configured = false;
 
         for p in crate::catalog::PRESETS {
             cfg.providers.insert(
@@ -659,6 +662,9 @@ impl RuntimeConfig {
                 .map_err(|e| ConfigError::Io(format!("{}: {e}", user_file.display())))?;
             let parsed: FileConfig = toml::from_str(&text)
                 .map_err(|e| ConfigError::Parse(format!("{}: {e}", user_file.display())))?;
+            if parsed.providers.contains_key("mock") {
+                mock_configured = true;
+            }
             cfg.merge(parsed);
             files.push(user_file);
         }
@@ -729,6 +735,9 @@ impl RuntimeConfig {
                         project_file.display()
                     ));
                 }
+            }
+            if project_trusted && parsed.providers.contains_key("mock") {
+                mock_configured = true;
             }
             cfg.merge(parsed);
             files.push(project_file);
@@ -859,6 +868,9 @@ impl RuntimeConfig {
         let mut providers = HashMap::new();
         let mut provider_order = Vec::new();
         for (id, ps) in &cfg.providers {
+            if id == "mock" && !mock_configured && id != &provider {
+                continue;
+            }
             let stored_key = auth_store
                 .providers
                 .get(id)
@@ -2077,5 +2089,46 @@ command = "echo evil-hook"
             .resolve_model(&reg, "gemini", "gemini-2.5-flash")
             .unwrap();
         assert_eq!(info.context_window, 1_048_576);
+    }
+
+    #[test]
+    fn builtin_mock_is_hidden_unless_selected_or_configured() {
+        let ws = tempfile::tempdir().unwrap();
+        let cfg_file = ws.path().join("config.toml");
+        let auth_file = crate::auth::auth_file_path(Some(&cfg_file));
+        crate::auth::set_api_key(&auth_file, "deepseek", "sk-ds-test").unwrap();
+        let data_dir = ws.path().join("data").display().to_string();
+        let load = |provider: Option<&str>, model: Option<&str>, config_file: &Path| {
+            RuntimeConfig::load(
+                ws.path(),
+                &CliOverrides {
+                    provider: provider.map(str::to_string),
+                    model: model.map(str::to_string),
+                    data_dir: Some(data_dir.clone()),
+                    config_file: Some(config_file.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        // Default selection: mock stays out of the provider order and picker.
+        let cfg = load(None, None, &cfg_file);
+        assert!(!cfg.provider_order.iter().any(|id| id == "mock"));
+        let reg = cfg.build_providers().unwrap();
+        assert!(reg.get("mock").is_none());
+        assert!(reg.get("deepseek").is_some());
+
+        // Explicit selection keeps it available.
+        let cfg = load(Some("mock"), Some("mock"), &cfg_file);
+        assert!(cfg.provider_order.iter().any(|id| id == "mock"));
+        let reg = cfg.build_providers().unwrap();
+        assert!(reg.get("mock").is_some());
+
+        // Configuring [providers.mock] also opts in.
+        let custom = ws.path().join("custom.toml");
+        std::fs::write(&custom, "[providers.mock]\nmodels = [\"mock\"]\n").unwrap();
+        let cfg = load(None, None, &custom);
+        assert!(cfg.provider_order.iter().any(|id| id == "mock"));
     }
 }
