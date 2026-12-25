@@ -204,6 +204,27 @@ async fn execute_action(
             Some("Could not remove queue item".into()),
             host.remove_queued(&session_id, &queue_id).await,
         ),
+        TuiAction::PromoteQueued {
+            session_id,
+            queue_id,
+            text,
+        } => match host.remove_queued(&session_id, &queue_id).await {
+            Ok(()) => ActionResult::Submit(
+                host.submit(
+                    &session_id,
+                    SubmitRequest {
+                        text,
+                        images: Vec::new(),
+                        mode: SubmitMode::StartOrSteer,
+                        idempotency_key: None,
+                        client_id: None,
+                        output_schema: None,
+                    },
+                )
+                .await,
+            ),
+            Err(e) => ActionResult::Unit(Some("Could not send queued item now".into()), Err(e)),
+        },
         TuiAction::LoadSnapshot { session_id, switch } => {
             match host.load_snapshot(&session_id).await {
                 Ok(snapshot) => ActionResult::Snapshot {

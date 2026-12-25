@@ -177,6 +177,11 @@ pub enum TuiAction {
         session_id: SessionId,
         queue_id: String,
     },
+    PromoteQueued {
+        session_id: SessionId,
+        queue_id: String,
+        text: String,
+    },
     LoadSnapshot {
         session_id: SessionId,
         switch: bool,

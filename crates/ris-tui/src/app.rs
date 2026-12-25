@@ -230,6 +230,7 @@ pub struct QueueEntry {
     pub queue_id: String,
     pub kind: &'static str,
     pub text: String,
+    pub has_images: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -666,6 +667,14 @@ impl App {
             }
             KeyCode::Tab if shift => {
                 self.cycle_mode();
+                return;
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') if alt && !ctrl => {
+                if let Some(q) = self.session.queue.followups.first().cloned() {
+                    self.promote_queued_entry(q.id, q.text, !q.images.is_empty());
+                } else {
+                    self.toast(NoticeLevel::Info, "No queued messages to send");
+                }
                 return;
             }
             KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
@@ -1540,6 +1549,7 @@ impl App {
                 queue_id: q.id.clone(),
                 kind: "steer",
                 text: q.text.clone(),
+                has_images: !q.images.is_empty(),
             });
         }
         for q in &self.session.queue.followups {
@@ -1547,9 +1557,27 @@ impl App {
                 queue_id: q.id.clone(),
                 kind: "queued",
                 text: q.text.clone(),
+                has_images: !q.images.is_empty(),
             });
         }
         out
+    }
+
+    fn promote_queued_entry(&mut self, queue_id: String, text: String, has_images: bool) -> bool {
+        if has_images {
+            self.toast(
+                NoticeLevel::Warn,
+                "Steering accepts text only; keep image messages queued",
+            );
+            return false;
+        }
+        self.toast(NoticeLevel::Info, "Sending queued message immediately");
+        self.emit(TuiAction::PromoteQueued {
+            session_id: self.session_id(),
+            queue_id,
+            text,
+        });
+        true
     }
 
     // ---------------------------------------------------------------------
@@ -1844,7 +1872,36 @@ impl App {
                 let n = modal.items.len();
                 let mut open = true;
                 match key.code {
-                    KeyCode::Esc | KeyCode::Enter => open = false,
+                    KeyCode::Esc => open = false,
+                    KeyCode::Enter => {
+                        if let Some(entry) = modal.items.get(modal.selected).cloned() {
+                            if entry.kind == "queued" {
+                                if self.promote_queued_entry(
+                                    entry.queue_id,
+                                    entry.text,
+                                    entry.has_images,
+                                ) {
+                                    open = false;
+                                }
+                            } else {
+                                open = false;
+                            }
+                        } else {
+                            open = false;
+                        }
+                    }
+                    KeyCode::Char('m') | KeyCode::Char('M') if alt => {
+                        if let Some(entry) = modal.items.get(modal.selected).cloned()
+                            && entry.kind == "queued"
+                            && self.promote_queued_entry(
+                                entry.queue_id,
+                                entry.text,
+                                entry.has_images,
+                            )
+                        {
+                            open = false;
+                        }
+                    }
                     KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
                     KeyCode::Down => {
                         if n > 0 {
@@ -2234,6 +2291,7 @@ impl App {
                             queue_id: q.id.clone(),
                             kind: "steer",
                             text: q.text.clone(),
+                            has_images: !q.images.is_empty(),
                         });
                     }
                     for q in &self.session.queue.followups {
@@ -2241,6 +2299,7 @@ impl App {
                             queue_id: q.id.clone(),
                             kind: "queued",
                             text: q.text.clone(),
+                            has_images: !q.images.is_empty(),
                         });
                     }
                     let was_empty = items.is_empty();
@@ -2769,7 +2828,9 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
                 "/mode auto\tAllow edits, shell and network automatically; ask on destructive git commands\n/mode yolo\tBypass all approval prompts except hard safety blocks"
             }
             "help" => "/help shortcuts\tShow all keyboard shortcuts",
-            "queue" => "Tab\tQueue a message during a turn\nDelete\tRemove the selected message",
+            "queue" => {
+                "Tab\tQueue a message during a turn\nAlt+M\tSend the first queued message immediately\nEnter\tSend the selected queued message immediately (in /queue)\nDelete\tRemove the selected message"
+            }
             _ => "",
         };
         lines.extend(detail.lines().map(String::from));
@@ -2785,6 +2846,7 @@ fn topic_help(topic: &str, local: bool) -> InfoModal {
                 "Tab",
                 "Complete `/cmd` or `@file`, or queue a follow-up during a turn",
             ),
+            ("Alt+M", "Send the first queued message immediately"),
             ("!cmd", "Run a local workspace shell command directly"),
             ("Shift+Enter / Ctrl+J", "Insert a newline"),
             ("Esc", "Dismiss menu, stop a turn, or stop an active /goal"),

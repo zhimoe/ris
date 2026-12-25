@@ -1902,3 +1902,124 @@ fn goal_effort_bang_escape_and_at_mention_completion() {
             .any(|a| matches!(a, TuiAction::StopGoal { .. }))
     );
 }
+
+#[test]
+fn queued_strip_sidebar_plan_and_toasts_use_safe_1cell_glyphs_and_alt_m_promotes() {
+    let mut snap = snapshot_with(
+        vec![],
+        vec![
+            TodoItem {
+                content: "Inspect parser".into(),
+                status: TodoStatus::Completed,
+            },
+            TodoItem {
+                content: "Fix queued glyph".into(),
+                status: TodoStatus::InProgress,
+            },
+            TodoItem {
+                content: "Verify terminal widths".into(),
+                status: TodoStatus::Pending,
+            },
+        ],
+        true,
+    );
+    snap.queue.followups.push(QueuedInput {
+        id: "q_1".into(),
+        text: "Check the logs next".into(),
+        images: Vec::new(),
+        created_at: 1_700_000_001_000,
+        durable: false,
+        idempotency_key: None,
+    });
+
+    // Wide terminal with sidebar enabled: queued strip, sidebar QUEUE, sidebar/dock PLAN, and toasts.
+    let (mut app, mut terminal, mut cache) = harness(snap.clone(), 120, 32);
+    app.sidebar = true;
+    app.run_command("unknown_cmd_for_error_toast", "");
+    let err_screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        err_screen.contains("▸ queued · Check the logs next"),
+        "queued strip must use safe 1-cell ▸ prefix:\n{err_screen}"
+    );
+    assert!(
+        err_screen.contains("(Alt+M to send immediately · /queue)"),
+        "queued strip should show Alt+M hint when space allows:\n{err_screen}"
+    );
+    assert!(
+        err_screen.contains("▸ Plan 1/3")
+            && err_screen.contains("  ▸ Fix queued glyph")
+            && err_screen.contains("  - Verify terminal widths"),
+        "dock Plan must use safe 1-cell ▸ / ✓ / - glyphs:\n{err_screen}"
+    );
+    assert!(
+        err_screen.contains("(main)"),
+        "sidebar branch must avoid rare ⎇ glyph:\n{err_screen}"
+    );
+    for forbidden in ['⏳', '▣', '◐', '○', '⚠', 'ℹ', '⎇'] {
+        assert!(
+            !err_screen.contains(forbidden),
+            "unsafe/ambiguous glyph `{forbidden}` must not appear in TUI:\n{err_screen}"
+        );
+    }
+
+    // Warn toast uses ASCII `!` instead of `⚠`.
+    app.run_command("new", ""); // rejected while running -> Warn toast
+    let warn_screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        !warn_screen.contains('⚠') && warn_screen.contains(" ! "),
+        "warn toast must use ASCII `!`:\n{warn_screen}"
+    );
+
+    // Narrow terminals degrade the Alt+M hint gracefully without using unsafe glyphs.
+    for width in [60u16, 40u16] {
+        let (mut narrow_app, mut narrow_term, mut narrow_cache) = harness(snap.clone(), width, 24);
+        let screen = render(&mut narrow_app, &mut narrow_term, &mut narrow_cache);
+        assert!(
+            screen.contains("▸ queued ·"),
+            "width {width} should still render ▸ queued:\n{screen}"
+        );
+        assert!(!screen.contains('⏳'), "width {width}:\n{screen}");
+    }
+
+    // Alt+M promotes the first text-only queued follow-up immediately.
+    app.handle_key(key(KeyCode::Char('m'), KeyModifiers::ALT));
+    let actions = app.take_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        TuiAction::PromoteQueued { queue_id, text, .. }
+            if queue_id == "q_1" && text == "Check the logs next"
+    )));
+
+    // `/queue` modal Enter promotes the selected queued item immediately.
+    app.run_command("queue", "");
+    assert!(matches!(app.overlay, Some(Overlay::Queue(_))));
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.overlay.is_none());
+    let modal_actions = app.take_actions();
+    assert!(modal_actions.iter().any(|a| matches!(
+        a,
+        TuiAction::PromoteQueued { queue_id, .. } if queue_id == "q_1"
+    )));
+
+    // Queued item with images is NOT promoted via Alt+M (steering accepts text only).
+    let mut img_snap = snap;
+    img_snap.queue.followups[0].images.push(InputImage {
+        media_type: "image/png".into(),
+        data: "AA==".into(),
+    });
+    let (mut img_app, mut img_term, mut img_cache) = harness(img_snap, 100, 24);
+    let img_screen = render(&mut img_app, &mut img_term, &mut img_cache);
+    assert!(
+        img_screen.contains("(/queue to manage)")
+            && !img_screen.contains("Alt+M to send immediately"),
+        "image queued items should not advertise Alt+M steer:\n{img_screen}"
+    );
+    img_app.handle_key(key(KeyCode::Char('m'), KeyModifiers::ALT));
+    assert!(
+        !img_app
+            .take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::PromoteQueued { .. })),
+        "image queued items must not emit PromoteQueued"
+    );
+}

@@ -2544,7 +2544,7 @@ fn render_sidebar(frame: &mut Frame, app: &App, rect: Rect) {
     }
     if let Some(b) = &app.session.git_branch {
         lines.push(Line::from(Span::styled(
-            format!("⎇ {b}"),
+            format!("({b})"),
             Style::new().fg(Theme::CYAN),
         )));
     }
@@ -2603,10 +2603,10 @@ fn render_sidebar(frame: &mut Frame, app: &App, rect: Rect) {
             let (glyph, style) = match todo.status {
                 TodoStatus::Completed => ("✓", Style::new().fg(Theme::FAINT)),
                 TodoStatus::InProgress => (
-                    "◐",
+                    "▸",
                     Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
                 ),
-                TodoStatus::Pending => ("○", Theme::muted()),
+                TodoStatus::Pending => ("-", Theme::muted()),
             };
             let content = one_line(&todo.content, w.saturating_sub(2));
             lines.push(Line::from(vec![
@@ -2630,7 +2630,7 @@ fn render_sidebar(frame: &mut Frame, app: &App, rect: Rect) {
         }
         for q in &app.session.queue.followups {
             lines.push(Line::from(vec![
-                Span::styled("⏳ ", Style::new().fg(Theme::AMBER)),
+                Span::styled("▸ ", Style::new().fg(Theme::AMBER)),
                 Span::styled(one_line(&q.text, w.saturating_sub(2)), Theme::muted()),
             ]));
         }
@@ -2715,7 +2715,7 @@ fn todo_strip_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 
     let mut lines = Vec::new();
     let header = vec![
-        Span::styled("▣ ", Style::new().fg(Theme::ACCENT)),
+        Span::styled("▸ ", Style::new().fg(Theme::ACCENT)),
         Span::styled(
             "Plan",
             Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
@@ -2732,12 +2732,12 @@ fn todo_strip_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     for todo in &todos[start..start + shown] {
         let (glyph, gstyle, tstyle) = match todo.status {
             TodoStatus::InProgress => (
-                "●",
+                "▸",
                 Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
                 Style::new().fg(Theme::TEXT).add_modifier(Modifier::BOLD),
             ),
             TodoStatus::Completed => ("✓", Style::new().fg(Theme::GREEN), Theme::faint()),
-            TodoStatus::Pending => ("○", Theme::muted(), Theme::muted()),
+            TodoStatus::Pending => ("-", Theme::muted(), Theme::muted()),
         };
         lines.push(Line::from(vec![
             Span::styled(format!("  {glyph} "), gstyle),
@@ -2794,41 +2794,97 @@ fn render_activity(frame: &mut Frame, app: &App, rect: Rect) {
 }
 
 fn render_queue_strip(frame: &mut Frame, app: &App, rect: Rect) {
-    let mut spans: Vec<Span<'static>> = vec![Span::styled("⏳ ", Style::new().fg(Theme::AMBER))];
+    let room = rect.width as usize;
+    if room == 0 {
+        return;
+    }
     let f = &app.session.queue.followups;
     let s = &app.session.queue.steering;
+    let mut spans: Vec<Span<'static>> = Vec::new();
     if !s.is_empty() {
+        spans.push(Span::styled("↪ ", Style::new().fg(Theme::CYAN)));
         spans.push(Span::styled(
             format!("{} steering pending", s.len()),
-            Style::new().fg(Theme::CYAN),
+            Style::new().fg(Theme::CYAN).add_modifier(Modifier::BOLD),
         ));
         if let Some(q) = s.first() {
-            spans.push(Span::styled(
-                format!(" · {}", one_line(&q.text, 48)),
-                Theme::muted(),
-            ));
-        }
-    } else {
-        spans.push(Span::styled(
-            format!("{} queued", f.len()),
-            Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
-        ));
-        if let Some(q) = f.first() {
-            spans.push(Span::styled(
-                format!(" · {}", one_line(&q.text, 48)),
-                Theme::muted(),
-            ));
-            if f.len() > 1 {
+            let extra_q = if f.is_empty() {
+                String::new()
+            } else {
+                format!("  (+{} queued)", f.len())
+            };
+            let used = spans_width(&spans) + text_width(&extra_q);
+            let max_preview = room.saturating_sub(used + 3).min(48);
+            if max_preview > 4 {
                 spans.push(Span::styled(
-                    format!("  (+{})", f.len() - 1),
-                    Theme::faint(),
+                    format!(" · {}", one_line(&q.text, max_preview)),
+                    Theme::muted(),
                 ));
             }
+            if !extra_q.is_empty() {
+                spans.push(Span::styled(extra_q, Theme::faint()));
+            }
         }
-        spans.push(Span::styled("  · /queue to manage", Theme::faint()));
+    } else if let Some(first) = f.first() {
+        let can_promote = first.images.is_empty();
+        let hint_full = if can_promote {
+            "  (Alt+M to send immediately · /queue)"
+        } else {
+            "  (/queue to manage)"
+        };
+        let hint_short = if can_promote {
+            "  (Alt+M · /queue)"
+        } else {
+            "  (/queue)"
+        };
+
+        spans.push(Span::styled(
+            "▸ ",
+            Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
+        ));
+        if f.len() > 1 {
+            spans.push(Span::styled(
+                format!("{} queued · ", f.len()),
+                Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                "queued · ",
+                Style::new().fg(Theme::AMBER).add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        let extra_badge = if f.len() > 1 {
+            format!(" (+{})", f.len() - 1)
+        } else {
+            String::new()
+        };
+        let used = spans_width(&spans) + text_width(&extra_badge);
+        let full_w = text_width(hint_full);
+        let short_w = text_width(hint_short);
+        let (hint, preview_room) = if used + full_w + 12 <= room {
+            (hint_full, room.saturating_sub(used + full_w).min(48))
+        } else if used + short_w + 10 <= room {
+            (hint_short, room.saturating_sub(used + short_w).min(48))
+        } else {
+            ("", room.saturating_sub(used))
+        };
+
+        if preview_room > 0 {
+            spans.push(Span::styled(
+                one_line(&first.text, preview_room),
+                Style::new().fg(Theme::TEXT_SOFT),
+            ));
+        }
+        if !extra_badge.is_empty() {
+            spans.push(Span::styled(extra_badge, Theme::faint()));
+        }
+        if !hint.is_empty() {
+            spans.push(Span::styled(hint, Theme::faint()));
+        }
     }
     frame.render_widget(
-        Paragraph::new(Line::from(truncate_spans(spans, rect.width as usize))),
+        Paragraph::new(Line::from(truncate_spans(spans, room))),
         rect,
     );
 }
@@ -3211,9 +3267,9 @@ fn render_toast(frame: &mut Frame, toast: &Toast, rect: Rect) {
         return;
     }
     let (icon, color) = match toast.level {
-        NoticeLevel::Info => ("ℹ", Theme::CYAN),
-        NoticeLevel::Warn => ("⚠", Theme::AMBER),
-        NoticeLevel::Error => ("✕", Theme::RED),
+        NoticeLevel::Info => ("i", Theme::CYAN),
+        NoticeLevel::Warn => ("!", Theme::AMBER),
+        NoticeLevel::Error => ("✗", Theme::RED),
     };
     let clean = one_line(&toast.text, rect.width.saturating_sub(8) as usize);
     let w = (text_width(&clean) + 6).min(rect.width as usize) as u16;
@@ -3691,7 +3747,7 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
             Theme::faint(),
         ));
         if s.id == app.session.meta.id {
-            spans.push(Span::styled("  ● current", Style::new().fg(Theme::GREEN)));
+            spans.push(Span::styled("  ✓ current", Style::new().fg(Theme::GREEN)));
         }
         select_row(spans, sel, w)
     });
@@ -3741,7 +3797,7 @@ fn render_models(frame: &mut Frame, app: &App, p: &PickerState<ModelChoice>, are
             ),
         ];
         if m.provider == app.session.meta.provider && m.model.id == app.session.meta.model {
-            spans.push(Span::styled("  ● active", Style::new().fg(Theme::GREEN)));
+            spans.push(Span::styled("  ✓ active", Style::new().fg(Theme::GREEN)));
         }
         select_row(spans, sel, w)
     });
@@ -3888,7 +3944,10 @@ fn render_queue_modal(frame: &mut Frame, m: &QueueModal, area: Rect) {
     while lines.len() < inner.height as usize - 1 {
         lines.push(Line::default());
     }
-    lines.push(Line::from(Span::styled(truncate_width("↑↓ select · Delete remove · Esc close (steering items already injected cannot be removed)", w), Theme::faint())));
+    lines.push(Line::from(Span::styled(
+        truncate_width("↑↓ select · Enter send now · Delete remove · Esc close", w),
+        Theme::faint(),
+    )));
     frame.render_widget(
         Paragraph::new(Text::from(lines)).style(Theme::panel()),
         inner,
