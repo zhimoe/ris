@@ -241,7 +241,7 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         text.contains("Edited 1 file (parser.rs)"),
         "expected semantic edit summary: {text}"
     );
-    assert!(text.contains("Thinking"), "{text}");
+    assert!(text.contains("Thought for 2.1s"), "{text}");
     assert!(text.contains("Context compacted"), "{text}");
     // Collapsed tool details hide output and diff.
     assert!(
@@ -253,7 +253,7 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         "collapsed diff should be hidden: {text}"
     );
     // Collapsed thinking shows only a preview line, not the full block.
-    assert!(text.contains("Thinking · 2.1s"), "{text}");
+    assert!(text.contains("✧ Thought for 2.1s"), "{text}");
     assert!(!text.contains("Checking parser tests first."), "{text}");
     assert!(!text.contains('\u{1b}'));
 
@@ -1276,7 +1276,7 @@ fn process_steps_are_compact_and_final_output_has_blank_line_above() {
             .position(|line| line.contains(needle))
             .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
     };
-    let thinking = find("Thinking");
+    let thinking = find("Thought for");
     let shell_line = find("Ran 1 command");
     let interim_line = find("Checking one more file.");
     let fetch_line = find("Fetched 1 page (example.com)");
@@ -1524,7 +1524,7 @@ fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
         36,
     );
     let text = render(&mut app, &mut terminal, &mut cache);
-    assert!(text.contains("✧ Thinking · 1.5s"), "{text}");
+    assert!(text.contains("✧ Thought for 1.5s"), "{text}");
     assert!(text.contains("Explored 2 files (a.rs, b.rs)"), "{text}");
     assert!(
         !text.contains("mcp_search_tools"),
@@ -1548,10 +1548,57 @@ fn activity_spec_web_mcp_silent_meta_and_thinking_star_icons() {
         "must not stack double icons or ambiguous glyph ◈:\n{text}"
     );
 
-    // Expanding thinking switches ✧ → ✦.
+    // Expanding thinking switches ✧ → ✦ and indents body lines with `│ `.
     app.show_thinking = true;
     let expanded = render(&mut app, &mut terminal, &mut cache);
-    assert!(expanded.contains("✦ Thinking · 1.5s"), "{expanded}");
+    assert!(expanded.contains("✦ Thought for 1.5s"), "{expanded}");
+    assert!(
+        expanded.contains("  │ Compare web docs and MCP results."),
+        "expanded thinking body must use │ block indentation:\n{expanded}"
+    );
+
+    // Active (Running) thinking uses present-participle `Thinking · <dur>` with spinner.
+    let mut running_reasoning = Item::new(
+        ItemKind::Reasoning {
+            text: "Drafting plan".into(),
+            redacted: None,
+            signature: None,
+            model: None,
+            duration_ms: Some(1200),
+        },
+        None,
+    );
+    running_reasoning.status = ItemStatus::Running;
+    let mut running_edit = Item::new(
+        ItemKind::ToolCall {
+            call_id: CallId::from("e_run"),
+            name: "edit".into(),
+            arguments: json!({"path": "src/main.rs"}),
+            output: None,
+            images: vec![],
+            is_error: false,
+            presentation: None,
+            progress: None,
+            file_changes: vec![],
+            duration_ms: None,
+        },
+        None,
+    );
+    running_edit.status = ItemStatus::Running;
+    let (mut run_app, mut run_term, mut run_cache) = harness(
+        snapshot_with(vec![running_reasoning, running_edit], vec![], true),
+        120,
+        24,
+    );
+    let run_screen = render(&mut run_app, &mut run_term, &mut run_cache);
+    assert!(
+        run_screen.contains("Thinking · 1.2s"),
+        "running reasoning must use present participle `Thinking · <dur>`:\n{run_screen}"
+    );
+    assert!(
+        run_screen.contains("Editing file… (src/main.rs)"),
+        "single active edit must use singular `Editing file…`:\n{run_screen}"
+    );
 }
 
 #[test]

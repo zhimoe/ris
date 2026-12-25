@@ -1309,7 +1309,19 @@ fn render_tool_group(
         let mut label = match cat {
             ToolCat::Explore => {
                 if total >= 2 {
-                    format!("Exploring {}", counted(total, "item", "items"))
+                    if searches == 0 && listings == 0 {
+                        format!("Reading {}", counted(total, "file", "files"))
+                    } else if files.is_empty() && unknown_files == 0 && listings == 0 {
+                        format!("Searching {}", counted(total, "pattern", "patterns"))
+                    } else {
+                        format!("Exploring {}", counted(total, "item", "items"))
+                    }
+                } else if searches == 1 {
+                    "Searching…".to_string()
+                } else if listings == 1 {
+                    "Listing…".to_string()
+                } else if !files.is_empty() || unknown_files > 0 {
+                    "Reading…".to_string()
                 } else {
                     "Exploring…".to_string()
                 }
@@ -1318,7 +1330,7 @@ fn render_tool_group(
                 if total >= 2 {
                     format!("Editing {}", counted(total, "file", "files"))
                 } else {
-                    "Editing files…".to_string()
+                    "Editing file…".to_string()
                 }
             }
             ToolCat::Command => {
@@ -1436,7 +1448,9 @@ fn render_tool_group(
                 }
             }
             ToolCat::Mcp => {
-                if mcp_calls > 1 {
+                if mcp_servers.len() > 1 {
+                    parts.push(format!("({})", counted(mcp_calls, "call", "calls")));
+                } else if mcp_calls > 1 {
                     parts.push(counted(mcp_calls, "time", "times"));
                 }
                 format!("Queried {}", mcp_servers.join(", "))
@@ -2152,10 +2166,11 @@ fn render_reasoning(
     duration_ms: Option<u64>,
     width: usize,
 ) -> Vec<Line<'static>> {
+    let running = item.status == ItemStatus::Running;
     let elapsed = duration_ms.unwrap_or_else(|| (app.now_ms() - item.created_at).max(0) as u64);
     let dur = format_duration(elapsed);
     let expanded = app.show_thinking || app.expanded_items.contains(&item.id);
-    let glyph = if item.status == ItemStatus::Running {
+    let glyph = if running {
         spinner_char(app.spinner_tick)
     } else if expanded {
         "✦"
@@ -2164,16 +2179,42 @@ fn render_reasoning(
     };
     let clean = sanitize_text(text);
     let has_redacted = redacted.is_some();
-    let header_style = if expanded {
-        Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+    let (glyph_style, header_style) = if running {
+        (
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
+            if expanded {
+                Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Theme::MUTED)
+            },
+        )
+    } else if expanded {
+        let s = Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD);
+        (s, s)
     } else {
-        Style::new().fg(Theme::MUTED)
+        let s = Style::new().fg(Theme::MUTED);
+        (s, s)
     };
-    let header_prefix = vec![
-        Span::styled(format!("{glyph} "), header_style),
-        Span::styled("Thinking", header_style.add_modifier(Modifier::ITALIC)),
-        Span::styled(format!(" · {dur}"), Theme::faint()),
-    ];
+
+    let mut header_spans = vec![Span::styled(format!("{glyph} "), glyph_style)];
+    if running {
+        header_spans.push(Span::styled(
+            "Thinking",
+            header_style.add_modifier(Modifier::ITALIC),
+        ));
+        header_spans.push(Span::styled(format!(" · {dur}"), Theme::faint()));
+    } else {
+        let label = if elapsed > 0 || duration_ms.is_some() {
+            format!("Thought for {dur}")
+        } else {
+            "Thought".to_string()
+        };
+        header_spans.push(Span::styled(
+            label,
+            header_style.add_modifier(Modifier::ITALIC),
+        ));
+    }
+
     if !expanded {
         let preview = if clean.trim().is_empty() {
             if has_redacted {
@@ -2189,32 +2230,67 @@ fn render_reasoning(
                 .unwrap_or("");
             one_line(last_line, width.saturating_sub(24))
         };
-        let mut spans = header_prefix;
+        let hint = if running { "" } else { "Ctrl+O to expand" };
+        let hint_w = text_width(hint);
+        let base_w = spans_width(&header_spans);
         if !preview.is_empty() {
-            spans.push(Span::styled(
-                format!(" · {preview}"),
-                Style::new().fg(Theme::FAINT).add_modifier(Modifier::ITALIC),
-            ));
+            let reserve = if !hint.is_empty() && base_w + hint_w + 18 <= width {
+                hint_w + 3
+            } else {
+                0
+            };
+            let max_prev = width.saturating_sub(base_w + 3 + reserve);
+            if max_prev >= 8 {
+                header_spans.push(Span::styled(
+                    format!(" · {}", one_line(&preview, max_prev)),
+                    Style::new().fg(Theme::FAINT).add_modifier(Modifier::ITALIC),
+                ));
+            }
         }
-        let line = Line::from(truncate_spans(spans, width));
-        return vec![line];
+        let left_w = spans_width(&header_spans);
+        if !hint.is_empty() && left_w + hint_w + 3 <= width {
+            header_spans.push(Span::raw(" ".repeat(width - left_w - hint_w)));
+            header_spans.push(Span::styled(hint, Theme::faint()));
+        }
+        return vec![Line::from(truncate_spans(header_spans, width))];
     }
-    let mut out = vec![Line::from(truncate_spans(header_prefix, width))];
+
+    let hint = if running {
+        ""
+    } else {
+        "click / Ctrl+O to collapse"
+    };
+    let left_w = spans_width(&header_spans);
+    let hint_w = text_width(hint);
+    if !hint.is_empty() && left_w + hint_w + 3 <= width {
+        header_spans.push(Span::raw(" ".repeat(width - left_w - hint_w)));
+        header_spans.push(Span::styled(hint, Theme::faint()));
+    }
+    let mut out = vec![Line::from(truncate_spans(header_spans, width))];
+    let detail_w = width.saturating_sub(4).max(4);
     if !clean.trim().is_empty() {
         let style = Style::new().fg(Theme::MUTED).add_modifier(Modifier::ITALIC);
-        let spans = vec![Span::styled(clean, style)];
-        out.extend(wrap_spans(
-            spans,
-            width,
-            vec![Span::raw("  ")],
-            vec![Span::raw("  ")],
-        ));
+        for raw in clean.lines() {
+            if raw.is_empty() {
+                out.push(Line::from(Span::styled("  │ ", Theme::faint())));
+                continue;
+            }
+            for wl in wrap_plain(raw, detail_w) {
+                out.push(Line::from(vec![
+                    Span::styled("  │ ", Theme::faint()),
+                    Span::styled(wl, style),
+                ]));
+            }
+        }
     }
     if has_redacted {
-        out.push(Line::from(Span::styled(
-            "  [encrypted reasoning block preserved for replay]",
-            Theme::faint(),
-        )));
+        out.push(Line::from(vec![
+            Span::styled("  │ ", Theme::faint()),
+            Span::styled(
+                "[encrypted reasoning block preserved for replay]",
+                Theme::faint(),
+            ),
+        ]));
     }
     out
 }
@@ -2299,13 +2375,39 @@ fn render_tool_inner(
     highlight_title: bool,
 ) -> Vec<Line<'static>> {
     let (glyph, glyph_style) = status_glyph(app, item);
-    let title = if name == "use_skill" && item.status == ItemStatus::Completed {
-        "Loaded skill".to_string()
-    } else {
-        presentation
+    let running = matches!(item.status, ItemStatus::Running | ItemStatus::Pending);
+    let title = match name {
+        "use_skill" => {
+            if running {
+                "Loading skill…".to_string()
+            } else if item.status == ItemStatus::Completed {
+                "Loaded skill".to_string()
+            } else {
+                "Load skill".to_string()
+            }
+        }
+        "ask_user" => {
+            if running {
+                "Asking user…".to_string()
+            } else if item.status == ItemStatus::Completed {
+                "Asked user".to_string()
+            } else {
+                "Ask user".to_string()
+            }
+        }
+        "search_sessions" => {
+            if running {
+                "Searching sessions…".to_string()
+            } else if item.status == ItemStatus::Completed {
+                "Searched sessions".to_string()
+            } else {
+                "Search sessions".to_string()
+            }
+        }
+        _ => presentation
             .map(|p| p.title.clone())
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| name.to_string())
+            .unwrap_or_else(|| name.to_string()),
     };
     let summary = presentation
         .and_then(|p| p.summary.clone())
@@ -2365,8 +2467,12 @@ fn render_tool_inner(
             if line_no >= 300 {
                 out.push(Line::from(Span::styled(
                     format!(
-                        "  … diff truncated ({} more lines shown max)",
-                        clean.lines().count().saturating_sub(300)
+                        "  … diff truncated ({} omitted)",
+                        counted(
+                            clean.lines().count().saturating_sub(300),
+                            "more line",
+                            "more lines"
+                        )
                     ),
                     Theme::faint(),
                 )));
@@ -2411,8 +2517,8 @@ fn render_tool_inner(
         if total_lines > shown {
             out.push(Line::from(Span::styled(
                 format!(
-                    "  … +{} more lines (Ctrl+O to know full output is in the spill file)",
-                    total_lines - shown
+                    "  … +{} omitted (full output saved to spill file)",
+                    counted(total_lines - shown, "more line", "more lines")
                 ),
                 Theme::faint(),
             )));
@@ -2803,8 +2909,13 @@ fn render_queue_strip(frame: &mut Frame, app: &App, rect: Rect) {
     let mut spans: Vec<Span<'static>> = Vec::new();
     if !s.is_empty() {
         spans.push(Span::styled("↪ ", Style::new().fg(Theme::CYAN)));
+        let label = if s.len() > 1 {
+            format!("{} steering · ", s.len())
+        } else {
+            "steering · ".to_string()
+        };
         spans.push(Span::styled(
-            format!("{} steering pending", s.len()),
+            label,
             Style::new().fg(Theme::CYAN).add_modifier(Modifier::BOLD),
         ));
         if let Some(q) = s.first() {
@@ -2814,12 +2925,9 @@ fn render_queue_strip(frame: &mut Frame, app: &App, rect: Rect) {
                 format!("  (+{} queued)", f.len())
             };
             let used = spans_width(&spans) + text_width(&extra_q);
-            let max_preview = room.saturating_sub(used + 3).min(48);
+            let max_preview = room.saturating_sub(used).min(48);
             if max_preview > 4 {
-                spans.push(Span::styled(
-                    format!(" · {}", one_line(&q.text, max_preview)),
-                    Theme::muted(),
-                ));
+                spans.push(Span::styled(one_line(&q.text, max_preview), Theme::muted()));
             }
             if !extra_q.is_empty() {
                 spans.push(Span::styled(extra_q, Theme::faint()));
@@ -3462,8 +3570,12 @@ fn render_approval(frame: &mut Frame, m: &ApprovalModal, area: Rect) {
         {
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  … {} more lines hidden",
-                    detail_lines.len().saturating_sub(added)
+                    "  … {} hidden",
+                    counted(
+                        detail_lines.len().saturating_sub(added),
+                        "more line",
+                        "more lines"
+                    )
                 ),
                 Theme::faint(),
             )));
