@@ -15,7 +15,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use ris_wire::*;
 use std::collections::{HashMap, HashSet};
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+// 8-dot Braille spinner with a single blank dot rotating clockwise around the
+// perimeter (dots 1→4→5→6→8→7→3→2). Keep this exact order; 6-dot spinners
+// (⠋..⠏) leave row 4 empty and visually float above ASCII x-height.
+const SPINNER: [&str; 8] = ["⣾", "⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽"];
 const SIDEBAR_WIDTH: u16 = 30;
 const TURN_COLLAPSE_MIN_LINES: usize = 8;
 
