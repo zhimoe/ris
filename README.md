@@ -111,3 +111,4 @@ command = "true"
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模块分层、执行流、持久化与 HTTP/SSE/Mote 兼容契约 |
 | [docs/PITFALLS.md](docs/PITFALLS.md) | 踩坑记录与安全/沙箱/恢复/存储/TUI 硬不变量 |
 | [sdks/ts/README.md](sdks/ts/README.md) | TypeScript 客户端 SDK |
+| [Agent 工具和协议](docs/AGENT_TOOLS.md) | Responses、浏览器、PTY、结构化搜索、A2A 和回退边界 |

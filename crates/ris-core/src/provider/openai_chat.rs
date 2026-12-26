@@ -54,7 +54,9 @@ impl OpenAiChatConfig {
     }
 }
 
+mod responses;
 pub struct OpenAiChatProvider {
+    responses: bool,
     id: String,
     cfg: OpenAiChatConfig,
     client: reqwest::Client,
@@ -63,6 +65,7 @@ pub struct OpenAiChatProvider {
 impl OpenAiChatProvider {
     pub fn new(id: impl Into<String>, cfg: OpenAiChatConfig) -> Self {
         Self {
+            responses: false,
             id: id.into(),
             cfg,
             client: default_http_client(),
@@ -75,14 +78,26 @@ impl OpenAiChatProvider {
         client: reqwest::Client,
     ) -> Self {
         Self {
+            responses: false,
             id: id.into(),
             cfg,
             client,
         }
     }
 
+    pub fn with_responses(mut self, enabled: bool) -> Self {
+        self.responses = enabled;
+        self
+    }
+
     fn endpoint(&self) -> String {
         let base = self.cfg.base_url.trim_end_matches('/');
+        if self.responses {
+            return format!(
+                "{}/responses",
+                base.strip_suffix("/responses").unwrap_or(base)
+            );
+        }
         if base.ends_with("/chat/completions") {
             base.to_string()
         } else {
@@ -92,7 +107,10 @@ impl OpenAiChatProvider {
 
     fn models_endpoint(&self) -> String {
         let base = self.cfg.base_url.trim_end_matches('/');
-        let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+        let base = base
+            .strip_suffix("/responses")
+            .or_else(|| base.strip_suffix("/chat/completions"))
+            .unwrap_or(base);
         format!("{base}/models")
     }
 }
@@ -288,7 +306,11 @@ impl ModelProvider for OpenAiChatProvider {
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
-        let body = build_body(&self.cfg, &request);
+        let body = if self.responses {
+            responses::body(&self.cfg, &request)
+        } else {
+            build_body(&self.cfg, &request)
+        };
         let mut req = self
             .client
             .post(self.endpoint())
@@ -323,7 +345,10 @@ impl ModelProvider for OpenAiChatProvider {
         }
 
         let decoder = SseDecoder::new();
-        let state = StreamState::default();
+        let state = StreamState {
+            responses: self.responses,
+            ..Default::default()
+        };
         let byte_stream = resp.bytes_stream();
         let output = futures::stream::unfold(
             (byte_stream, decoder, state, false),
@@ -355,7 +380,11 @@ impl ModelProvider for OpenAiChatProvider {
                         None => {
                             let frames = decoder.finish();
                             let (mut events, _) = state.handle_frames(frames);
-                            if !state.finished {
+                            if state.responses && !state.finished {
+                                events.push(Err(ProviderError::Network(
+                                    "Responses stream ended before completion".into(),
+                                )));
+                            } else if !state.finished {
                                 events.extend(state.finalize());
                                 if !state.saw_any {
                                     events.push(Err(ProviderError::Network(
@@ -607,6 +636,7 @@ struct ToolAcc {
 
 #[derive(Default)]
 struct StreamState {
+    responses: bool,
     usage: Usage,
     stop_reason: Option<StopReason>,
     tools: BTreeMap<u32, ToolAcc>,
@@ -626,6 +656,16 @@ impl StreamState {
                 continue;
             }
             self.saw_any = true;
+            if self.responses {
+                if let Err(e) = self.response_event(data, &mut out) {
+                    out.push(Err(e));
+                    self.finished = true;
+                }
+                if self.finished {
+                    return (out, true);
+                }
+                continue;
+            }
             if data == "[DONE]" {
                 out.extend(self.finalize());
                 self.finished = true;

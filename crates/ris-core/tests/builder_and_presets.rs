@@ -240,7 +240,8 @@ fn m2_tool_presets_expose_expected_capabilities() {
     assert!(office.contains(&"web_search".to_string()));
 
     let coding = ToolRegistry::for_preset(ToolPreset::Coding).names();
-    assert_eq!(coding.len(), 24);
+    assert_eq!(coding.len(), 27 + usize::from(cfg!(unix)));
+    assert_eq!(coding.iter().any(|s| s == "write_stdin"), cfg!(unix));
     for expected in [
         "apply_patch",
         "delete_file",
@@ -248,6 +249,9 @@ fn m2_tool_presets_expose_expected_capabilities() {
         "git_status",
         "git_diff",
         "git_log",
+        "browser",
+        "git_inspect",
+        "ast_search",
         "memory",
         "search_sessions",
         "publish_artifact",

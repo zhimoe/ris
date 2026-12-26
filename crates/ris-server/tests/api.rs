@@ -635,3 +635,62 @@ async fn new_v1_and_mote_compat_endpoints_and_headers() {
     assert_eq!(mote_body["result"], "started");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a2a_auth_discovery_send_and_get() {
+    let w = tempfile::tempdir().unwrap();
+    let (rt, _, _) = start(
+        w.path(),
+        vec![ScriptedTurn::text("task-result")],
+        Some("test-token"),
+    )
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let state = server_state(rt, Some("test-token".into()), w.path().to_owned(), None);
+    let app = ris_server::build_router_with_a2a(state, Some(&root));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let c = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+        .unwrap();
+    let card: serde_json::Value = c
+        .get(format!("{root}/.well-known/agent-card.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = card["supportedInterfaces"][0]["url"].as_str().unwrap();
+    let msg = json!({"id":1,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"one","parts":[{"text":"hello"}]}}});
+    assert_eq!(c.post(url).json(&msg).send().await.unwrap().status(), 401);
+    let response: serde_json::Value = c
+        .post(url)
+        .bearer_auth("test-token")
+        .json(&msg)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let task = &response["result"]["task"];
+    assert_eq!(
+        task["artifacts"][0]["parts"][0]["text"], "task-result",
+        "{response}"
+    );
+    let response: serde_json::Value = c
+        .post(url)
+        .bearer_auth("test-token")
+        .json(&json!({"id":2,"jsonrpc":"2.0","method":"GetTask","params":{"id":task["id"]}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(&response["result"], task);
+}

@@ -570,3 +570,43 @@ async fn gemini_models_follow_next_page_token() {
     assert_eq!(seen[1].get("pageToken").map(String::as_str), Some("page-2"));
     assert_eq!(seen[1].get("pageSize").map(String::as_str), Some("1000"));
 }
+
+#[tokio::test]
+async fn responses_http_call_and_usage() {
+    let cap = Capture::default();
+    let app=Router::new().route("/v1/responses",post(|State(cap):State<Capture>,headers:HeaderMap,Json(body):Json<Value>|async move{
+     cap.requests.lock().unwrap().push((headers,body));
+     [
+        json!({"type":"response.output_text.delta","delta":"Hi"}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_X","name":"read"}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"a\"}"}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":10,"input_tokens_details":{"cached_tokens":5},"output_tokens_details":{"reasoning_tokens":3}}}})
+     ].iter().map(|v|format!("data: {v}\n\n")).collect::<String>()
+ })).with_state(cap.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let cfg = OpenAiChatConfig::new(format!("http://{addr}/v1"), None, vec![]);
+    let provider = OpenAiChatProvider::new("test", cfg).with_responses(true);
+    let events = provider
+        .stream(req("gpt-test"))
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .await;
+    assert!(events.iter().any(|v|matches!(v,StreamEvent::ToolCallCompleted{id,arguments,..} if id=="call_X" && arguments["path"]=="a")));
+    assert!(events.iter().any(|v|matches!(v,StreamEvent::Usage{usage} if usage.input_tokens==15 && usage.reasoning_tokens==3)));
+    assert!(matches!(
+        events.last(),
+        Some(StreamEvent::Finished {
+            stop_reason: StopReason::ToolUse
+        })
+    ));
+    let body = &cap.requests.lock().unwrap()[0].1;
+    assert_eq!(body["store"], false);
+    assert_eq!(body["tools"][0]["type"], "function");
+    assert_eq!(body["input"][0]["role"], "user");
+}

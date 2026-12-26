@@ -462,7 +462,8 @@ enum ActorCommand {
         reply: oneshot::Sender<Result<SubmitOutcome, RuntimeError>>,
     },
     Cancel {
-        reply: oneshot::Sender<()>,
+        expected: Option<TurnId>,
+        reply: oneshot::Sender<bool>,
     },
     Approve {
         request_id: RequestId,
@@ -575,7 +576,21 @@ impl SessionHandle {
     }
 
     pub async fn cancel(&self) -> Result<(), RuntimeError> {
-        self.request(|reply| ActorCommand::Cancel { reply }).await
+        self.request(|reply| ActorCommand::Cancel {
+            expected: None,
+            reply,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Compare and cancel inside the session actor so a newer turn is safe.
+    pub async fn cancel_turn(&self, turn: TurnId) -> Result<bool, RuntimeError> {
+        self.request(|reply| ActorCommand::Cancel {
+            expected: Some(turn),
+            reply,
+        })
+        .await
     }
 
     pub async fn approve(
@@ -1103,7 +1118,10 @@ impl AgentRuntime {
         let initial_seq = rt_state
             .last_seq
             .max(events.last().map(|e| e.seq).unwrap_or(0));
-        let recovered = reconcile_crash_recovery(&mut rt_state);
+        let mut recovered = reconcile_crash_recovery(&mut rt_state);
+        if let Some(goal) = rt_state.goal.as_mut().filter(|g| &g.session_id == id) {
+            recovered |= self.inner.goals.restore(goal);
+        }
         rt_state.last_seq = initial_seq;
         if recovered {
             let _ = self.inner.store.save_runtime_state(id, &rt_state).await;
@@ -1514,6 +1532,9 @@ impl AgentRuntime {
 
     /// Cancel an active goal loop (and any active turn) on a session.
     pub async fn stop_goal(&self, id: &SessionId) -> Result<Option<GoalState>, RuntimeError> {
+        if !self.inner.goals.is_running(id) {
+            return Ok(self.goal_status(id));
+        }
         let stopped = self.inner.goals.stop(id);
         if stopped.is_some() {
             let _ = self.cancel(id).await;
@@ -1521,6 +1542,7 @@ impl AgentRuntime {
                 && let Some(ref st) = stopped
             {
                 shared.emit(None, EventPayload::GoalUpdated { goal: st.clone() });
+                shared.persist_runtime_state().await?;
             }
         }
         Ok(stopped)
@@ -2070,6 +2092,7 @@ async fn spawn_actor(
         last_activity_ms: now_ms(),
     };
     let shared = Arc::new(SharedSession {
+        parent_changes: None,
         inner,
         hub: hub.clone(),
         state: StdMutex::new(state),
@@ -2548,16 +2571,19 @@ async fn handle_command(
                 }
             }
         }
-        ActorCommand::Cancel { reply } => {
+        ActorCommand::Cancel { expected, reply } => {
+            let mut cancelled = false;
             if let Some(at) = active.as_mut()
+                && expected.as_ref().is_none_or(|id| id == &at.turn_id)
                 && !at.cancelling
             {
                 at.cancelling = true;
                 at.cancel.cancel();
                 at.approvals.cancel_all();
                 at.questions.cancel_all();
+                cancelled = true;
             }
-            let _ = reply.send(());
+            let _ = reply.send(cancelled);
         }
         ActorCommand::Approve {
             request_id,

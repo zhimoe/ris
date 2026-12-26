@@ -10,6 +10,8 @@
 
 mod exec;
 mod policy;
+#[cfg(unix)]
+mod pty;
 
 pub use exec::{
     BackgroundProcess, BgOutputSnapshot, ExecOutput, ExecRequest, is_stripped_secret_env,

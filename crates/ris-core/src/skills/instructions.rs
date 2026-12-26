@@ -16,6 +16,10 @@ pub fn discover_instructions(workspace: &Path, cwd: &Path) -> Vec<InstructionFil
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     let cwd_c = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let Ok(safe) = crate::safe_fs::SafeWorkspace::new(&ws) else {
+        return Vec::new();
+    };
+    use crate::safe_fs::FileOps;
     let rel = match cwd_c.strip_prefix(&ws) {
         Ok(r) => r.to_path_buf(),
         Err(_) => return Vec::new(),
@@ -36,7 +40,11 @@ pub fn discover_instructions(workspace: &Path, cwd: &Path) -> Vec<InstructionFil
                 if !meta.is_file() {
                     continue;
                 }
-                if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(rel) = p.strip_prefix(&ws)
+                    && let Some(rel) = rel.to_str()
+                    && let Ok(Some(bytes)) = safe.read(&rel.replace(std::path::MAIN_SEPARATOR, "/"))
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
                     let trimmed = if text.len() > MAX_SINGLE_FILE {
                         let mut end = MAX_SINGLE_FILE;
                         while !text.is_char_boundary(end) && end > 0 {

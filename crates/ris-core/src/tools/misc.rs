@@ -155,6 +155,15 @@ impl Tool for UseSkillTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: UseSkillArgs = parse_args(&args)?;
+        if ctx
+            .skills
+            .get(&args.name)
+            .is_some_and(|s| s.disable_model_invocation)
+        {
+            return Err(ToolError::Failed(
+                "This skill requires explicit user invocation.".into(),
+            ));
+        }
         let expansion = match ctx
             .skills
             .expand(&args.name, args.args.as_deref().unwrap_or(""))
@@ -165,6 +174,7 @@ impl Tool for UseSkillTool {
                     .skills
                     .skills()
                     .iter()
+                    .filter(|s| !s.disable_model_invocation)
                     .map(|s| s.name.as_str())
                     .collect();
                 return Err(ToolError::Failed(format!(
@@ -178,6 +188,12 @@ impl Tool for UseSkillTool {
             }
         };
         let mut out = format!("# Skill: {}\n\n{}", expansion.skill.name, expansion.content);
+        if let Some(tools) = &expansion.skill.allowed_tools {
+            out.push_str(&format!(
+                "\nSkill requested tools (subject to current permissions): {}\n",
+                tools.join(", ")
+            ));
+        }
         if !expansion.resources.is_empty() {
             let dir = expansion
                 .skill

@@ -368,6 +368,7 @@ pub struct LiveState {
 }
 
 pub struct SharedSession {
+    pub(crate) parent_changes: Option<Arc<StdMutex<Vec<crate::tools::FileMutationData>>>>,
     pub inner: Arc<RuntimeInner>,
     pub hub: Arc<EventHub>,
     pub state: StdMutex<LiveState>,
@@ -409,6 +410,7 @@ impl SharedSession {
     pub fn is_idle(&self) -> bool {
         let st = self.state.lock().unwrap();
         !st.running
+            && !self.inner.goals.is_running(&st.meta.id)
             && st.pending_approvals.is_empty()
             && st.pending_questions.is_empty()
             && st.queue.followups.is_empty()
@@ -418,6 +420,7 @@ impl SharedSession {
     pub fn snapshot_runtime_state(&self) -> SessionRuntimeState {
         let st = self.state.lock().unwrap();
         SessionRuntimeState {
+            goal: self.inner.goals.status(&st.meta.id),
             generation: st.generation,
             last_seq: self.hub.last_seq(),
             idempotency: st.idempotency.clone(),
@@ -1570,6 +1573,8 @@ impl QuestionBroker {
 
 #[derive(Clone)]
 pub struct TurnControl {
+    pub(crate) child_changes: Arc<StdMutex<Vec<crate::tools::FileMutationData>>>,
+    pub(crate) scoped: Arc<StdMutex<Vec<InstructionFile>>>,
     pub shared: Arc<SharedSession>,
     pub turn_id: TurnId,
     pub cancel: CancellationToken,
@@ -1602,6 +1607,8 @@ impl TurnControl {
             approvals,
             questions,
             depth,
+            scoped: Default::default(),
+            child_changes: Default::default(),
             system_note: None,
             external_progress: None,
         }

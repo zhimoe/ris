@@ -1,3 +1,5 @@
+mod ast;
+mod browser;
 pub mod fs;
 pub mod git;
 pub mod json_select;
@@ -473,9 +475,12 @@ impl ToolRegistry {
                 r.register(Arc::new(patch::ApplyPatchTool));
                 r.register(Arc::new(fs::LsTool));
                 r.register(Arc::new(fs::GlobTool));
+                r.register(Arc::new(browser::Browser));
                 r.register(Arc::new(shell::ShellTool));
                 r.register(Arc::new(shell::ShellOutputTool));
                 r.register(Arc::new(shell::ShellKillTool));
+                #[cfg(unix)]
+                r.register(Arc::new(shell::WriteStdinTool));
                 r.register(Arc::new(web::WebFetchTool));
                 r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::UpdatePlanTool));
@@ -499,9 +504,14 @@ impl ToolRegistry {
                 r.register(Arc::new(git::GitStatusTool));
                 r.register(Arc::new(git::GitDiffTool));
                 r.register(Arc::new(git::GitLogTool));
+                r.register(Arc::new(git::GitInspectTool));
+                r.register(Arc::new(ast::AstSearch));
+                r.register(Arc::new(browser::Browser));
                 r.register(Arc::new(shell::ShellTool));
                 r.register(Arc::new(shell::ShellOutputTool));
                 r.register(Arc::new(shell::ShellKillTool));
+                #[cfg(unix)]
+                r.register(Arc::new(shell::WriteStdinTool));
                 r.register(Arc::new(web::WebFetchTool));
                 r.register(Arc::new(web::WebSearchTool));
                 r.register(Arc::new(misc::UpdatePlanTool));

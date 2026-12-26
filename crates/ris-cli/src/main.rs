@@ -370,7 +370,7 @@ struct LoginArgs {
     /// Provider ID. Omit to select interactively.
     #[arg(value_name = "PROVIDER")]
     target: Option<String>,
-    /// Custom protocol: openai_chat, anthropic or gemini.
+    /// Custom protocol: openai_chat, openai_responses, anthropic or gemini.
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
     /// Read one key from stdin. Requires a provider ID.

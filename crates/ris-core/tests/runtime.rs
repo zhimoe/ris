@@ -3233,3 +3233,240 @@ async fn mcp_connects_in_background_without_blocking_startup_and_cancels_on_shut
         shut_t0.elapsed()
     );
 }
+
+#[tokio::test]
+async fn scoped_instructions_and_user_only_skills() {
+    let w = tempfile::tempdir().unwrap();
+    let p = w.path();
+    std::fs::create_dir_all(p.join(".claude/skills/privateprobe")).unwrap();
+    std::fs::write(p.join(".claude/skills/privateprobe/SKILL.md"),"---\nname: privateprobe\ndescription: >\n  private probe\ndisable-model-invocation: true\n---\nPRIVATEPROBE_BODY").unwrap();
+    std::fs::create_dir(p.join("sub")).unwrap();
+    std::fs::write(p.join("sub/AGENTS.md"), "NESTEDPROBE_RULE").unwrap();
+    let write = || {
+        ScriptedTurn::new()
+            .with_tool("write", json!({"path":"sub/direct.txt","content":"direct"}))
+            .with_stop(StopReason::ToolUse)
+    };
+    let (rt, m) = setup(
+        p,
+        vec![
+            write(),
+            write(),
+            ScriptedTurn::new()
+                .with_tool("use_skill", json!({"name":"privateprobe"}))
+                .with_stop(StopReason::ToolUse),
+            ScriptedTurn::text("done"),
+        ],
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::AcceptEdits).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("probe")).await.unwrap();
+    collect_completed(&mut sub).await;
+    let requests = m.requests();
+    assert!(requests[1].system.join("").contains("NESTEDPROBE_RULE"));
+    assert!(p.join("sub/direct.txt").exists());
+    assert!(!format!("{requests:?}").contains("PRIVATEPROBE_BODY"));
+    assert!(format!("{requests:?}").contains("explicit user invocation"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parent_rewinds_shell_and_subagent() {
+    let w = tempfile::tempdir().unwrap();
+    let p = w.path();
+    std::fs::write(p.join("old"), "original").unwrap();
+    let tool = |n: &str, v| {
+        ScriptedTurn::new()
+            .with_tool(n, v)
+            .with_stop(StopReason::ToolUse)
+    };
+    let (rt, _) = setup(
+        p,
+        vec![
+            tool(
+                "shell",
+                json!({"command":"echo hello > fromshell.txt; echo changed > old"}),
+            ),
+            tool(
+                "task",
+                json!({"description":"write","prompt":"write child file"}),
+            ),
+            tool("write", json!({"path":"child.txt","content":"child"})),
+            ScriptedTurn::text("done"),
+            ScriptedTurn::text("done"),
+        ],
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::Yolo).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("probe")).await.unwrap();
+    collect_completed(&mut sub).await;
+    assert_eq!(rt.session_changes(&sid).await.unwrap().len(), 3);
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let first = snap
+        .items
+        .iter()
+        .find(|i| matches!(&i.kind, ItemKind::UserMessage { .. }))
+        .unwrap();
+    rt.rewind(&sid, EntryId::from(first.id.0.clone()))
+        .await
+        .unwrap();
+    assert!(!p.join("fromshell.txt").exists() && !p.join("child.txt").exists());
+    assert_eq!(std::fs::read_to_string(p.join("old")).unwrap(), "original");
+}
+
+#[tokio::test]
+#[ignore = "requires agent-browser, Chrome and RIS_BROWSER_DOMAINS=127.0.0.1"]
+async fn browser_local_interaction() {
+    let server=axum::Router::new().route("/",axum::routing::get(||async{axum::response::Html("<input id='name'><button onclick='document.title=document.querySelector(\u{22}input\u{22}).value;document.body.innerText=document.title'>save</button>")}));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, server).await;
+    });
+    let w = tempfile::tempdir().unwrap();
+    let mut scripts = vec![
+        json!({"action":"open","url":url}),
+        json!({"action":"snapshot"}),
+        json!({"action":"fill","selector":"#name","text":"PROBE42"}),
+        json!({"action":"click","selector":"button"}),
+        json!({"action":"snapshot"}),
+        json!({"action":"screenshot"}),
+        json!({"action":"close"}),
+    ]
+    .into_iter()
+    .map(|a| {
+        ScriptedTurn::new()
+            .with_tool("browser", a)
+            .with_stop(StopReason::ToolUse)
+    })
+    .collect::<Vec<_>>();
+    scripts.push(ScriptedTurn::text("ok"));
+    let (rt, _) = setup_with_models(
+        w.path(),
+        scripts,
+        vec![ModelInfo::simple("mock", 128000)],
+        |c| c.sandbox.network = true,
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::Yolo).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("probe")).await.unwrap();
+    collect_completed(&mut sub).await;
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let calls = tool_calls(&snap);
+    assert_eq!(calls.len(), 7);
+    for (i, item) in calls.iter().enumerate() {
+        if let ItemKind::ToolCall {
+            output,
+            is_error,
+            images,
+            ..
+        } = &item.kind
+        {
+            let text = output.as_deref().unwrap_or_default();
+            assert!(!is_error, "{i}: {text}");
+            if i == 4 {
+                assert!(text.contains("PROBE42"), "{text}")
+            }
+            if i == 5 {
+                assert_eq!(images.len(), 1)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires ast-grep on PATH"]
+async fn ast_grep_local_search() {
+    let w = tempfile::tempdir().unwrap();
+    std::fs::write(w.path().join("lib.rs"), "fn main() { let _ = Some(101); }").unwrap();
+    let (rt, _) = setup(
+        w.path(),
+        vec![
+            ScriptedTurn::new()
+                .with_tool(
+                    "ast_search",
+                    json!({"language":"rust","pattern":"Some($X)"}),
+                )
+                .with_stop(StopReason::ToolUse),
+            ScriptedTurn::text("ok"),
+        ],
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::Plan).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("probe")).await.unwrap();
+    collect_completed(&mut sub).await;
+    let snap = rt.snapshot(&sid).await.unwrap();
+    let item = tool_calls(&snap)[0];
+    if let ItemKind::ToolCall { output, .. } = &item.kind {
+        assert!(
+            output.as_deref().unwrap_or_default().contains("Some(101)"),
+            "{output:?}"
+        )
+    }
+}
+
+#[tokio::test]
+async fn goal_stops_repeated_verification_failure_despite_edits_and_restores_status() {
+    let w = tempfile::tempdir().unwrap();
+    let mut scripts = vec![];
+    for i in 0..4 {
+        scripts.push(
+            ScriptedTurn::new()
+                .with_tool("write", json!({"path":format!("f{i}"),"content":"new"}))
+                .with_stop(StopReason::ToolUse),
+        );
+        scripts.push(ScriptedTurn::text("again"));
+    }
+    let (rt, m) = setup(w.path(), scripts).await;
+    let sid = new_session(&rt, PermissionMode::Yolo).await.meta.id;
+    let state = rt
+        .run_goal_to_completion(
+            &sid,
+            GoalSpec {
+                goal: "probe".into(),
+                verify_command: Some("exit 1".into()),
+                max_cycles: 5,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.status, GoalStatus::Blocked);
+    assert_eq!(state.cycle, 3);
+    assert!(format!("{:?}", m.requests()).contains("different hypothesis"));
+    rt.shutdown().await;
+    let (next, _) = setup(w.path(), vec![]).await;
+    next.load_session(&sid).await.unwrap();
+    assert_eq!(next.goal_status(&sid).unwrap(), state);
+}
+
+#[tokio::test]
+async fn git_inspect_rejects_revision_flags_in_plan() {
+    let ws = tempfile::tempdir().unwrap();
+    let (rt, _) = setup(
+        ws.path(),
+        vec![
+            ScriptedTurn::new()
+                .with_tool(
+                    "git_inspect",
+                    json!({"action":"show","revision":"--output=surprise"}),
+                )
+                .with_stop(StopReason::ToolUse),
+            ScriptedTurn::text("done"),
+        ],
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::Plan).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("inspect")).await.unwrap();
+    collect_completed(&mut sub).await;
+    let snap = rt.snapshot(&sid).await.unwrap();
+    assert!(
+        matches!(&tool_calls(&snap)[0].kind,ItemKind::ToolCall{output:Some(text),is_error:true,..} if text.contains("single commit"))
+    );
+    assert!(!ws.path().join("surprise").exists());
+}

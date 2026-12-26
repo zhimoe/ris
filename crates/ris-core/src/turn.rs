@@ -368,7 +368,7 @@ fn visible_tools_for_step(shared: &SharedSession, control: &TurnControl) -> Vec<
     if hide_ask || hide_net {
         specs.retain(|s| {
             !(hide_ask && s.name == "ask_user")
-                && !(hide_net && matches!(s.name.as_str(), "web_fetch" | "web_search"))
+                && !(hide_net && matches!(s.name.as_str(), "web_fetch" | "web_search" | "browser"))
         });
     }
     specs
@@ -669,7 +669,11 @@ async fn run_turn_inner(
                     }
                     msgs
                 };
-                let system = assemble_system(&shared, &meta, &extra_sections);
+                let mut system = assemble_system(&shared, &meta, &extra_sections);
+                let scoped = assemble_instructions(&control.scoped.lock().unwrap(), 32 * 1024);
+                if !scoped.is_empty() {
+                    system.push(format!("Apply these instructions only within their respective directories:\n{scoped}"));
+                }
                 let tools = visible_tools_for_step(&shared, &control);
                 let window = info.context_window.max(1) as u64;
                 let raw_estimate = estimate_tokens_messages(&system, &messages)
@@ -1991,6 +1995,11 @@ async fn finalize_tool_item(
     duration_ms: u64,
 ) {
     let session_id = shared.session_id();
+    if let Some(sink) = &shared.parent_changes {
+        sink.lock()
+            .unwrap()
+            .extend(outcome.mutations.iter().cloned());
+    }
     let mut file_changes: Vec<FileChange> = Vec::new();
     for m in &outcome.mutations {
         let before_hash = m.before.as_ref().map(|b| sha256_hex(b));
@@ -2090,11 +2099,59 @@ fn tool_produces_untrusted_data(name: &str, effect: ToolEffect) -> bool {
 }
 
 fn apply_untrusted_framing(name: &str, effect: ToolEffect, outcome: &mut ToolOutcome) -> bool {
-    if !outcome.output.is_error && tool_produces_untrusted_data(name, effect) {
+    if name == "browser" || (!outcome.output.is_error && tool_produces_untrusted_data(name, effect))
+    {
         outcome.output.content = crate::redact::frame_untrusted_data(name, &outcome.output.content);
         return true;
     }
     false
+}
+
+fn scoped_instructions(
+    shared: &SharedSession,
+    control: &TurnControl,
+    previous: &[crate::skills::InstructionFile],
+    call: &InferredToolCall,
+) -> bool {
+    let name = call.name.as_str();
+    let write = matches!(
+        name,
+        "edit" | "write" | "move_file" | "delete_file" | "apply_patch"
+    );
+    if !write && !matches!(name, "read" | "ls" | "glob" | "grep") {
+        return false;
+    }
+    let args = &call.arguments;
+    let paths = if name == "apply_patch" {
+        crate::tools::patch::extract_patch_targets(args["patch"].as_str().unwrap_or_default())
+    } else {
+        ["path", "src", "dst", "source", "destination", "from", "to"]
+            .iter()
+            .filter_map(|k| args[*k].as_str().map(str::to_owned))
+            .collect()
+    };
+    let root = shared.workspace();
+    let mut defer = false;
+    for path in paths {
+        let Ok((abs, _)) = crate::tools::fs::resolve_workspace_path(&root, &path) else {
+            continue;
+        };
+        let dir = if abs.is_dir() {
+            &abs
+        } else {
+            abs.parent().unwrap_or(&root)
+        };
+        for f in crate::skills::discover_instructions(&root, dir) {
+            if f.path.parent() == Some(root.as_path()) {
+                continue;
+            }
+            defer |= write && !previous.contains(&f);
+            let mut scoped = control.scoped.lock().unwrap();
+            scoped.retain(|old| old.path != f.path);
+            scoped.push(f);
+        }
+    }
+    defer
 }
 
 async fn execute_tool_batch(
@@ -2110,11 +2167,12 @@ async fn execute_tool_batch(
     let web_only = !calls.is_empty()
         && calls
             .iter()
-            .all(|call| matches!(call.name.as_str(), "web_fetch" | "web_search"));
+            .all(|call| matches!(call.name.as_str(), "web_fetch" | "web_search" | "browser"));
     let active_mode = shared.active_mode();
     let sandbox_no_network = !shared.sandbox.policy().network;
     let mut plans: Vec<CallPlan> = Vec::new();
 
+    let previous = control.scoped.lock().unwrap().clone();
     for call in calls {
         let item = Item::new(
             ItemKind::ToolCall {
@@ -2142,7 +2200,7 @@ async fn execute_tool_batch(
         };
         let ask_blocked = call.name == "ask_user" && ask_user_gated(shared, control);
         let net_blocked = !shared.sandbox.policy().network
-            && matches!(call.name.as_str(), "web_fetch" | "web_search");
+            && matches!(call.name.as_str(), "web_fetch" | "web_search" | "browser");
         let tool = if hidden_deferred || ask_blocked || net_blocked {
             None
         } else {
@@ -2190,6 +2248,16 @@ async fn execute_tool_batch(
             plan.pre_error = Some((
                 "Invalid tool arguments: expected a JSON object. The arguments may have been truncated or malformed.".into(),
                 ItemStatus::Failed,
+            ));
+            plans.push(plan);
+            continue;
+        }
+        if shared.inner.host.discover_local_instructions
+            && scoped_instructions(shared, control, &previous, &plan.call)
+        {
+            plan.pre_error = Some((
+                "New directory instructions loaded. Review them before retrying this edit.".into(),
+                ItemStatus::Denied,
             ));
             plans.push(plan);
             continue;
@@ -2706,6 +2774,21 @@ async fn execute_tool_batch(
             let _ = shared.persist_runtime_state().await;
         }
         let started = Instant::now();
+        let checkpoint = if plan.call.name == "shell"
+            && !["run_in_background", "runInBackground", "pty"]
+                .iter()
+                .any(|k| plan.call.arguments[*k] == true)
+        {
+            Some(
+                crate::checkpoint::Checkpoint::start(
+                    ctx.workspace.clone(),
+                    shared.inner.config.paths.data_dir.clone(),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let res = tool.execute(plan.call.arguments.clone(), &ctx).await;
         if side_effecting {
             shared.record_tool_intent_finish(&control.turn_id, &plan.call.id);
@@ -2739,6 +2822,21 @@ async fn execute_tool_batch(
                 synthetic_failure(&name, ItemStatus::Failed, format!("Error: {e}")),
             ),
         };
+        if let Some(snapshot) = checkpoint {
+            snapshot.finish(&mut outcome).await;
+        }
+        if name == "task" {
+            outcome
+                .mutations
+                .append(&mut control.child_changes.lock().unwrap());
+        }
+        if matches!(name.as_str(), "shell" | "task") {
+            for m in &outcome.mutations {
+                shared
+                    .file_state_cache
+                    .invalidate(&ctx.workspace.join(&m.path));
+            }
+        }
         if control.cancel.is_cancelled() {
             batch_cancelled = true;
         }
@@ -2873,6 +2971,7 @@ pub async fn run_subagent(
         last_activity_ms: now_ms(),
     };
     let child = Arc::new(SharedSession {
+        parent_changes: Some(parent_control.child_changes.clone()),
         inner: parent.inner.clone(),
         hub: Arc::new(EventHub::new()),
         state: std::sync::Mutex::new(state),
@@ -2905,7 +3004,7 @@ pub async fn run_subagent(
         req.depth + 1,
         mode.as_str()
     ));
-    let _ = parent_control;
+
     // Box the recursive future so the async call graph has a finite size.
     let report = Box::pin(run_turn(child.clone(), control, req.prompt, Vec::new())).await;
     child.bg_shells.kill_all().await;

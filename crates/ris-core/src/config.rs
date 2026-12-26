@@ -442,6 +442,7 @@ impl FileConfig {
 pub enum ProviderKind {
     Anthropic,
     OpenAiChat,
+    OpenAiResponses,
     Gemini,
     Mock,
 }
@@ -451,6 +452,7 @@ impl ProviderKind {
         match self {
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::OpenAiChat => "openai_chat",
+            ProviderKind::OpenAiResponses => "openai_responses",
             ProviderKind::Gemini => "gemini",
             ProviderKind::Mock => "mock",
         }
@@ -459,6 +461,7 @@ impl ProviderKind {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "anthropic" => Some(ProviderKind::Anthropic),
+            "openai_responses" | "responses" => Some(ProviderKind::OpenAiResponses),
             "openai_chat" | "openai" | "openai-compatible" | "openai_compatible" => {
                 Some(ProviderKind::OpenAiChat)
             }
@@ -583,7 +586,10 @@ impl ResolvedProvider {
     pub fn available(&self) -> bool {
         self.kind == ProviderKind::Mock
             || self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
-            || (self.kind == ProviderKind::OpenAiChat && crate::catalog::is_local(&self.base_url))
+            || (matches!(
+                self.kind,
+                ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+            ) && crate::catalog::is_local(&self.base_url))
     }
 }
 
@@ -1067,7 +1073,7 @@ impl RuntimeConfig {
                     cfg.models = rp.models.clone();
                     registry.register(Arc::new(GeminiProvider::new(id.clone(), cfg)));
                 }
-                ProviderKind::OpenAiChat => {
+                ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
                     let models = rp.models.clone();
                     let mut cfg =
                         OpenAiChatConfig::new(rp.base_url.clone(), rp.api_key.clone(), models);
@@ -1091,7 +1097,10 @@ impl RuntimeConfig {
                     {
                         continue;
                     }
-                    registry.register(Arc::new(OpenAiChatProvider::new(id.clone(), cfg)));
+                    registry.register(Arc::new(
+                        OpenAiChatProvider::new(id.clone(), cfg)
+                            .with_responses(rp.kind == ProviderKind::OpenAiResponses),
+                    ));
                 }
             }
         }
@@ -1437,11 +1446,13 @@ fn resolve_provider(
         ProviderKind::Anthropic => 200_000,
         ProviderKind::Gemini => 1_048_576,
         ProviderKind::Mock => 32_000,
-        ProviderKind::OpenAiChat => 128_000,
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => 128_000,
     });
     let fallback = match kind {
         ProviderKind::Mock => None,
-        ProviderKind::OpenAiChat => crate::catalog::preset("openai"),
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
+            crate::catalog::preset("openai")
+        }
         ProviderKind::Anthropic => crate::catalog::preset("anthropic"),
         ProviderKind::Gemini => crate::catalog::preset("gemini"),
     };
@@ -1523,7 +1534,7 @@ fn resolve_provider(
                 .map(|m| ModelInfo::simple(&m, context_window))
                 .collect()
         }
-        ProviderKind::OpenAiChat => {
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
             let ids = if ps.models.is_empty() {
                 vec![default_model.clone()]
             } else {
@@ -1541,7 +1552,10 @@ fn resolve_provider(
     // Ensure default model is present in the catalog.
     if !models.iter().any(|m| m.id == default_model) {
         let mut info = ModelInfo::simple(&default_model, context_window);
-        if kind == ProviderKind::OpenAiChat {
+        if matches!(
+            kind,
+            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+        ) {
             apply_openai_model_defaults(&mut info, max_output_tokens, context_window);
         } else if max_output_tokens > 0 {
             info.max_output_tokens = max_output_tokens;

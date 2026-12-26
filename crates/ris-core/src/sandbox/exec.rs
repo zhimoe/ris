@@ -54,6 +54,7 @@ pub fn is_stripped_secret_env(key: &str) -> bool {
 
 #[derive(Clone, Debug, Default)]
 pub struct ExecRequest {
+    pub pty: bool,
     pub program: String,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -480,6 +481,8 @@ struct BgState {
 }
 
 pub struct BackgroundProcess {
+    #[cfg(unix)]
+    terminal: Option<super::pty::Master>,
     pid: Option<u32>,
     state: Arc<Mutex<BgState>>,
     notify: Arc<Notify>,
@@ -487,6 +490,17 @@ pub struct BackgroundProcess {
 }
 
 impl BackgroundProcess {
+    #[cfg(unix)]
+    pub(crate) async fn write_terminal(&self, bytes: &[u8]) -> Result<(), String> {
+        let master = self.terminal.as_ref().ok_or("not a PTY task")?;
+        if !self.is_running() {
+            return Err("terminal closed".into());
+        }
+        tokio::time::timeout(Duration::from_secs(3), super::pty::write(master, bytes))
+            .await
+            .map_err(|_| "terminal input timed out; input may have been partially delivered")?
+            .map_err(|e| e.to_string())
+    }
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
@@ -585,6 +599,16 @@ pub(crate) async fn spawn_background_with_env(
     default_env: &[(&str, String)],
 ) -> Result<BackgroundProcess, SandboxError> {
     let mut cmd = build_tokio_command(request, policy, launcher, default_env);
+    #[cfg(unix)]
+    let terminal = if request.pty {
+        Some(super::pty::attach(&mut cmd).map_err(|e| SandboxError::Spawn(format!("PTY: {e}")))?)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    if request.pty {
+        return Err(SandboxError::Spawn("PTY requires Unix".into()));
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| SandboxError::Spawn(format!("{}: {e}", request.program)))?;
@@ -612,6 +636,24 @@ pub(crate) async fn spawn_background_with_env(
     let notify = Arc::new(Notify::new());
     let cancel = CancellationToken::new();
 
+    #[cfg(unix)]
+    if let Some(master) = terminal.clone() {
+        let state = state.clone();
+        let notify = notify.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 8192];
+            loop {
+                tokio::select! {
+                    _=cancel.cancelled()=>break,
+                    result=super::pty::read(&master,&mut buf)=>match result{
+                        Ok(0)|Err(_)=>break,
+                        Ok(n)=>{state.lock().unwrap().stdout.push(&buf[..n]);notify.notify_waiters();}
+                    }
+                }
+            }
+        });
+    }
     if let Some(mut stdout) = child.stdout.take() {
         let state = state.clone();
         let notify = notify.clone();
@@ -679,6 +721,8 @@ pub(crate) async fn spawn_background_with_env(
     }
 
     Ok(BackgroundProcess {
+        #[cfg(unix)]
+        terminal,
         pid,
         state,
         notify,
@@ -958,4 +1002,39 @@ mod tests {
             started.elapsed()
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn terminal_roundtrip() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut req = ExecRequest::new("/bin/sh").args([
+        "-c",
+        "test -t 0 && test -t 1 && echo READY && read word && echo GOT-$word && sleep 5",
+    ]);
+    req.pty = true;
+    let bg = spawn_background_with_env(
+        &req,
+        &SandboxPolicy::danger_full_access(ws.path()),
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        bg.wait_and_snapshot(1500, false)
+            .await
+            .stdout
+            .contains("READY")
+    );
+    bg.write_terminal(b"hello\n").await.unwrap();
+    for _ in 0..8 {
+        bg.wait_and_snapshot(200, false).await;
+        if bg.snapshot(true).stdout.contains("GOT-hello") {
+            break;
+        }
+    }
+    assert!(bg.snapshot(true).stdout.contains("GOT-hello"));
+    bg.kill().await;
+    assert!(!bg.is_running());
 }

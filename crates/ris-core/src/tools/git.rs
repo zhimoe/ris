@@ -19,6 +19,7 @@ const MAX_GIT_OUTPUT_BYTES: usize = 32_768;
 
 async fn run_git_readonly(ctx: &ToolContext, args: Vec<String>) -> Result<String, ToolError> {
     let req = ExecRequest::new("git")
+        .args(["--no-optional-locks", "--literal-pathspecs"])
         .args(args)
         .cwd(ctx.workspace.clone())
         .timeout_ms(GIT_TIMEOUT_MS)
@@ -237,5 +238,73 @@ impl Tool for GitLogTool {
         let pres = ToolPresentation::new(ToolKind::Read, "git log")
             .with_summary(format!("{count} commits"));
         Ok(ToolOutcome::ok(out, pres))
+    }
+}
+
+/// History and review operations with fixed argv, literal paths, and no writes.
+pub struct GitInspectTool;
+#[async_trait]
+impl Tool for GitInspectTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec{name:"git_inspect".into(),description:"Inspect branches, worktrees, a commit (show), blame for a file, changed_files, or diff_base from merge-base to HEAD. revision defaults to HEAD. Use git_status for untracked files.".into(),input_schema:json!({"type":"object","required":["action"],"properties":{"action":{"enum":["branches","worktrees","show","blame","changed_files","diff_base"],"type":"string"},"revision":{"type":"string"},"path":{"type":"string"}}})}
+    }
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        PermissionDescriptor {
+            effect: ToolEffect::ReadOnly,
+            summary: format!("git {}", args["action"]),
+            target: Some(args["path"].as_str().unwrap_or(".").into()),
+            preview: None,
+        }
+    }
+    fn concurrency_safe(&self, _: &Value) -> bool {
+        true
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let action = args["action"].as_str().unwrap_or_default();
+        let rev = args["revision"].as_str().unwrap_or("HEAD");
+        if rev.is_empty()
+            || rev.starts_with('-')
+            || rev.contains("..")
+            || !rev
+                .chars()
+                .all(|c| c.is_alphanumeric() || "._-/~^".contains(c))
+        {
+            return Err(ToolError::InvalidArgs(
+                "expected a single commit or branch name".into(),
+            ));
+        }
+        let range = format!("{rev}...HEAD");
+        let mut cmd = match action {
+            "branches" => vec!["branch", "--list", "--all", "--no-color"],
+            "worktrees" => vec!["worktree", "list", "--porcelain"],
+            "show" => vec!["show", "--no-ext-diff", "--no-textconv", rev, "--"],
+            "blame" => vec!["blame", "--no-textconv", rev, "--"],
+            "changed_files" => vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                rev,
+                "--",
+            ],
+            "diff_base" => vec!["diff", "--no-ext-diff", "--no-textconv", &range, "--"],
+            _ => return Err(ToolError::InvalidArgs("unknown git inspection".into())),
+        }
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        if let Some(path) = args["path"].as_str().filter(|p| !p.is_empty()) {
+            if matches!(action, "branches" | "worktrees") {
+                return Err(ToolError::InvalidArgs("path not applicable".into()));
+            }
+            cmd.push(super::fs::resolve_workspace_path(&ctx.workspace, path)?.1);
+        } else if action == "blame" {
+            return Err(ToolError::InvalidArgs("blame requires path".into()));
+        }
+        let text = run_git_readonly(ctx, cmd).await?;
+        Ok(ToolOutcome::ok(
+            text,
+            ToolPresentation::new(ToolKind::Read, format!("git {action}")),
+        ))
     }
 }

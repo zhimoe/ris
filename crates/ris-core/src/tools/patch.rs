@@ -251,7 +251,7 @@ fn find_subslice_trimmed(haystack: &[String], needle: &[String], start: usize) -
     })
 }
 
-fn extract_patch_targets(patch: &str) -> Vec<String> {
+pub(crate) fn extract_patch_targets(patch: &str) -> Vec<String> {
     let mut targets = Vec::new();
     for line in patch.lines() {
         for prefix in [

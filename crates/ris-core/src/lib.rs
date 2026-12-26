@@ -5,6 +5,7 @@
 pub mod audit;
 pub mod auth;
 pub mod catalog;
+mod checkpoint;
 pub mod compaction;
 pub mod config;
 pub mod context;

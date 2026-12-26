@@ -58,7 +58,10 @@ fn discover_models(
     base_url: &str,
     api_key: Option<&str>,
 ) -> Result<Vec<ModelInfo>, String> {
-    if !matches!(kind, ProviderKind::OpenAiChat | ProviderKind::Gemini) {
+    if !matches!(
+        kind,
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses | ProviderKind::Gemini
+    ) {
         return Ok(Vec::new());
     }
     let id = id.to_string();
@@ -74,9 +77,10 @@ fn discover_models(
                 rt.block_on(async move {
                     let fetch = async {
                         match kind {
-                            ProviderKind::OpenAiChat => {
+                            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
                                 let cfg = OpenAiChatConfig::new(&base_url, key.clone(), Vec::new());
-                                let provider = OpenAiChatProvider::new(id, cfg);
+                                let provider = OpenAiChatProvider::new(id, cfg)
+                                    .with_responses(kind == ProviderKind::OpenAiResponses);
                                 provider.fetch_models().await
                             }
                             ProviderKind::Gemini => {
@@ -375,7 +379,10 @@ pub(crate) fn wizard(
         None => return Err("custom providers require --base-url and --model".into()),
     };
     endpoint(&base_url)?;
-    let local = kind == ProviderKind::OpenAiChat && is_local(&base_url);
+    let local = matches!(
+        kind,
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+    ) && is_local(&base_url);
     let changed = existing.is_none_or(|p| p.base_url != base_url || p.kind != kind);
     let can_keep = !changed && existing.is_some_and(|p| p.available());
     let existing_default = existing
@@ -708,7 +715,7 @@ fn prompt_wire_format(ask: &mut ris_tui::Prompt<'_>) -> Result<ProviderKind, Str
         "2" => Ok(ProviderKind::Anthropic),
         "3" => Ok(ProviderKind::Gemini),
         other => ProviderKind::parse(other).ok_or_else(|| {
-            format!("unknown message format `{other}` (use openai_chat, anthropic, or gemini)")
+            format!("unknown message format `{other}` (use openai_chat, openai_responses, anthropic, or gemini)")
         }),
     }
 }

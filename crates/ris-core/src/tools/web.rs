@@ -217,7 +217,7 @@ impl Tool for WebFetchTool {
 // SSRF-hardened HTTP client + hop-by-hop redirect & DNS validation
 // ---------------------------------------------------------------------------
 
-fn validate_url_syntax(
+pub(super) fn validate_url_syntax(
     raw_u: &str,
     allow_private_network: bool,
 ) -> Result<(url::Url, String), ToolError> {

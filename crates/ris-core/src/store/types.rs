@@ -145,6 +145,8 @@ pub struct IdempotencyRecord {
 /// Durable per-session runtime state persisted atomically alongside `session.jsonl`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionRuntimeState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<ris_wire::GoalState>,
     #[serde(default = "default_generation")]
     pub generation: u64,
     #[serde(default)]

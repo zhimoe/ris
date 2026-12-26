@@ -885,6 +885,9 @@ pub fn call_signature(tool: &str, args: &Value) -> String {
 ///   commands scope to program (+ git/cargo subcommand).
 /// - External/MCP tools: scoped to server + tool name.
 pub fn session_grant_key(tool: &str, args: &Value, desc: &PermissionDescriptor) -> String {
+    if matches!(tool, "browser" | "write_stdin") || (tool == "shell" && args["pty"] == true) {
+        return call_signature(tool, args);
+    }
     match desc.effect {
         ToolEffect::Network => {
             if let Some(origin) = public_https_origin(args) {

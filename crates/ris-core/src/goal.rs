@@ -34,6 +34,30 @@ impl GoalManager {
         Self::default()
     }
 
+    // Restore history only. Replaying a verification command or an interrupted
+    // tool without fresh user intent could repeat external side effects.
+    pub(crate) fn restore(&self, goal: &mut GoalState) -> bool {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.contains_key(&goal.session_id) {
+            return false;
+        }
+        let interrupted = goal.status == GoalStatus::Running;
+        if interrupted {
+            goal.status = GoalStatus::Blocked;
+            goal.last_error = Some(
+                "Runtime interrupted. Inspect changes and explicitly restart the goal.".into(),
+            );
+            goal.updated_at = now_ms();
+        }
+        entries.insert(
+            goal.session_id.clone(),
+            GoalEntry {
+                state: goal.clone(),
+                cancel: CancellationToken::new(),
+            },
+        );
+        interrupted
+    }
     pub fn status(&self, session_id: &SessionId) -> Option<GoalState> {
         self.entries
             .lock()
@@ -131,6 +155,9 @@ impl GoalManager {
         let entry = guard.get_mut(session_id)?;
         if entry.state.id != goal_id {
             return None;
+        }
+        if entry.state.status == GoalStatus::Cancelled {
+            return Some(entry.state.clone());
         }
         f(&mut entry.state);
         entry.state.updated_at = now_ms();
@@ -302,7 +329,32 @@ pub async fn run_goal_loop(
     initial: GoalState,
     cancel: CancellationToken,
 ) -> GoalState {
+    let mut result = drive_goal(runtime.clone(), session_id.clone(), spec, initial, cancel).await;
+    if let Ok(shared) = runtime.shared_session(&session_id).await
+        && let Err(e) = shared.persist_runtime_state().await
+    {
+        result.last_error = Some(format!("Goal state not persisted: {e}"));
+        shared.emit(
+            None,
+            EventPayload::Notice {
+                level: NoticeLevel::Error,
+                message: format!("Goal state not persisted: {e}"),
+            },
+        );
+    }
+    result
+}
+
+async fn drive_goal(
+    runtime: Arc<AgentRuntime>,
+    session_id: SessionId,
+    spec: GoalSpec,
+    initial: GoalState,
+    cancel: CancellationToken,
+) -> GoalState {
     let goal_id = initial.id.clone();
+    let mut last_failure = String::new();
+    let mut repeats = 0u32;
     let max_cycles = initial.max_cycles;
     let no_progress_limit = if spec.no_progress_limit == 0 {
         2
@@ -398,6 +450,17 @@ pub async fn run_goal_loop(
             );
         }
 
+        if let Err(e) = shared.persist_runtime_state().await {
+            let st = runtime
+                .inner_goals()
+                .update(&session_id, &goal_id, |s| {
+                    s.status = GoalStatus::Blocked;
+                    s.last_error = Some(format!("Could not persist goal cycle: {e}"));
+                })
+                .unwrap_or(initial);
+            emit_goal(&shared, &st, None);
+            return st;
+        }
         let prompt = if cycle == 1 {
             let mut p = format!(
                 "Autonomous goal (cycle 1/{max_cycles}):\n{}\n\nUse `update_plan` to break this into concrete steps, execute carefully, and verify your changes.",
@@ -588,7 +651,7 @@ pub async fn run_goal_loop(
         if let Some(cmd) = &initial.verify_command {
             match run_verify_command(&shared, cmd, cancel.clone()).await {
                 Ok((true, summary)) => {
-                    if pending_todos.is_empty() {
+                    if pending_todos.is_empty() && turn_info.status == TurnStatus::Completed {
                         let st = runtime
                             .inner_goals()
                             .update(&session_id, &goal_id, |s| {
@@ -611,12 +674,27 @@ pub async fn run_goal_loop(
                         s.last_verify_ok = true;
                         s.last_verify_summary = Some(summary);
                     });
-                    next_reason = Some(format!(
-                        "Verification command passed, but plan still has unfinished steps:\n- {}",
-                        pending_todos.join("\n- ")
-                    ));
+                    if pending_todos.is_empty() {
+                        next_reason = Some(format!(
+                            "Verification passed but the turn ended with {:?}. Finish the task and report remaining problems.",
+                            turn_info.status
+                        ));
+                    } else {
+                        next_reason = Some(format!(
+                            "Verification command passed, but plan still has unfinished steps:\n- {}",
+                            pending_todos.join("\n- ")
+                        ));
+                    }
+                    repeats = 0;
                 }
                 Ok((false, summary)) => {
+                    let fingerprint = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                    repeats = if last_failure == fingerprint {
+                        repeats + 1
+                    } else {
+                        1
+                    };
+                    last_failure = fingerprint;
                     let _ = runtime.inner_goals().update(&session_id, &goal_id, |s| {
                         s.last_verify_ok = false;
                         s.last_verify_summary = Some(ris_wire::preview_text(&summary, 160));
@@ -625,7 +703,43 @@ pub async fn run_goal_loop(
                             ris_wire::preview_text(&summary, 120)
                         ));
                     });
-                    next_reason = Some(format!("Verification command `{cmd}` failed:\n{summary}"));
+                    if repeats >= no_progress_limit.max(3) {
+                        let msg = format!(
+                            "Goal blocked after {repeats} identical verification failures: {}",
+                            ris_wire::preview_text(&summary, 160)
+                        );
+                        let st = runtime
+                            .inner_goals()
+                            .update(&session_id, &goal_id, |s| {
+                                s.status = GoalStatus::Blocked;
+                                s.last_error = Some(msg.clone());
+                            })
+                            .unwrap_or(updated);
+                        emit_goal(&shared, &st, Some((NoticeLevel::Warn, msg)));
+                        return st;
+                    }
+                    let correction = if repeats > 1 {
+                        "The same failure recurred. Test a different hypothesis and do not repeat the previous edit."
+                    } else {
+                        "Inspect the failing assertion or diagnostic before editing."
+                    };
+                    let evidence = crate::redact::frame_untrusted_data("goal_verify", &summary);
+                    next_reason = Some(format!(
+                        "Verification command `{cmd}` failed (attempt {repeats}):\n{evidence}\n{correction}"
+                    ));
+                    if let Some(st) = runtime.goal_status(&session_id) {
+                        emit_goal(
+                            &shared,
+                            &st,
+                            Some((
+                                NoticeLevel::Warn,
+                                format!(
+                                    "Cycle {cycle} verification failed: {}",
+                                    ris_wire::preview_text(&summary, 160)
+                                ),
+                            )),
+                        );
+                    }
                 }
                 Err(err) => {
                     let st = runtime

@@ -184,6 +184,8 @@ pub struct ShellTool;
 
 #[derive(Deserialize)]
 struct ShellArgs {
+    #[serde(default)]
+    pty: bool,
     command: String,
     #[serde(default, alias = "timeoutMs")]
     timeout_ms: Option<u64>,
@@ -205,6 +207,7 @@ impl Tool for ShellTool {
                     "command": {"type": "string", "description": "Shell command to execute."},
                     "timeout_ms": {"type": "integer", "description": "Foreground timeout in milliseconds (default 120000, max 600000).", "minimum": 100, "maximum": 600000},
                     "cwd": {"type": "string", "description": "Working directory relative to the workspace root (default workspace root)."},
+                    "pty":{"type":"boolean","description":"Unix interactive background terminal. Use write_stdin for input and shell_output for output."},
                     "run_in_background": {"type": "boolean", "description": "Start the command in the background and return a `task_id` immediately. Inspect output with `shell_output` and stop with `shell_kill`."}
                 },
                 "required": ["command"]
@@ -274,14 +277,18 @@ impl Tool for ShellTool {
         req.env
             .push(("RIS_WORKSPACE".into(), ctx.workspace.display().to_string()));
 
-        if args.run_in_background.unwrap_or(false) {
+        req.pty = args.pty;
+        if args.pty || args.run_in_background.unwrap_or(false) {
             let mgr = ctx.bg_shells.as_ref().ok_or_else(|| {
                 ToolError::Failed(
                     "background shell manager is not available in this context".into(),
                 )
             })?;
             let (task_id, snap) = mgr.spawn(command.clone(), req, &ctx.sandbox).await?;
-            let content = format_bg_snapshot(&task_id, &command, &snap);
+            let content = format!(
+                "{}\n[Background changes are outside foreground rewind coverage.]",
+                format_bg_snapshot(&task_id, &command, &snap)
+            );
             let is_error = !snap.running && snap.exit_code != Some(0);
             let pres =
                 ToolPresentation::new(ToolKind::Exec, format!("Background shell ({task_id})"))
@@ -589,6 +596,53 @@ fn recovery_hint(
         );
     }
     None
+}
+
+#[cfg(unix)]
+pub struct WriteStdinTool;
+#[cfg(unix)]
+#[async_trait]
+impl Tool for WriteStdinTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec{name:"write_stdin".into(),description:"Send input to a running shell(pty=true) task. Include a newline to submit a line. Never send secrets. Read via shell_output.".into(),input_schema:json!({"type":"object","required":["task_id","chars"],"properties":{"task_id":{"type":"string"},"chars":{"type":"string","maxLength":8192}}})}
+    }
+    fn permission(&self, args: &Value) -> PermissionDescriptor {
+        let chars = args["chars"].as_str().unwrap_or_default().to_owned();
+        PermissionDescriptor {
+            effect: ToolEffect::Exec,
+            summary: chars.clone(),
+            target: Some(chars.clone()),
+            preview: Some(format!("Terminal {} input: {:?}", args["task_id"], chars)),
+        }
+    }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
+        let tid = args["task_id"].as_str().unwrap_or_default();
+        let chars = args["chars"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 8192)
+            .ok_or_else(|| ToolError::InvalidArgs("expected 1..8192 bytes".into()))?;
+        let mgr = ctx
+            .bg_shells
+            .as_ref()
+            .ok_or_else(|| ToolError::Failed("no session shell manager".into()))?;
+        let proc = mgr
+            .tasks
+            .lock()
+            .unwrap()
+            .get(tid)
+            .ok_or_else(|| ToolError::Failed("unknown terminal".into()))?
+            .proc
+            .clone();
+        tokio::select! {
+            biased;
+            _=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),
+            r=proc.write_terminal(chars.as_bytes())=>r.map_err(ToolError::Failed)?,
+        }
+        Ok(ToolOutcome::ok(
+            "Input sent. Use shell_output to read the response.",
+            ToolPresentation::new(ToolKind::Exec, format!("Terminal {tid}")),
+        ))
+    }
 }
 
 #[cfg(test)]

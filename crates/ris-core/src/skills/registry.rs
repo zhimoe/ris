@@ -47,11 +47,21 @@ impl SkillRegistry {
     /// first skill with a given name wins.
     pub fn discover(workspace: &Path, home: Option<&Path>, extra_dirs: &[PathBuf]) -> Self {
         let mut roots: Vec<(PathBuf, SkillSource)> = Vec::new();
-        for rel in [".ris/skills", ".agents/skills"] {
+        for rel in [
+            ".ris/skills",
+            ".agents/skills",
+            ".claude/skills",
+            ".codex/skills",
+        ] {
             roots.push((workspace.join(rel), SkillSource::Project));
         }
         if let Some(home) = home {
-            for rel in [".ris/skills", ".agents/skills"] {
+            for rel in [
+                ".ris/skills",
+                ".agents/skills",
+                ".claude/skills",
+                ".codex/skills",
+            ] {
                 roots.push((home.join(rel), SkillSource::User));
             }
         }
@@ -150,7 +160,7 @@ fn find_skill_files(root: &Path) -> Vec<PathBuf> {
         let mut names: Vec<PathBuf> = entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && !is_hidden(p))
+            .filter(|p| !p.is_symlink() && p.is_dir() && !is_hidden(p))
             .collect();
         names.sort();
         for sub in names.into_iter().rev() {
@@ -177,7 +187,7 @@ fn is_hidden(p: &Path) -> bool {
 pub fn parse_skill_file(path: &Path, source: SkillSource) -> Option<Skill> {
     let text = fs::read_to_string(path).ok()?;
     let (front, body) = split_frontmatter(&text);
-    let mut meta = parse_simple_yaml(front);
+    let mut meta = parse_frontmatter(front)?;
     let dir_name = path
         .parent()
         .and_then(|p| p.file_name())
@@ -210,7 +220,8 @@ pub fn parse_skill_file(path: &Path, source: SkillSource) -> Option<Skill> {
         .map(|v| {
             v.trim_start_matches('[')
                 .trim_end_matches(']')
-                .split(',')
+                .split([',', ' ', '\t', '\n'])
+                .filter(|s| !s.trim().is_empty())
                 .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -246,52 +257,27 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, stripped)
 }
 
-/// Minimal YAML frontmatter parser: `key: value`, quoted scalars, inline
-/// lists and `- item` blocks. Nested maps are ignored.
-fn parse_simple_yaml(front: Option<&str>) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    let Some(front) = front else { return map };
-    let mut current_list_key: Option<String> = None;
-    for raw in front.lines() {
-        let line = raw.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("- ") {
-            if let Some(key) = &current_list_key {
-                let entry = map.entry(key.clone()).or_default();
-                if !entry.is_empty() {
-                    entry.push(',');
-                }
-                entry.push_str(&unquote(rest.trim()));
-            }
-            continue;
-        }
-        current_list_key = None;
-        if let Some((key, value)) = trimmed.split_once(':') {
-            let key = key.trim().to_ascii_lowercase();
-            let value = value.trim();
-            if value.is_empty() {
-                current_list_key = Some(key.clone());
-                map.entry(key).or_default();
-            } else {
-                map.insert(key, unquote(value));
-            }
-        }
+fn parse_frontmatter(front: Option<&str>) -> Option<std::collections::HashMap<String, String>> {
+    let mut fields = std::collections::HashMap::new();
+    let Some(front) = front.filter(|s| !s.trim().is_empty()) else {
+        return Some(fields);
+    };
+    let doc: serde_yaml::Mapping = serde_yaml::from_str(front).ok()?;
+    for (k, v) in doc {
+        let Some(k) = k.as_str() else { continue };
+        let value = match v {
+            serde_yaml::Value::String(s) => s,
+            serde_yaml::Value::Bool(b) => b.to_string(),
+            serde_yaml::Value::Sequence(items) => items
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => continue,
+        };
+        fields.insert(k.to_ascii_lowercase(), value);
     }
-    map
-}
-
-fn unquote(s: &str) -> String {
-    let s = s.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
+    Some(fields)
 }
 
 fn list_resources(skill_md: &Path) -> Vec<String> {
@@ -310,7 +296,9 @@ fn list_resources(skill_md: &Path) -> Vec<String> {
             if name.to_string_lossy().starts_with('.') {
                 continue;
             }
-            if p.is_dir() {
+            if p.is_symlink() {
+                continue;
+            } else if p.is_dir() {
                 stack.push(p);
             } else if p.file_name().and_then(|n| n.to_str()) != Some("SKILL.md")
                 && let Ok(rel) = p.strip_prefix(dir)

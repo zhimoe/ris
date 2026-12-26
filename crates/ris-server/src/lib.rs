@@ -5,6 +5,7 @@
 //! runtime's configured workspace root, and the runtime rejects session `cwd`
 //! values outside it.
 
+mod a2a;
 mod compat_mote;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -145,6 +146,12 @@ async fn auth_middleware(
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
+    let base = std::env::var("RIS_A2A_BASE_URL").ok();
+    build_router_with_a2a(state, base.as_deref())
+}
+
+/// Optional text-only A2A binding. An explicit advertised URL avoids trusting Host.
+pub fn build_router_with_a2a(state: Arc<ServerState>, base: Option<&str>) -> Router {
     let artifact_upload_route = Router::new()
         .route(
             "/v1/sessions/{id}/artifacts",
@@ -218,6 +225,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .merge(artifact_upload_route)
         .merge(compat_mote::router(state.clone()))
+        .merge(a2a::routes(base, state.token.is_some()))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
