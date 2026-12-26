@@ -9,7 +9,7 @@ use ris_core::config::{
 use ris_core::provider::{
     GeminiConfig, GeminiProvider, ModelProvider, OpenAiChatConfig, OpenAiChatProvider,
 };
-use ris_wire::{ModelInfo, provider_alias, split_model_ref};
+use ris_wire::{APP_MARK, APP_NAME, APP_VERSION, ModelInfo, provider_alias, split_model_ref};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
@@ -319,10 +319,7 @@ pub(crate) fn wizard(
         Some(id) => id,
         None if tty => {
             let mut menu = if onboard {
-                format!(
-                    "✦ Ris · v{}\n\nConnect a provider\n",
-                    env!("CARGO_PKG_VERSION")
-                )
+                format!("{APP_MARK} {APP_NAME} · v{APP_VERSION}\n\nConnect a provider\n")
             } else {
                 String::from("Connect a provider\n")
             };

@@ -6,7 +6,7 @@ pub(super) fn routes(base: Option<&str>, auth: bool) -> Router<Arc<ServerState>>
     let Some(base) = base.map(str::trim).filter(|s| !s.is_empty()) else {
         return Router::new();
     };
-    let mut card = json!({"name":"Ris","description":"Workspace coding agent","version":env!("CARGO_PKG_VERSION"),
+    let mut card = json!({"name":APP_NAME,"description":"Workspace coding agent","version":APP_VERSION,
         "supportedInterfaces":[{"url":format!("{}/v1/a2a",base.trim_end_matches('/')),"protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
         "capabilities":{"streaming":false,"pushNotifications":false},
         "defaultInputModes":["text/plain"],"defaultOutputModes":["text/plain"],

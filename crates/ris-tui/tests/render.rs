@@ -1033,9 +1033,13 @@ fn welcome_and_topic_help_adapt_to_available_space() {
         let screen = render(&mut app, &mut terminal, &mut cache);
 
         assert!(
-            screen.contains(concat!("v", env!("CARGO_PKG_VERSION"))),
+            screen.contains(&format!("{APP_MARK} {APP_NAME}")),
             "{screen}"
         );
+        assert!(screen.contains(&format!("v{APP_VERSION}")), "{screen}");
+        if width >= 58 {
+            assert!(screen.contains(APP_TAGLINE), "{screen}");
+        }
         assert_eq!(screen.matches("Shortcuts").count(), 1, "{screen}");
         assert!(screen.contains("/help"), "{screen}");
         if width >= 79 {

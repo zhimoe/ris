@@ -12,6 +12,7 @@ members = [
 version = "0.6.0"
 edition = "2024"
 license = "MIT"
+description = "Terminal coding agent"
 
 [profile.release]
 strip = "debuginfo"

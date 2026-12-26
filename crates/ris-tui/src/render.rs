@@ -1974,11 +1974,11 @@ fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let meta = &app.session.meta;
     let model = format!("{}/{}", meta.provider, meta.model);
     let mut title = vec![
-        Span::styled("  ✦ Ris", Theme::accent_bold()),
-        Span::styled(concat!(" · v", env!("CARGO_PKG_VERSION")), Theme::muted()),
+        Span::styled(format!("  {APP_MARK} {APP_NAME}"), Theme::accent_bold()),
+        Span::styled(format!(" · v{APP_VERSION}"), Theme::muted()),
     ];
-    let tagline = "    Terminal coding agent";
-    if spans_width(&title) + text_width(tagline) <= width {
+    let tagline = format!("    {APP_TAGLINE}");
+    if spans_width(&title) + text_width(&tagline) <= width {
         title.push(Span::styled(tagline, Theme::bold()));
     }
     let mut lines = Vec::new();

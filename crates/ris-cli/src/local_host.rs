@@ -362,7 +362,7 @@ impl TuiHost for LocalHost {
                 });
                 let sb = sandbox.info();
                 let lines = vec![
-                    format!("Version:\tris {}", env!("CARGO_PKG_VERSION")),
+                    format!("Version:\t{APP_ID} {APP_VERSION}"),
                     format!("Workspace:\t{}", ws.display()),
                     format!("Project trusted:\t{}", cfg.project_trusted),
                     format!(

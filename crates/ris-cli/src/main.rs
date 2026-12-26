@@ -22,9 +22,9 @@ use std::sync::Arc;
 
 #[derive(Parser, Debug, Default)]
 #[command(
-    name = "ris",
-    version,
-    about = concat!("Ris v", env!("CARGO_PKG_VERSION"), " · Terminal coding agent"),
+    name = APP_ID,
+    version = APP_VERSION,
+    about = app_about(),
     max_term_width = 100,
     after_help = "Examples:\n  ris                            Open an interactive session\n  ris auth login openai          Connect a provider\n  ris -m openai/gpt-5            Select a model for this session\n  ris run --json \"Review README\"  Stream events as JSON Lines\n\nUse ris <command> --help for details, or /help in a session."
 )]
@@ -1046,7 +1046,7 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
             "ready": true,
             "addr": actual_addr,
             "url": format!("http://{actual_addr}"),
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": APP_VERSION,
             "workspace": workspace_root.display().to_string(),
             "preset": preset.as_str(),
             "auth": token.is_some(),
@@ -1054,7 +1054,7 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
         println!("{ready_line}");
         let _ = std::io::stdout().flush();
     } else {
-        println!("Ris server");
+        println!("{APP_NAME} server");
         println!("  url:            http://{actual_addr}");
         println!("  workspace root: {}", workspace_root.display());
         println!("  preset:         {}", preset.as_str());

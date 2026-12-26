@@ -29,6 +29,22 @@ pub use model::*;
 pub use session::*;
 pub use tool::*;
 
+/// Display name of the application shown in banners and CLI/server metadata.
+pub const APP_NAME: &str = "Ris";
+/// CLI binary and protocol client identifier.
+pub const APP_ID: &str = "ris";
+/// Brand glyph shown alongside `APP_NAME` in terminal banners (Unicode EAW=N).
+pub const APP_MARK: &str = "✦";
+/// Workspace version sourced from root `Cargo.toml` at compile time.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Short tagline sourced from root `Cargo.toml` (`workspace.package.description`).
+pub const APP_TAGLINE: &str = env!("CARGO_PKG_DESCRIPTION");
+
+/// Formatted CLI summary line (`Ris v<version> · <tagline>`).
+pub fn app_about() -> String {
+    format!("{APP_NAME} v{APP_VERSION} · {APP_TAGLINE}")
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,4 +79,22 @@ pub fn preview_text(s: &str, max_chars: usize) -> String {
         .collect();
     let trimmed = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&trimmed, max_chars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_metadata_is_populated() {
+        assert!(!APP_NAME.is_empty());
+        assert!(!APP_ID.is_empty());
+        assert!(!APP_MARK.is_empty());
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(!APP_TAGLINE.is_empty());
+        assert_eq!(
+            app_about(),
+            format!("{APP_NAME} v{APP_VERSION} · {APP_TAGLINE}")
+        );
+    }
 }
