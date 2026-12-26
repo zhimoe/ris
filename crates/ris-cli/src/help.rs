@@ -68,7 +68,7 @@ fn scope(cmd: Command, globals: &[Arg]) -> Command {
         let flag = arg.get_id().as_str();
         let visible = match name {
             "run" => true,
-            "serve" | "doctor" => !matches!(flag, "continue_" | "resume"),
+            "serve" | "acp" | "doctor" => !matches!(flag, "continue_" | "resume"),
             "login" => matches!(flag, "config" | "api_key" | "base_url" | "model" | "effort"),
             "auth" | "status" | "logout" | "default" => flag == "config",
             "init" => flag == "cwd",

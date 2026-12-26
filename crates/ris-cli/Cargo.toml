@@ -13,6 +13,7 @@ ris-wire.workspace = true
 ris-core.workspace = true
 ris-tui.workspace = true
 ris-server.workspace = true
+base64.workspace = true
 futures.workspace = true
 libc.workspace = true
 tokio-util.workspace = true

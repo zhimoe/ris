@@ -1209,3 +1209,67 @@ fn print_shortcut_output_file_goal_and_trust_subcommand() {
     assert!(revoke.status.success());
     assert!(String::from_utf8_lossy(&revoke.stdout).contains("Revoked"));
 }
+
+#[test]
+fn ris_acp_stdio_initialize_and_prompt() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join("data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ris"))
+        .current_dir(ws.path())
+        .env("XDG_CONFIG_HOME", ws.path().join("xdg"))
+        .args([
+            "acp",
+            "-m",
+            "mock/mock",
+            "--no-mcp",
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":2}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "ris acp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let frames: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let init = frames
+        .iter()
+        .find(|f| f["id"] == 1)
+        .expect("missing initialize response");
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    assert_eq!(init["result"]["agentInfo"]["name"], "ris");
+    let created = frames
+        .iter()
+        .find(|f| f["id"] == 2)
+        .expect("missing session/new response");
+    assert!(created["result"]["sessionId"].as_str().is_some());
+    assert!(created["result"]["configOptions"].is_array());
+}

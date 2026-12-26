@@ -22,7 +22,7 @@ Cloud   Web / SDK / ris attach ── HTTP/SSE ── ris serve
 | L1 | [ris-core](../crates/ris-core/src) | 运行时、Actor、回合引擎、`/goal` 循环、工具、权限/污点/Shell 分类、流式脱敏、上下文压缩与 413 恢复、个人记忆、回退、审计、Provider、存储、OS 沙箱、MCP、Skills、Schema | `ris-wire`（仅 DTO） |
 | L2 | [ris-tui](../crates/ris-tui/src) | 全屏终端界面（`ratatui`/`crossterm`），经 `TuiHost` 与本地/远程宿主通信 | `ris-wire`（仅 DTO） |
 | L2 | [ris-server](../crates/ris-server/src) | HTTP/SSE、Prometheus `/metrics`、内嵌 Web UI 与 Mote 兼容层（`axum`） | `ris-wire`（仅 DTO）、`ris-core` |
-| L3 | [ris-cli](../crates/ris-cli/src) | 组合根：CLI 入口、`LocalHost`/`RemoteHost`、交互登录与 `ris serve` | 全部内部 crate |
+| L3 | [ris-cli](../crates/ris-cli/src) | 组合根：CLI 入口、`LocalHost`/`RemoteHost`、交互登录、`ris acp`（ACP v1 stdio，预留 v2 扩展位）与 `ris serve` | 全部内部 crate |
 
 ## 执行与事件流
 

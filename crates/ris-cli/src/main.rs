@@ -1,3 +1,4 @@
+mod acp;
 mod help;
 mod local_host;
 mod login;
@@ -122,6 +123,8 @@ enum Commands {
     },
     /// Start the HTTP + SSE API and Web UI server.
     Serve(ServeArgs),
+    /// Run Agent Client Protocol (ACP v1) on stdio.
+    Acp(AcpArgs),
     /// Attach the full-screen TUI to a remote Ris server.
     Attach(AttachArgs),
     /// Check providers, sandbox and storage.
@@ -191,6 +194,19 @@ struct RunArgs {
     /// Authenticate to the remote server.
     #[arg(long, env = "RIS_TOKEN", hide_env_values = true)]
     token: Option<String>,
+}
+
+#[derive(clap::Args, Debug, Default)]
+struct AcpArgs {
+    /// Skip connecting configured MCP servers.
+    #[arg(long)]
+    no_mcp: bool,
+    /// Disable sandbox network access.
+    #[arg(long)]
+    no_net: bool,
+    /// Tool preset: minimal, coding, research, office, or custom.
+    #[arg(long)]
+    preset: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -392,8 +408,9 @@ async fn main() {
     let mut matches = help::command().get_matches();
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let is_tui = cli.command.is_none();
-    let is_mcp_stdio = matches!(cli.command, Some(Commands::DebugMcpServer));
-    if !is_tui && !is_mcp_stdio {
+    let is_stdio_proto = matches!(cli.command, Some(Commands::DebugMcpServer))
+        || (matches!(cli.command, Some(Commands::Acp(_))) && !cli.verbose);
+    if !is_tui && !is_stdio_proto {
         let filter = if cli.verbose { "debug" } else { "warn" };
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
@@ -424,6 +441,7 @@ async fn run(mut cli: Cli) -> i32 {
         Some(cmd) => match cmd {
             Commands::Run(args) => cmd_run(cli, args).await,
             Commands::Serve(args) => cmd_serve(cli, args).await,
+            Commands::Acp(args) => cmd_acp(cli, args).await,
             Commands::Attach(args) => cmd_attach(cli, args).await,
             Commands::Sessions { cmd } => cmd_sessions(cli, cmd).await,
             Commands::Audit { cmd } => match load_cfg(&cli) {
@@ -1166,5 +1184,46 @@ fn cmd_init(cli: Cli, args: InitArgs) -> i32 {
     match workspace_dir(&cli).and_then(|ws| misc::init(&ws, args.force)) {
         Ok(()) => 0,
         Err(e) => fail(e),
+    }
+}
+
+async fn cmd_acp(cli: Cli, args: AcpArgs) -> i32 {
+    let mut cfg = match load_cfg(&cli) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    if args.no_net {
+        cfg.sandbox.network = false;
+    }
+    let preset = match args.preset.as_deref() {
+        Some(raw) => match ToolPreset::parse(raw) {
+            Some(p) => p,
+            None => {
+                return fail(format!(
+                    "invalid --preset `{raw}` (use minimal, coding, research, office, or custom)"
+                ));
+            }
+        },
+        None => ToolPreset::Coding,
+    };
+    let runtime = match ris_core::RuntimeBuilder::new(cfg)
+        .tool_preset(preset)
+        .interactive_questions(false)
+        .connect_mcp(!args.no_mcp)
+        .build()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ris: {e}");
+            eprintln!("{}", provider_hint());
+            return 1;
+        }
+    };
+    let result = acp::run_stdio(runtime.clone()).await;
+    runtime.shutdown().await;
+    match result {
+        Ok(()) => 0,
+        Err(e) => fail(format!("acp error: {e}")),
     }
 }
