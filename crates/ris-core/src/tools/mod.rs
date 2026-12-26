@@ -236,6 +236,8 @@ pub struct ToolRegistry {
     /// Deferred tools (name -> server) whose schemas are hidden until the model
     /// discovers them via `mcp_search_tools`.
     deferred: HashMap<String, String>,
+    /// Ownership map (tool_name -> mcp_server) for dynamic per-server refresh.
+    mcp_owners: HashMap<String, String>,
 }
 
 impl ToolRegistry {
@@ -247,6 +249,7 @@ impl ToolRegistry {
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.spec().name;
         self.deferred.remove(&name);
+        self.mcp_owners.remove(&name);
         self.tiers.insert(name.clone(), ToolTier::Builtin);
         self.tools.insert(name, tool);
     }
@@ -260,6 +263,20 @@ impl ToolRegistry {
         self.tools.insert(name, tool);
     }
 
+    /// Register an eager MCP tool owned by `server` so dynamic `list_changed`
+    /// refreshes can cleanly replace that server's tools.
+    pub fn register_eager_mcp_for_server(
+        &mut self,
+        server: impl Into<String>,
+        tool: Arc<dyn Tool>,
+    ) {
+        let name = tool.spec().name;
+        self.deferred.remove(&name);
+        self.mcp_owners.insert(name.clone(), server.into());
+        self.tiers.insert(name.clone(), ToolTier::EagerMcp);
+        self.tools.insert(name, tool);
+    }
+
     /// Register a deferred MCP tool whose schema is withheld until discovered,
     /// and placed at the tail tier when loaded so built-in and eager MCP prefix
     /// caches are never invalidated mid-session.
@@ -267,9 +284,26 @@ impl ToolRegistry {
         let name = tool.spec().name;
         let server = server.into();
         self.deferred.insert(name.clone(), server.clone());
+        self.mcp_owners.insert(name.clone(), server.clone());
         self.tiers
             .insert(name.clone(), ToolTier::DeferredMcp(server));
         self.tools.insert(name, tool);
+    }
+
+    /// Remove all MCP tools currently owned by `server`.
+    pub fn remove_mcp_server(&mut self, server: &str) {
+        let owned: Vec<String> = self
+            .mcp_owners
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == server)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in owned {
+            self.mcp_owners.remove(&name);
+            self.deferred.remove(&name);
+            self.tiers.remove(&name);
+            self.tools.remove(&name);
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {

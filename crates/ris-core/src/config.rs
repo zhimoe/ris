@@ -721,7 +721,7 @@ impl RuntimeConfig {
                 }
                 let mut disabled_mcp = Vec::new();
                 parsed.mcp.servers.retain(|name, server| {
-                    if server.command.is_some() {
+                    if server.command.is_some() || server.url.is_some() {
                         disabled_mcp.push(name.clone());
                         false
                     } else {
@@ -730,7 +730,7 @@ impl RuntimeConfig {
                 });
                 if !disabled_mcp.is_empty() {
                     config_warnings.push(format!(
-                        "disabled local stdio MCP server(s) [{}] in `{}`: project is not trusted (pass --trust-project to authorize)",
+                        "disabled project MCP server(s) [{}] in `{}`: project is not trusted (pass --trust-project to authorize)",
                         disabled_mcp.join(", "),
                         project_file.display()
                     ));
@@ -1920,6 +1920,9 @@ command = "echo project-hook"
 [mcp.servers.project_local]
 command = "echo"
 args = ["project-mcp"]
+
+[mcp.servers.project_remote]
+url = "https://example.invalid/mcp"
 "#,
         )
         .unwrap();
@@ -1963,7 +1966,7 @@ args = ["project-mcp"]
         .unwrap();
         assert!(cfg.project_trusted);
         assert_eq!(cfg.hooks.len(), 2);
-        assert_eq!(cfg.mcp_servers.len(), 2);
+        assert_eq!(cfg.mcp_servers.len(), 3);
         assert!(cfg.config_warnings.is_empty());
 
         // Modifying .ris/config.toml invalidates trust.

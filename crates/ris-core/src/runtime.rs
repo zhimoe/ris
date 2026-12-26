@@ -379,6 +379,7 @@ fn register_mcp_tools(inner: &RuntimeInner) {
         .collect();
     let mcp_tools = inner.mcp.tools();
     let has_resources = inner.mcp.has_resources();
+    let has_prompts = inner.mcp.has_prompts();
     let mut tools = inner.tools.write().unwrap();
     for t in mcp_tools {
         let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
@@ -388,20 +389,63 @@ fn register_mcp_tools(inner: &RuntimeInner) {
         if deferred_servers.get(&t.server).copied().unwrap_or(false) {
             tools.register_deferred(t.server.clone(), adapter);
         } else {
-            tools.register_eager_mcp(adapter);
+            tools.register_eager_mcp_for_server(t.server.clone(), adapter);
         }
     }
+    sync_mcp_helper_tools(&mut tools, &inner.mcp, has_resources, has_prompts);
+}
+
+fn sync_mcp_helper_tools(
+    tools: &mut ToolRegistry,
+    mcp: &Arc<McpManager>,
+    has_resources: bool,
+    has_prompts: bool,
+) {
     if tools.has_deferred() {
         tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
     }
     if has_resources {
         tools.register(Arc::new(crate::tools::mcp::McpListResourcesTool {
-            manager: inner.mcp.clone(),
+            manager: mcp.clone(),
         }));
         tools.register(Arc::new(crate::tools::mcp::McpReadResourceTool {
-            manager: inner.mcp.clone(),
+            manager: mcp.clone(),
         }));
     }
+    if has_prompts {
+        tools.register(Arc::new(crate::tools::mcp::McpListPromptsTool {
+            manager: mcp.clone(),
+        }));
+        tools.register(Arc::new(crate::tools::mcp::McpGetPromptTool {
+            manager: mcp.clone(),
+        }));
+    }
+}
+
+fn sync_mcp_server_tools(inner: &RuntimeInner, server: &str) {
+    let is_deferred = inner
+        .config
+        .mcp_servers
+        .iter()
+        .find(|(name, _)| name == server)
+        .is_some_and(|(_, cfg)| cfg.is_deferred());
+    let server_tools = inner.mcp.tools_for_server(server);
+    let has_resources = inner.mcp.has_resources();
+    let has_prompts = inner.mcp.has_prompts();
+    let mut tools = inner.tools.write().unwrap();
+    tools.remove_mcp_server(server);
+    for t in server_tools {
+        let adapter: Arc<dyn crate::tools::Tool> = Arc::new(McpToolAdapter {
+            registered: t.clone(),
+            manager: inner.mcp.clone(),
+        });
+        if is_deferred {
+            tools.register_deferred(t.server.clone(), adapter);
+        } else {
+            tools.register_eager_mcp_for_server(t.server.clone(), adapter);
+        }
+    }
+    sync_mcp_helper_tools(&mut tools, &inner.mcp, has_resources, has_prompts);
 }
 
 pub struct SessionHandle {
@@ -747,6 +791,34 @@ impl AgentRuntime {
             host,
         });
         let mcp_cancel = CancellationToken::new();
+        {
+            let inner_weak = Arc::downgrade(&inner);
+            let cancel_notif = mcp_cancel.clone();
+            inner
+                .mcp
+                .set_list_changed_handler(Arc::new(move |server: String| {
+                    if cancel_notif.is_cancelled() {
+                        return;
+                    }
+                    let Some(inner_ref) = inner_weak.upgrade() else {
+                        return;
+                    };
+                    let cancel_task = cancel_notif.clone();
+                    tokio::spawn(async move {
+                        let refreshed = tokio::select! {
+                            biased;
+                            _ = cancel_task.cancelled() => return,
+                            r = inner_ref.mcp.refresh(&server) => r,
+                        };
+                        match refreshed {
+                            Ok(()) => sync_mcp_server_tools(&inner_ref, &server),
+                            Err(e) => {
+                                tracing::warn!(server = %server, "MCP dynamic refresh failed: {e}")
+                            }
+                        }
+                    });
+                }));
+        }
         let mcp_task = if has_enabled_mcp {
             let inner_bg = inner.clone();
             let cancel_bg = mcp_cancel.clone();

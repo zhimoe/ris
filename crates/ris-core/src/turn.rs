@@ -315,6 +315,9 @@ fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String])
     if let Some(deferred_note) = shared.inner.tools.read().unwrap().deferred_catalog_note() {
         combined_extra.push(deferred_note);
     }
+    if let Some(mcp_inst) = shared.inner.mcp.instructions_note() {
+        combined_extra.push(mcp_inst);
+    }
     combined_extra.extend(extra.iter().cloned());
     let ctx = PromptContext {
         workspace: &workspace,
@@ -1901,7 +1904,8 @@ fn tool_presentation_for_name(name: &str) -> ToolPresentation {
         "task" => ToolKind::Task,
         "use_skill" => ToolKind::Skill,
         "update_plan" => ToolKind::Plan,
-        "mcp_search_tools" | "mcp_list_resources" | "mcp_read_resource" => ToolKind::Mcp,
+        "mcp_search_tools" | "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts"
+        | "mcp_get_prompt" => ToolKind::Mcp,
         n if n.starts_with("mcp__") => ToolKind::Mcp,
         _ => ToolKind::Other,
     };
@@ -2082,7 +2086,7 @@ fn tool_produces_untrusted_data(name: &str, effect: ToolEffect) -> bool {
     matches!(name, "web_fetch" | "web_search")
         || effect == ToolEffect::Network
         || name.starts_with("mcp__")
-        || name == "mcp_read_resource"
+        || matches!(name, "mcp_read_resource" | "mcp_get_prompt")
 }
 
 fn apply_untrusted_framing(name: &str, effect: ToolEffect, outcome: &mut ToolOutcome) -> bool {

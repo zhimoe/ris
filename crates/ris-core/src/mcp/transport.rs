@@ -11,6 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 
+pub type NotificationSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[async_trait]
 pub trait Transport: Send + Sync {
     async fn request(
@@ -20,7 +22,48 @@ pub trait Transport: Send + Sync {
         timeout: Duration,
     ) -> Result<Value, McpError>;
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError>;
+    fn set_protocol_version(&self, _version: &str) {}
     async fn close(&self);
+}
+
+pub(crate) fn expand_env_refs(s: &str) -> String {
+    if !s.contains("${") {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 2 < bytes.len()
+            && bytes[i] == b'$'
+            && bytes[i + 1] == b'{'
+            && let Some(rel_end) = s[i + 2..].find('}')
+        {
+            let name = &s[i + 2..i + 2 + rel_end];
+            if is_env_name(name)
+                && let Ok(val) = std::env::var(name)
+            {
+                out.push_str(&val);
+                i += 2 + rel_end + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_env_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first.is_ascii_alphabetic()) {
+        return false;
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 // ---------------------------------------------------------------------------
@@ -39,13 +82,21 @@ pub struct StdioTransport {
 
 impl StdioTransport {
     pub fn spawn(server: &str, cfg: &McpServerConfig) -> Result<Self, McpError> {
+        Self::spawn_with_notifications(server, cfg, None)
+    }
+
+    pub fn spawn_with_notifications(
+        server: &str,
+        cfg: &McpServerConfig,
+        notifications: Option<NotificationSink>,
+    ) -> Result<Self, McpError> {
         let command = cfg
             .command
             .as_deref()
             .ok_or_else(|| McpError::Spawn(format!("server `{server}` has no command")))?;
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(&cfg.args);
-        cmd.envs(&cfg.env);
+        cmd.envs(cfg.env.iter().map(|(k, v)| (k, expand_env_refs(v))));
         if let Some(cwd) = &cfg.cwd {
             cmd.current_dir(cwd);
         }
@@ -96,10 +147,10 @@ impl StdioTransport {
                 let id = v.get("id").and_then(|i| i.as_u64());
                 let is_request_from_server = v.get("method").is_some();
                 if is_request_from_server {
-                    // The server is calling us (ping, roots/list, sampling...).
-                    // Respond to `ping` and politely reject everything else.
+                    let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
                     if let Some(id_val) = v.get("id").cloned() {
-                        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                        // The server is calling us (ping, roots/list, sampling...).
+                        // Respond to `ping` and politely reject everything else.
                         let resp = if method == "ping" {
                             json!({"jsonrpc": "2.0", "id": id_val, "result": {}})
                         } else {
@@ -110,6 +161,10 @@ impl StdioTransport {
                         let mut w = stdin_reader.lock().await;
                         let _ = w.write_all(line.as_bytes()).await;
                         let _ = w.flush().await;
+                    } else if let Some(sink) = &notifications
+                        && !method.is_empty()
+                    {
+                        sink(method);
                     }
                     continue;
                 }
@@ -209,11 +264,21 @@ pub struct HttpTransport {
     headers: Vec<(String, String)>,
     client: reqwest::Client,
     session_id: Mutex<Option<String>>,
+    protocol_version: Mutex<Option<String>>,
+    notifications: Option<NotificationSink>,
     next_id: AtomicU64,
 }
 
 impl HttpTransport {
     pub fn new(server: &str, cfg: &McpServerConfig) -> Result<Self, McpError> {
+        Self::new_with_notifications(server, cfg, None)
+    }
+
+    pub fn new_with_notifications(
+        server: &str,
+        cfg: &McpServerConfig,
+        notifications: Option<NotificationSink>,
+    ) -> Result<Self, McpError> {
         let url = cfg
             .url
             .clone()
@@ -229,10 +294,12 @@ impl HttpTransport {
             headers: cfg
                 .headers
                 .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .map(|(k, v)| (k.clone(), expand_env_refs(v)))
                 .collect(),
             client,
             session_id: Mutex::new(None),
+            protocol_version: Mutex::new(None),
+            notifications,
             next_id: AtomicU64::new(1),
         })
     }
@@ -242,6 +309,9 @@ impl HttpTransport {
         req = req.header("accept", "application/json, text/event-stream");
         if let Some(sid) = self.session_id.lock().unwrap().clone() {
             req = req.header("mcp-session-id", sid);
+        }
+        if let Some(ver) = self.protocol_version.lock().unwrap().clone() {
+            req = req.header("mcp-protocol-version", ver);
         }
         for (k, v) in &self.headers {
             req = req.header(k.as_str(), v.as_str());
@@ -309,6 +379,13 @@ impl Transport for HttpTransport {
                         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                             continue;
                         };
+                        if v.get("id").is_none()
+                            && let Some(notif_method) = v.get("method").and_then(|m| m.as_str())
+                            && let Some(sink) = &self.notifications
+                        {
+                            sink(notif_method);
+                            continue;
+                        }
                         if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
                             if let Some(err) = v.get("error") {
                                 return Err(rpc_error_from_value(err));
@@ -388,10 +465,19 @@ impl Transport for HttpTransport {
         }
     }
 
+    fn set_protocol_version(&self, version: &str) {
+        if !version.is_empty() {
+            *self.protocol_version.lock().unwrap() = Some(version.to_string());
+        }
+    }
+
     async fn close(&self) {
         let sid = self.session_id.lock().unwrap().take();
         if let Some(sid) = sid {
             let mut req = self.client.delete(&self.url).header("mcp-session-id", sid);
+            if let Some(ver) = self.protocol_version.lock().unwrap().clone() {
+                req = req.header("mcp-protocol-version", ver);
+            }
             for (k, v) in &self.headers {
                 req = req.header(k.as_str(), v.as_str());
             }

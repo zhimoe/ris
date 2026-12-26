@@ -1,10 +1,13 @@
 use super::error::McpError;
 use super::transport::Transport;
+use ris_wire::InputImage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+const MAX_MCP_IMAGES_BASE64_BYTES: usize = 11_184_810; // ~8 MiB raw image data
+const MAX_MCP_SERVER_INSTRUCTIONS_CHARS: usize = 4096;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct McpToolAnnotations {
@@ -127,6 +130,40 @@ impl McpCallResult {
         }
         text
     }
+
+    /// Extract supported multimodal image items (`image/png`, `image/jpeg`,
+    /// `image/gif`, `image/webp`) bounded to ~8 MiB total.
+    pub fn extract_images(&self) -> Vec<InputImage> {
+        let mut images = Vec::new();
+        let mut total_b64 = 0usize;
+        for item in &self.content {
+            if item.get("type").and_then(|t| t.as_str()) != Some("image") {
+                continue;
+            }
+            let Some(mime) = item.get("mimeType").and_then(|m| m.as_str()) else {
+                continue;
+            };
+            if !matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                continue;
+            }
+            let Some(raw_data) = item.get("data").and_then(|d| d.as_str()) else {
+                continue;
+            };
+            let cleaned: String = raw_data.chars().filter(|c| !c.is_whitespace()).collect();
+            if cleaned.is_empty() || total_b64 + cleaned.len() > MAX_MCP_IMAGES_BASE64_BYTES {
+                continue;
+            }
+            total_b64 += cleaned.len();
+            images.push(InputImage {
+                media_type: mime.to_string(),
+                data: cleaned,
+            });
+        }
+        images
+    }
 }
 
 pub struct McpClient {
@@ -136,6 +173,7 @@ pub struct McpClient {
     pub protocol_version: String,
     pub server_info: Value,
     pub capabilities: Value,
+    pub instructions: Option<String>,
 }
 
 impl McpClient {
@@ -162,6 +200,13 @@ impl McpClient {
             .get("capabilities")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let instructions = res
+            .get("instructions")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| ris_wire::truncate_chars(s, MAX_MCP_SERVER_INSTRUCTIONS_CHARS));
+        transport.set_protocol_version(&protocol_version);
         transport.notify("notifications/initialized", None).await?;
         Ok(Self {
             server,
@@ -170,6 +215,7 @@ impl McpClient {
             protocol_version,
             server_info,
             capabilities,
+            instructions,
         })
     }
 
@@ -209,14 +255,30 @@ impl McpClient {
     }
 
     pub async fn list_resources(&self) -> Result<Vec<McpResource>, McpError> {
-        let res = self.request("resources/list", json!({})).await?;
         let mut out = Vec::new();
-        if let Some(arr) = res.get("resources").and_then(|r| r.as_array()) {
-            for v in arr {
-                if let Ok(r) = serde_json::from_value::<McpResource>(v.clone()) {
-                    out.push(r);
+        let mut cursor: Option<String> = None;
+        for _ in 0..50 {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let res = self.request("resources/list", params).await?;
+            if let Some(arr) = res.get("resources").and_then(|r| r.as_array()) {
+                for v in arr {
+                    if let Ok(r) = serde_json::from_value::<McpResource>(v.clone()) {
+                        out.push(r);
+                    }
                 }
             }
+            let next = res
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+            if next.is_none() || next == cursor {
+                break;
+            }
+            cursor = next;
         }
         Ok(out)
     }
@@ -226,14 +288,30 @@ impl McpClient {
     }
 
     pub async fn list_prompts(&self) -> Result<Vec<McpPrompt>, McpError> {
-        let res = self.request("prompts/list", json!({})).await?;
         let mut out = Vec::new();
-        if let Some(arr) = res.get("prompts").and_then(|p| p.as_array()) {
-            for v in arr {
-                if let Ok(p) = serde_json::from_value::<McpPrompt>(v.clone()) {
-                    out.push(p);
+        let mut cursor: Option<String> = None;
+        for _ in 0..50 {
+            let params = match &cursor {
+                Some(c) => json!({"cursor": c}),
+                None => json!({}),
+            };
+            let res = self.request("prompts/list", params).await?;
+            if let Some(arr) = res.get("prompts").and_then(|p| p.as_array()) {
+                for v in arr {
+                    if let Ok(p) = serde_json::from_value::<McpPrompt>(v.clone()) {
+                        out.push(p);
+                    }
                 }
             }
+            let next = res
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+            if next.is_none() || next == cursor {
+                break;
+            }
+            cursor = next;
         }
         Ok(out)
     }

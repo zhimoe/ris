@@ -675,6 +675,9 @@ fn render_text_event(
                     "mcp_read_resource" => {
                         arguments.get("uri").and_then(|p| p.as_str()).unwrap_or("")
                     }
+                    "mcp_get_prompt" => {
+                        arguments.get("name").and_then(|p| p.as_str()).unwrap_or("")
+                    }
                     _ => "",
                 };
                 eprintln!("[tool] {name} {}", ris_wire::truncate_chars(summary, 90));

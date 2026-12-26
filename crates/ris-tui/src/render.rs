@@ -579,7 +579,8 @@ fn tool_kind_for(presentation: Option<&ToolPresentation>, name: &str) -> ToolKin
         "task" => ToolKind::Task,
         "use_skill" => ToolKind::Skill,
         "update_plan" => ToolKind::Plan,
-        "mcp_search_tools" | "mcp_list_resources" | "mcp_read_resource" => ToolKind::Mcp,
+        "mcp_search_tools" | "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts"
+        | "mcp_get_prompt" => ToolKind::Mcp,
         n if n.starts_with("mcp__") => ToolKind::Mcp,
         _ => ToolKind::Other,
     })

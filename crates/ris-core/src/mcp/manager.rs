@@ -1,11 +1,14 @@
 use super::client::{McpCallResult, McpClient, McpPrompt, McpResource, McpTool};
 use super::config::McpServerConfig;
 use super::error::McpError;
-use super::transport::{HttpTransport, StdioTransport, Transport};
+use super::transport::{HttpTransport, NotificationSink, StdioTransport, Transport};
 use futures::future::join_all;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+
+const MAX_MCP_TOTAL_INSTRUCTIONS_CHARS: usize = 12_288;
+pub type ListChangedHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct RegisteredMcpTool {
@@ -31,6 +34,7 @@ pub struct ServerState {
 pub struct McpManager {
     clients: RwLock<HashMap<String, Arc<ServerState>>>,
     warnings: RwLock<Vec<String>>,
+    on_list_changed: RwLock<Option<ListChangedHandler>>,
 }
 
 impl Default for McpManager {
@@ -44,7 +48,27 @@ impl McpManager {
         Self {
             clients: RwLock::new(HashMap::new()),
             warnings: RwLock::new(Vec::new()),
+            on_list_changed: RwLock::new(None),
         }
+    }
+
+    pub fn set_list_changed_handler(&self, handler: ListChangedHandler) {
+        *self.on_list_changed.write().unwrap() = Some(handler);
+    }
+
+    fn notification_sink(&self, server: &str) -> Option<NotificationSink> {
+        let handler = self.on_list_changed.read().unwrap().clone()?;
+        let server_name = server.to_string();
+        Some(Arc::new(move |method: &str| {
+            if matches!(
+                method,
+                "notifications/tools/list_changed"
+                    | "notifications/resources/list_changed"
+                    | "notifications/prompts/list_changed"
+            ) {
+                handler(server_name.clone());
+            }
+        }))
     }
 
     /// Connect to all enabled servers concurrently. Failures are captured as
@@ -59,9 +83,12 @@ impl McpManager {
         if enabled.is_empty() {
             return Vec::new();
         }
-        let outcomes = join_all(enabled.into_iter().map(|(name, cfg)| async move {
-            let res = Self::dial_server(&name, &cfg).await;
-            (name, res)
+        let outcomes = join_all(enabled.into_iter().map(|(name, cfg)| {
+            let sink = self.notification_sink(&name);
+            async move {
+                let res = Self::dial_server(&name, &cfg, sink).await;
+                (name, res)
+            }
         }))
         .await;
 
@@ -84,7 +111,8 @@ impl McpManager {
     }
 
     pub async fn connect_server(&self, name: &str, cfg: &McpServerConfig) -> Result<(), McpError> {
-        let fetched = Self::dial_server(name, cfg).await?;
+        let sink = self.notification_sink(name);
+        let fetched = Self::dial_server(name, cfg, sink).await?;
         self.install_server(name, fetched);
         Ok(())
     }
@@ -92,6 +120,7 @@ impl McpManager {
     async fn dial_server(
         name: &str,
         cfg: &McpServerConfig,
+        notifications: Option<NotificationSink>,
     ) -> Result<
         (
             Arc<McpClient>,
@@ -103,9 +132,17 @@ impl McpManager {
     > {
         let timeout = cfg.timeout();
         let transport: Box<dyn Transport> = if cfg.command.is_some() {
-            Box::new(StdioTransport::spawn(name, cfg)?)
+            Box::new(StdioTransport::spawn_with_notifications(
+                name,
+                cfg,
+                notifications,
+            )?)
         } else if cfg.url.is_some() {
-            Box::new(HttpTransport::new(name, cfg)?)
+            Box::new(HttpTransport::new_with_notifications(
+                name,
+                cfg,
+                notifications,
+            )?)
         } else {
             return Err(McpError::Unsupported(format!(
                 "server `{name}` has neither command nor url"
@@ -321,6 +358,101 @@ impl McpManager {
                 "resource `{uri}` is advertised by multiple servers ({}); specify `server` explicitly",
                 matches.join(", ")
             ))),
+        }
+    }
+
+    pub fn tools_for_server(&self, server: &str) -> Vec<RegisteredMcpTool> {
+        self.clients
+            .read()
+            .unwrap()
+            .get(server)
+            .map(|s| s.tools.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn has_prompts(&self) -> bool {
+        self.clients
+            .read()
+            .unwrap()
+            .values()
+            .any(|s| !s.prompts.is_empty())
+    }
+
+    pub fn prompts(&self, server_filter: Option<&str>) -> Vec<(String, McpPrompt)> {
+        let map = self.clients.read().unwrap();
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        let mut out = Vec::new();
+        for name in names {
+            if let Some(filter) = server_filter
+                && !name.eq_ignore_ascii_case(filter.trim())
+            {
+                continue;
+            }
+            for p in &map[name].prompts {
+                out.push((name.clone(), p.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn resolve_prompt_server(&self, prompt_name: &str) -> Result<String, McpError> {
+        let map = self.clients.read().unwrap();
+        let mut matches: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| s.prompts.iter().any(|p| p.name == prompt_name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        matches.sort();
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => {
+                if map.len() == 1 {
+                    Ok(map.keys().next().unwrap().clone())
+                } else {
+                    Err(McpError::NotConnected(format!(
+                        "prompt `{prompt_name}` was not found in advertised MCP prompts; specify `server` explicitly"
+                    )))
+                }
+            }
+            _ => Err(McpError::Unsupported(format!(
+                "prompt `{prompt_name}` is advertised by multiple servers ({}); specify `server` explicitly",
+                matches.join(", ")
+            ))),
+        }
+    }
+
+    /// Bounded, sorted usage instructions provided by connected MCP servers
+    /// during `initialize`, formatted for injection at the volatile prompt tail.
+    pub fn instructions_note(&self) -> Option<String> {
+        let map = self.clients.read().unwrap();
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        let mut out = String::new();
+        for name in names {
+            let Some(inst) = map[name].client.instructions.as_deref() else {
+                continue;
+            };
+            if inst.is_empty() {
+                continue;
+            }
+            if out.is_empty() {
+                out.push_str("## MCP server instructions\nServer-provided usage hints from connected MCP servers (user and system instructions take priority):\n");
+            }
+            let block = format!("\n### {name}\n{inst}\n");
+            if out.chars().count() + block.chars().count() > MAX_MCP_TOTAL_INSTRUCTIONS_CHARS {
+                let rem = MAX_MCP_TOTAL_INSTRUCTIONS_CHARS.saturating_sub(out.chars().count());
+                if rem > 64 {
+                    out.push_str(&ris_wire::truncate_chars(&block, rem));
+                }
+                break;
+            }
+            out.push_str(&block);
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.trim_end().to_string())
         }
     }
 
