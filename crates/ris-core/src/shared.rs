@@ -16,7 +16,7 @@ use crate::store::{
 };
 use crate::tools::ProgressFn;
 use ris_wire::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
@@ -32,6 +32,11 @@ const BROADCAST_CAP: usize = 2048;
 struct HubInner {
     next_seq: u64,
     backlog: VecDeque<AgentEvent>,
+    /// Sequence numbers that were allocated for a durable commit that failed
+    /// before publication, when a later concurrent event already advanced
+    /// `next_seq`. Tracks non-existent seqs so live subscribers don't mistake
+    /// rolled-back allocations for dropped broadcast events.
+    aborted_seqs: BTreeSet<u64>,
 }
 
 pub struct EventHub {
@@ -89,7 +94,9 @@ impl EventSubscription {
             .front()
             .map(|e| e.seq)
             .unwrap_or(inner.next_seq + 1);
-        if oldest > needed_start {
+        if oldest > needed_start
+            && (needed_start..oldest.min(until_seq)).any(|s| !inner.aborted_seqs.contains(&s))
+        {
             return false;
         }
         let missing: Vec<AgentEvent> = inner
@@ -98,7 +105,8 @@ impl EventSubscription {
             .filter(|e| e.seq > self.cursor && e.seq < until_seq)
             .cloned()
             .collect();
-        if missing.len() as u64 != until_seq - needed_start {
+        let aborted_in_range = inner.aborted_seqs.range(needed_start..until_seq).count() as u64;
+        if missing.len() as u64 + aborted_in_range != until_seq - needed_start {
             return false;
         }
         drop(inner);
@@ -218,7 +226,11 @@ impl EventHub {
             }
         }
         Self {
-            inner: Arc::new(StdMutex::new(HubInner { next_seq, backlog })),
+            inner: Arc::new(StdMutex::new(HubInner {
+                next_seq,
+                backlog,
+                aborted_seqs: BTreeSet::new(),
+            })),
             tx,
         }
     }
@@ -243,6 +255,40 @@ impl EventHub {
         }
     }
 
+    /// Reclaim or mark sequence numbers from an uncommitted `allocate()` whose
+    /// durable storage write failed before publication.
+    pub fn discard_allocated(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        // Fast path: if these seqs are contiguous at the tip of `next_seq`
+        // (nothing interleaved), roll `next_seq` back cleanly.
+        let mut sorted = seqs.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let first = sorted[0];
+        let last = *sorted.last().unwrap();
+        if last == inner.next_seq && (last - first + 1) as usize == sorted.len() {
+            inner.next_seq = first.saturating_sub(1);
+            // Also trim any trailing aborted seqs that now sit at the tip.
+            while inner.next_seq > 0 {
+                let cur = inner.next_seq;
+                if !inner.aborted_seqs.remove(&cur) {
+                    break;
+                }
+                inner.next_seq -= 1;
+            }
+            return;
+        }
+        for s in sorted {
+            inner.aborted_seqs.insert(s);
+        }
+        if let Some(oldest) = inner.backlog.front().map(|e| e.seq) {
+            inner.aborted_seqs.retain(|&s| s >= oldest);
+        }
+    }
+
     /// Publish a previously allocated event after durable storage commit.
     pub fn publish_allocated(&self, ev: AgentEvent) -> AgentEvent {
         let mut inner = self.inner.lock().unwrap();
@@ -252,6 +298,9 @@ impl EventHub {
         inner.backlog.push_back(ev.clone());
         while inner.backlog.len() > BACKLOG_CAP {
             inner.backlog.pop_front();
+        }
+        if let Some(oldest) = inner.backlog.front().map(|e| e.seq) {
+            inner.aborted_seqs.retain(|&s| s >= oldest);
         }
         let _ = self.tx.send(ev.clone());
         ev
@@ -471,6 +520,7 @@ impl SharedSession {
             .commit_submission(&sid, &rt, std::slice::from_ref(&ev))
             .await
         {
+            self.hub.discard_allocated(&[ev.seq]);
             self.record_persist_failure(format!("failed to persist durable event: {e}"));
             return Err(e.into());
         }
@@ -963,6 +1013,7 @@ impl SharedSession {
             created_at: now_ms(),
             durable,
             idempotency_key,
+            output_schema: None,
         };
         let queue = {
             let mut st = self.state.lock().unwrap();
@@ -996,6 +1047,7 @@ impl SharedSession {
             created_at: now_ms(),
             durable: false,
             idempotency_key,
+            output_schema: None,
         };
         steering.lock().unwrap().push_back(input.clone());
         let queue = {

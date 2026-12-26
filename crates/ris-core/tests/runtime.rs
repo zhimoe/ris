@@ -1812,6 +1812,10 @@ struct FaultyStore {
     inner: ris_core::store::JsonlStore,
     fail_append: std::sync::atomic::AtomicBool,
     fail_meta: std::sync::atomic::AtomicBool,
+    fail_save_runtime_state: std::sync::atomic::AtomicBool,
+    fail_commit_submission: std::sync::atomic::AtomicBool,
+    fail_commit_turn_started: std::sync::atomic::AtomicBool,
+    fail_commit_turn_completed: std::sync::atomic::AtomicBool,
 }
 
 impl FaultyStore {
@@ -1820,6 +1824,10 @@ impl FaultyStore {
             inner: ris_core::store::JsonlStore::new(root),
             fail_append: std::sync::atomic::AtomicBool::new(false),
             fail_meta: std::sync::atomic::AtomicBool::new(false),
+            fail_save_runtime_state: std::sync::atomic::AtomicBool::new(false),
+            fail_commit_submission: std::sync::atomic::AtomicBool::new(false),
+            fail_commit_turn_started: std::sync::atomic::AtomicBool::new(false),
+            fail_commit_turn_completed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -1882,6 +1890,80 @@ impl SessionStore for FaultyStore {
         data: &[u8],
     ) -> Result<std::path::PathBuf, ris_core::store::StoreError> {
         self.inner.write_spill(id, name, data).await
+    }
+    async fn load_runtime_state(
+        &self,
+        id: &SessionId,
+    ) -> Result<ris_core::store::SessionRuntimeState, ris_core::store::StoreError> {
+        self.inner.load_runtime_state(id).await
+    }
+    async fn save_runtime_state(
+        &self,
+        id: &SessionId,
+        state: &ris_core::store::SessionRuntimeState,
+    ) -> Result<(), ris_core::store::StoreError> {
+        if self
+            .fail_save_runtime_state
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ris_core::store::StoreError::Io(
+                "injected save_runtime_state failure".into(),
+            ));
+        }
+        self.inner.save_runtime_state(id, state).await
+    }
+    async fn append_event(
+        &self,
+        id: &SessionId,
+        event: &AgentEvent,
+    ) -> Result<(), ris_core::store::StoreError> {
+        self.inner.append_event(id, event).await
+    }
+    async fn load_events(
+        &self,
+        id: &SessionId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<AgentEvent>, ris_core::store::StoreError> {
+        self.inner.load_events(id, after_seq, limit).await
+    }
+    async fn commit_submission(
+        &self,
+        id: &SessionId,
+        state: &ris_core::store::SessionRuntimeState,
+        events: &[AgentEvent],
+    ) -> Result<(), ris_core::store::StoreError> {
+        if self
+            .fail_commit_submission
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ris_core::store::StoreError::Io(
+                "injected commit_submission failure".into(),
+            ));
+        }
+        if self
+            .fail_commit_turn_started
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && events
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::TurnStarted { .. }))
+        {
+            return Err(ris_core::store::StoreError::Io(
+                "injected TurnStarted commit failure".into(),
+            ));
+        }
+        if self
+            .fail_commit_turn_completed
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && events
+                .iter()
+                .any(|e| matches!(e.payload, EventPayload::TurnCompleted(_)))
+        {
+            return Err(ris_core::store::StoreError::Io(
+                "injected TurnCompleted commit failure".into(),
+            ));
+        }
+        self.inner.commit_submission(id, state, events).await
     }
 }
 
@@ -3469,4 +3551,995 @@ async fn git_inspect_rejects_revision_flags_in_plan() {
         matches!(&tool_calls(&snap)[0].kind,ItemKind::ToolCall{output:Some(text),is_error:true,..} if text.contains("single commit"))
     );
     assert!(!ws.path().join("surprise").exists());
+}
+
+#[tokio::test]
+async fn queue_start_failure_preserves_order_revision_and_consumes_once_on_recovery() {
+    use std::sync::atomic::Ordering;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo ok || git reset --hard"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("turn-1-done"),
+    ]);
+    let store = Arc::new(FaultyStore::new(data.clone()));
+    let rt = AgentRuntime::new_with_store(cfg, vec![mock.clone()], store.clone())
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    // Start turn 1 and wait for approval so we can queue two durable inputs.
+    rt.submit(&sid, submit_req("turn-1")).await.unwrap();
+    let approval_id = loop {
+        let ev = sub.recv().await.unwrap();
+        if let EventPayload::ApprovalRequested { request: req } = ev.payload {
+            break req.request_id;
+        }
+    };
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "queued-1".into(),
+            mode: SubmitMode::Enqueue,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "queued-2".into(),
+            mode: SubmitMode::Enqueue,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let before = rt.snapshot(&sid).await.unwrap();
+    let rev_before = before.queue.revision;
+    assert_eq!(
+        before
+            .queue
+            .followups
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["queued-1", "queued-2"]
+    );
+
+    // Inject TurnStarted failure before allowing turn 1 to finish.
+    store.fail_commit_turn_started.store(true, Ordering::SeqCst);
+    rt.approve(&sid, approval_id, ApprovalChoice::AllowOnce)
+        .await
+        .unwrap();
+    let (_events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Completed);
+
+    // Wait for the error notice emitted when starting queued-1 fails.
+    let mut saw_error_notice = false;
+    let mut saw_false_queue_update = false;
+    let mut saw_false_turn_start = false;
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_millis(50), sub.recv()).await {
+            Ok(Some(ev)) => match ev.payload {
+                EventPayload::Notice {
+                    level: NoticeLevel::Error,
+                    message,
+                } if message.contains("queued turn") => {
+                    saw_error_notice = true;
+                    break;
+                }
+                EventPayload::QueueUpdated { .. } => saw_false_queue_update = true,
+                EventPayload::TurnStarted { .. } => saw_false_turn_start = true,
+                _ => {}
+            },
+            _ => break,
+        }
+    }
+    assert!(
+        saw_error_notice,
+        "failed queued turn start must report an error notice"
+    );
+    assert!(
+        !saw_false_queue_update,
+        "failed dequeue must not emit QueueUpdated"
+    );
+    assert!(
+        !saw_false_turn_start,
+        "failed dequeue must not emit TurnStarted"
+    );
+
+    let after = rt.snapshot(&sid).await.unwrap();
+    assert!(!after.running);
+    assert_eq!(after.queue.revision, rev_before);
+    assert_eq!(
+        after
+            .queue
+            .followups
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["queued-1", "queued-2"]
+    );
+    rt.shutdown().await;
+
+    // Crash recovery with TurnStarted still failing: order and revision must remain intact.
+    let cfg2 = build_config(ws.path(), |_| {}).await;
+    let mock2 = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    let store2 = Arc::new(FaultyStore::new(data.clone()));
+    store2
+        .fail_commit_turn_started
+        .store(true, Ordering::SeqCst);
+    let rt2 = AgentRuntime::new_with_store(cfg2, vec![mock2.clone()], store2.clone())
+        .await
+        .unwrap();
+    rt2.load_session(&sid).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let recovered_fail = rt2.snapshot(&sid).await.unwrap();
+    assert!(!recovered_fail.running);
+    assert_eq!(recovered_fail.queue.revision, rev_before);
+    assert_eq!(
+        recovered_fail
+            .queue
+            .followups
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["queued-1", "queued-2"]
+    );
+    assert!(mock2.requests().is_empty());
+    rt2.shutdown().await;
+
+    // Healthy restart: both queued inputs are consumed in order, exactly once each.
+    let cfg3 = build_config(ws.path(), |_| {}).await;
+    let mock3 = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock3.push_turns(vec![
+        ScriptedTurn::text("reply-q1"),
+        ScriptedTurn::text("reply-q2"),
+    ]);
+    let rt3 = AgentRuntime::new_with_providers(cfg3, vec![mock3.clone()])
+        .await
+        .unwrap();
+    rt3.load_session(&sid).await.unwrap();
+    for _ in 0..200 {
+        let s = rt3.snapshot(&sid).await.unwrap();
+        if !s.running && s.queue.followups.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let final_snap = rt3.snapshot(&sid).await.unwrap();
+    assert!(final_snap.queue.followups.is_empty());
+    assert_eq!(mock3.requests().len(), 2);
+    let replies: Vec<String> = final_snap
+        .items
+        .iter()
+        .filter_map(|it| match &it.kind {
+            ItemKind::AgentMessage { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies, vec!["turn-1-done", "reply-q1", "reply-q2"]);
+    rt3.shutdown().await;
+}
+
+#[tokio::test]
+async fn queue_mutation_persist_failure_returns_error_and_preserves_state() {
+    use std::sync::atomic::Ordering;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo ok || git reset --hard"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+    ]);
+    let store = Arc::new(FaultyStore::new(data.clone()));
+    let rt = AgentRuntime::new_with_store(cfg, vec![mock], store.clone())
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    rt.submit(&sid, submit_req("hold")).await.unwrap();
+    loop {
+        if matches!(
+            sub.recv().await.unwrap().payload,
+            EventPayload::ApprovalRequested { .. }
+        ) {
+            break;
+        }
+    }
+    let q_follow = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "follow-1".into(),
+                mode: SubmitMode::Enqueue,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let q_steer = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "steer-1".into(),
+                mode: SubmitMode::StartOrSteer,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let follow_id = q_follow.queue_id().unwrap().to_string();
+    let steer_id = q_steer.queue_id().unwrap().to_string();
+
+    // Drain queued events so we can assert none are emitted during failed mutations.
+    while tokio::time::timeout(Duration::from_millis(20), sub.recv())
+        .await
+        .is_ok()
+    {}
+
+    let snap_before = rt.snapshot(&sid).await.unwrap();
+    let rev_before = snap_before.queue.revision;
+
+    // Inject commit_submission failure for edit, remove, and clear.
+    store.fail_commit_submission.store(true, Ordering::SeqCst);
+
+    let edit_err = rt
+        .edit_queued(&sid, &follow_id, "edited".into(), Some(rev_before))
+        .await
+        .unwrap_err();
+    assert!(matches!(edit_err, RuntimeError::Storage(_)), "{edit_err:?}");
+
+    let edit_steer_err = rt
+        .edit_queued(&sid, &steer_id, "edited-steer".into(), Some(rev_before))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(edit_steer_err, RuntimeError::Storage(_)),
+        "{edit_steer_err:?}"
+    );
+
+    let remove_err = rt
+        .remove_queued_checked(&sid, &follow_id, Some(rev_before))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(remove_err, RuntimeError::Storage(_)),
+        "{remove_err:?}"
+    );
+
+    let clear_err = rt.clear_queue(&sid, Some(rev_before)).await.unwrap_err();
+    assert!(
+        matches!(clear_err, RuntimeError::Storage(_)),
+        "{clear_err:?}"
+    );
+
+    // No QueueUpdated event was emitted and snapshot state is completely preserved.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), sub.recv())
+            .await
+            .is_err(),
+        "failed queue mutations must not publish events"
+    );
+    let snap_after = rt.snapshot(&sid).await.unwrap();
+    assert_eq!(snap_after.queue, snap_before.queue);
+    rt.shutdown().await;
+
+    // Disk matches original state (leftover steering demoted ahead of follow-1 on recovery).
+    let cfg2 = build_config(ws.path(), |_| {}).await;
+    let rt2 = AgentRuntime::new_with_providers(cfg2, vec![])
+        .await
+        .unwrap();
+    let disk_rt = ris_core::store::JsonlStore::new(data)
+        .load_runtime_state(&sid)
+        .await
+        .unwrap();
+    assert_eq!(disk_rt.queue.followups.len(), 1);
+    assert_eq!(disk_rt.queue.followups[0].text, "follow-1");
+    assert_eq!(disk_rt.queue.steering.len(), 1);
+    assert_eq!(disk_rt.queue.steering[0].text, "steer-1");
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn persistence_failure_on_final_commit_emits_failed_and_skips_followup() {
+    use std::sync::atomic::Ordering;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo ok || git reset --hard"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+        ScriptedTurn::text("followup-must-not-run"),
+    ]);
+    let store = Arc::new(FaultyStore::new(data.clone()));
+    let rt = AgentRuntime::new_with_store(cfg, vec![mock.clone()], store.clone())
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    rt.submit(&sid, submit_req("first")).await.unwrap();
+    let approval_id = loop {
+        let ev = sub.recv().await.unwrap();
+        if let EventPayload::ApprovalRequested { request: req } = ev.payload {
+            break req.request_id;
+        }
+    };
+    // Queue a non-durable follow-up AND a durable enqueue while the turn is running.
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "followup-after".into(),
+            mode: SubmitMode::StartOrQueue,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "durable-after".into(),
+            mode: SubmitMode::Enqueue,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Only fail the final TurnCompleted commit!
+    store
+        .fail_commit_turn_completed
+        .store(true, Ordering::SeqCst);
+    rt.approve(&sid, approval_id, ApprovalChoice::AllowOnce)
+        .await
+        .unwrap();
+    let (events, done) = collect_turn(&mut sub).await;
+    assert_eq!(done.status, TurnStatus::Failed, "{done:?}");
+    assert!(
+        done.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("persistence failure"),
+        "{done:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::Notice {
+            level: NoticeLevel::Error,
+            message,
+        } if message.contains("persistence failure")
+    )));
+
+    // Wait briefly to confirm neither queued item is erroneously consumed.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let runs = rt.runs(&sid).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunStatus::Failed);
+    assert!(
+        runs[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("persistence failure")
+    );
+    let snap_after = rt.snapshot(&sid).await.unwrap();
+    assert!(!snap_after.running);
+    assert_eq!(snap_after.queue.followups.len(), 2);
+    // Only the two model rounds of turn 1 ran (tool call + final text), not the follow-up.
+    assert_eq!(mock.requests().len(), 2);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn recover_save_failure_refuses_actor_and_reloads_cleanly() {
+    use std::sync::atomic::Ordering;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let raw_store = ris_core::store::JsonlStore::new(data.clone());
+    let sid = SessionId::new();
+    let now = now_ms();
+    let meta = SessionMeta {
+        id: sid.clone(),
+        title: "crashed".into(),
+        cwd: ws.path().display().to_string(),
+        created_at: now,
+        updated_at: now,
+        parent: None,
+        provider: "mock".into(),
+        model: "mock".into(),
+        effort: None,
+        mode: PermissionMode::Default,
+        leaf: None,
+        leaf_authoritative: false,
+        todos: vec![],
+        usage: Usage::default(),
+        cost_usd: 0.0,
+    };
+    raw_store.create(meta).await.unwrap();
+    let mut crashed_rt = ris_core::store::SessionRuntimeState::default();
+    crashed_rt.runs.push(RunRecord {
+        turn_id: TurnId::from("turn_crashed"),
+        session_id: sid.clone(),
+        status: RunStatus::Running,
+        trigger: "user".into(),
+        text: "side effect turn".into(),
+        images: vec![],
+        idempotency_key: None,
+        output_schema: None,
+        parent_turn_id: None,
+        lease_owner: Some("pid-old".into()),
+        lease_expires_at: None,
+        error: None,
+        side_effect_uncertain: false,
+        pending_tool_intents: vec![ToolIntent {
+            call_id: CallId::from("call_1"),
+            tool: "shell".into(),
+            args_digest: "abc".into(),
+            side_effecting: true,
+            started_at: now,
+            completed_at: None,
+        }],
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+    });
+    crashed_rt.goal = Some(GoalState {
+        id: "goal_crashed".into(),
+        session_id: sid.clone(),
+        goal: "finish".into(),
+        verify_command: None,
+        status: GoalStatus::Running,
+        cycle: 1,
+        max_cycles: 5,
+        total_steps: 1,
+        total_tool_calls: 0,
+        total_cost_usd: 0.0,
+        milestones: vec![],
+        dead_ends: vec![],
+        last_verify_ok: false,
+        last_verify_summary: None,
+        last_error: None,
+        started_at: now,
+        updated_at: now,
+    });
+    crashed_rt.queue.followups.push(QueuedInput {
+        id: "q_durable".into(),
+        text: "durable after crash".into(),
+        images: vec![],
+        created_at: now,
+        durable: true,
+        idempotency_key: None,
+        output_schema: None,
+    });
+    raw_store
+        .save_runtime_state(&sid, &crashed_rt)
+        .await
+        .unwrap();
+
+    // First load fails to persist reconciled recovery state -> must error and not spawn actor.
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![ScriptedTurn::text("durable-reply")]);
+    let store = Arc::new(FaultyStore::new(data.clone()));
+    store.fail_save_runtime_state.store(true, Ordering::SeqCst);
+    let rt = AgentRuntime::new_with_store(cfg, vec![mock.clone()], store.clone())
+        .await
+        .unwrap();
+    let err = match rt.load_session(&sid).await {
+        Ok(_) => panic!("expected load_session to fail when recovery save fails"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, RuntimeError::Storage(_)), "{err:?}");
+    assert_eq!(rt.diagnostics().await.resident_actors, 0);
+    assert!(
+        rt.goal_status(&sid).is_none(),
+        "failed recovery must not leave restored goal in memory"
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        mock.requests().is_empty(),
+        "queued turns must not start when recovery persistence failed"
+    );
+
+    // Clear storage failure -> load_session now succeeds, persists Interrupted + uncertain,
+    // blocks goal, does not replay the interrupted turn, and runs the durable enqueue once.
+    store.fail_save_runtime_state.store(false, Ordering::SeqCst);
+    rt.load_session(&sid).await.unwrap();
+    for _ in 0..200 {
+        let s = rt.snapshot(&sid).await.unwrap();
+        if !s.running && s.queue.followups.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let runs = rt.runs(&sid).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].turn_id, TurnId::from("turn_crashed"));
+    assert_eq!(runs[0].status, RunStatus::Interrupted);
+    assert!(runs[0].side_effect_uncertain);
+    assert_eq!(runs[1].trigger, "enqueue");
+    assert_eq!(runs[1].status, RunStatus::Completed);
+    assert_eq!(rt.goal_status(&sid).unwrap().status, GoalStatus::Blocked);
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "only durable enqueue should run, never the uncertain interrupted turn"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn output_schema_preserved_across_immediate_queue_recovery_retry_and_legacy_records() {
+    let schema = json!({
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+            "ok": { "type": "boolean" }
+        }
+    });
+
+    // Legacy QueuedInput and RunRecord JSON without `output_schema` deserialize cleanly.
+    let legacy_q: QueuedInput = serde_json::from_value(json!({
+        "id": "q_legacy",
+        "text": "hello",
+        "created_at": 1
+    }))
+    .unwrap();
+    assert_eq!(legacy_q.output_schema, None);
+    let legacy_run: RunRecord = serde_json::from_value(json!({
+        "turn_id": "turn_legacy",
+        "session_id": "sess_legacy",
+        "status": "failed",
+        "trigger": "user",
+        "text": "hello",
+        "created_at": 1,
+        "updated_at": 2
+    }))
+    .unwrap();
+    assert_eq!(legacy_run.output_schema, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let (rt, _mock) = setup(
+        ws.path(),
+        vec![
+            // Turn 1 (immediate): pauses on approval so we can queue + steer while busy.
+            ScriptedTurn::new()
+                .with_tool("shell", json!({"command": "echo hi || git reset --hard"}))
+                .with_stop(StopReason::ToolUse),
+            ScriptedTurn::text(r#"{"ok": true}"#),
+            // Turn 2 (queued StartOrQueue): invalid JSON -> must fail schema validation!
+            ScriptedTurn::text("not valid json"),
+            // Turn 3 (retry of failed Turn 2): valid JSON -> must succeed!
+            ScriptedTurn::text(r#"{"ok": true}"#),
+            // Turn 4 (retry check with invalid): immediate invalid -> fails, then retry invalid -> fails!
+            ScriptedTurn::text(r#"{"ok": "wrong-type"}"#),
+            ScriptedTurn::text(r#"{"ok": "still-wrong"}"#),
+        ],
+    )
+    .await;
+    let snap = new_session(&rt, PermissionMode::Default).await;
+    let sid = snap.meta.id.clone();
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    // 1. Immediate start with schema + approval pause.
+    let out1 = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "immediate schema".into(),
+                mode: SubmitMode::StartOrReject,
+                output_schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.result(), SubmitResult::Started);
+    let approval_id = loop {
+        let ev = next_event(&mut sub).await;
+        if let EventPayload::ApprovalRequested { request } = ev.payload {
+            break request.request_id;
+        }
+    };
+
+    // Steering with output_schema must be rejected (matches image steering rule).
+    let steer_out = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "steer schema".into(),
+                mode: SubmitMode::StartOrSteer,
+                output_schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(steer_out.result(), SubmitResult::Rejected);
+
+    // Queue a follow-up with output_schema while busy.
+    let queued_out = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "queued schema".into(),
+                mode: SubmitMode::StartOrQueue,
+                output_schema: Some(schema.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued_out.result(), SubmitResult::Queued);
+    let snap_q = rt.snapshot(&sid).await.unwrap();
+    assert_eq!(
+        snap_q.queue.followups[0].output_schema,
+        Some(schema.clone())
+    );
+
+    // Approve turn 1 -> succeeds with conforming JSON, then queued turn 2 runs and fails validation.
+    rt.approve(&sid, approval_id, ApprovalChoice::AllowOnce)
+        .await
+        .unwrap();
+    let (_, done1) = collect_turn(&mut sub).await;
+    assert_eq!(done1.status, TurnStatus::Completed);
+    let (_, done2) = collect_turn(&mut sub).await;
+    assert_eq!(done2.status, TurnStatus::Failed);
+    assert!(
+        done2
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("output schema validation failed"),
+        "{done2:?}"
+    );
+
+    // 2. Retry failed queued turn 2 -> preserves output_schema and succeeds on valid JSON.
+    let runs = rt.runs(&sid).await.unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].output_schema, Some(schema.clone()));
+    rt.retry_run(&sid, runs[1].turn_id.clone(), false)
+        .await
+        .unwrap();
+    let (_, done3) = collect_turn(&mut sub).await;
+    assert_eq!(done3.status, TurnStatus::Completed);
+
+    // 3. Immediate invalid -> fails, then retry still enforces schema and rejects invalid response.
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "fail twice".into(),
+            mode: SubmitMode::StartOrReject,
+            output_schema: Some(schema.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (_, done4) = collect_turn(&mut sub).await;
+    assert_eq!(done4.status, TurnStatus::Failed);
+    let runs4 = rt.runs(&sid).await.unwrap();
+    let failed_tid = runs4.last().unwrap().turn_id.clone();
+    rt.retry_run(&sid, failed_tid, false).await.unwrap();
+    let (_, done5) = collect_turn(&mut sub).await;
+    assert_eq!(done5.status, TurnStatus::Failed);
+    assert!(
+        done5
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("output schema validation failed"),
+        "{done5:?}"
+    );
+    rt.shutdown().await;
+
+    // 4. Crash recovery of durable Enqueue inputs preserves output_schema (both pass & fail).
+    let data = ws.path().join(".ris-data");
+    let store = ris_core::store::JsonlStore::new(data);
+    let mut persisted = store.load_runtime_state(&sid).await.unwrap();
+    persisted.queue.followups.push(QueuedInput {
+        id: "q_rec_bad".into(),
+        text: "recovered bad".into(),
+        images: vec![],
+        created_at: now_ms(),
+        durable: true,
+        idempotency_key: None,
+        output_schema: Some(schema.clone()),
+    });
+    persisted.queue.followups.push(QueuedInput {
+        id: "q_rec_ok".into(),
+        text: "recovered ok".into(),
+        images: vec![],
+        created_at: now_ms(),
+        durable: true,
+        idempotency_key: None,
+        output_schema: Some(schema.clone()),
+    });
+    store.save_runtime_state(&sid, &persisted).await.unwrap();
+
+    let (rt2, _) = setup(
+        ws.path(),
+        vec![
+            ScriptedTurn::text("bad after recovery"),
+            ScriptedTurn::text(r#"{"ok": false}"#),
+        ],
+    )
+    .await;
+    rt2.load_session(&sid).await.unwrap();
+    for _ in 0..200 {
+        let s = rt2.snapshot(&sid).await.unwrap();
+        if !s.running && s.queue.followups.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let final_runs = rt2.runs(&sid).await.unwrap();
+    let rec_bad = final_runs
+        .iter()
+        .find(|r| r.text == "recovered bad")
+        .unwrap();
+    assert_eq!(rec_bad.status, RunStatus::Failed);
+    assert!(
+        rec_bad
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("output schema validation failed")
+    );
+    assert_eq!(rec_bad.output_schema, Some(schema.clone()));
+    let rec_ok = final_runs
+        .iter()
+        .find(|r| r.text == "recovered ok")
+        .unwrap();
+    assert_eq!(rec_ok.status, RunStatus::Completed);
+    assert_eq!(rec_ok.output_schema, Some(schema));
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn idempotency_digest_includes_canonical_output_schema_and_keeps_legacy_compat() {
+    let ws = tempfile::tempdir().unwrap();
+    let schema_a = json!({
+        "type": "object",
+        "required": ["a"],
+        "properties": { "a": { "type": "string" } }
+    });
+    // Semantically identical schema with different key insertion order.
+    let schema_a_reordered = json!({
+        "properties": { "a": { "type": "string" } },
+        "required": ["a"],
+        "type": "object"
+    });
+    let schema_b = json!({
+        "type": "object",
+        "required": ["b"],
+        "properties": { "b": { "type": "number" } }
+    });
+
+    let (rt, mock) = setup(
+        ws.path(),
+        vec![
+            ScriptedTurn::text(r#"{"a": "ok"}"#),
+            ScriptedTurn::text("legacy plain ok"),
+        ],
+    )
+    .await;
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+
+    // 1. Submit with schema_a under key "k-schema".
+    let out1 = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "extract".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-schema".into()),
+                output_schema: Some(schema_a.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    collect_completed(&mut sub).await;
+
+    // Same key + same schema (even with reordered keys) -> reuses cached outcome.
+    let out2 = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "extract".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-schema".into()),
+                output_schema: Some(schema_a_reordered.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1, out2);
+    assert_eq!(mock.requests().len(), 1);
+
+    // Same key + different schema -> Conflict.
+    let err_diff = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "extract".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-schema".into()),
+                output_schema: Some(schema_b.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_diff, RuntimeError::Conflict(_)),
+        "{err_diff:?}"
+    );
+
+    // Same key + no schema -> Conflict.
+    let err_none = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "extract".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-schema".into()),
+                output_schema: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_none, RuntimeError::Conflict(_)),
+        "{err_none:?}"
+    );
+
+    // 2. Legacy no-schema submission under key "k-plain".
+    let plain1 = rt
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "plain".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-plain".into()),
+                output_schema: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    collect_completed(&mut sub).await;
+    assert_eq!(mock.requests().len(), 2);
+
+    // Restart and verify persisted records (both schema & legacy no-schema).
+    rt.shutdown().await;
+    let (rt2, mock2) = setup(ws.path(), vec![ScriptedTurn::text("must not run")]).await;
+
+    // Same key + same schema after restart -> cached outcome.
+    let out3 = rt2
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "extract".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-schema".into()),
+                output_schema: Some(schema_a),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1, out3);
+
+    // Same key + different schema after restart -> Conflict.
+    assert!(matches!(
+        rt2.submit(
+            &sid,
+            SubmitRequest {
+                text: "extract".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-schema".into()),
+                output_schema: Some(schema_b),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(RuntimeError::Conflict(_))
+    ));
+
+    // Legacy no-schema record: same key without schema -> cached outcome;
+    // same key with schema -> Conflict.
+    let plain2 = rt2
+        .submit(
+            &sid,
+            SubmitRequest {
+                text: "plain".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-plain".into()),
+                output_schema: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain1, plain2);
+    assert!(matches!(
+        rt2.submit(
+            &sid,
+            SubmitRequest {
+                text: "plain".into(),
+                mode: SubmitMode::StartOrReject,
+                idempotency_key: Some("k-plain".into()),
+                output_schema: Some(schema_a_reordered),
+                ..Default::default()
+            },
+        )
+        .await,
+        Err(RuntimeError::Conflict(_))
+    ));
+    assert!(mock2.requests().is_empty());
+    rt2.shutdown().await;
 }

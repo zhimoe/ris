@@ -231,6 +231,7 @@ pub struct QueueEntry {
     pub kind: &'static str,
     pub text: String,
     pub has_images: bool,
+    pub has_schema: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -675,7 +676,12 @@ impl App {
             }
             KeyCode::Char('m') | KeyCode::Char('M') if alt && !ctrl => {
                 if let Some(q) = self.session.queue.followups.first().cloned() {
-                    self.promote_queued_entry(q.id, q.text, !q.images.is_empty());
+                    self.promote_queued_entry(
+                        q.id,
+                        q.text,
+                        !q.images.is_empty(),
+                        q.output_schema.is_some(),
+                    );
                 } else {
                     self.toast(NoticeLevel::Info, "No queued messages to send");
                 }
@@ -1561,6 +1567,7 @@ impl App {
                 kind: "steer",
                 text: q.text.clone(),
                 has_images: !q.images.is_empty(),
+                has_schema: q.output_schema.is_some(),
             });
         }
         for q in &self.session.queue.followups {
@@ -1569,16 +1576,30 @@ impl App {
                 kind: "queued",
                 text: q.text.clone(),
                 has_images: !q.images.is_empty(),
+                has_schema: q.output_schema.is_some(),
             });
         }
         out
     }
 
-    fn promote_queued_entry(&mut self, queue_id: String, text: String, has_images: bool) -> bool {
+    fn promote_queued_entry(
+        &mut self,
+        queue_id: String,
+        text: String,
+        has_images: bool,
+        has_schema: bool,
+    ) -> bool {
         if has_images {
             self.toast(
                 NoticeLevel::Warn,
                 "Steering accepts text only; keep image messages queued",
+            );
+            return false;
+        }
+        if has_schema {
+            self.toast(
+                NoticeLevel::Warn,
+                "Steering does not support output_schema; keep schema messages queued",
             );
             return false;
         }
@@ -1918,6 +1939,7 @@ impl App {
                                     entry.queue_id,
                                     entry.text,
                                     entry.has_images,
+                                    entry.has_schema,
                                 ) {
                                     open = false;
                                 }
@@ -1935,6 +1957,7 @@ impl App {
                                 entry.queue_id,
                                 entry.text,
                                 entry.has_images,
+                                entry.has_schema,
                             )
                         {
                             open = false;
@@ -2330,6 +2353,7 @@ impl App {
                             kind: "steer",
                             text: q.text.clone(),
                             has_images: !q.images.is_empty(),
+                            has_schema: q.output_schema.is_some(),
                         });
                     }
                     for q in &self.session.queue.followups {
@@ -2338,6 +2362,7 @@ impl App {
                             kind: "queued",
                             text: q.text.clone(),
                             has_images: !q.images.is_empty(),
+                            has_schema: q.output_schema.is_some(),
                         });
                     }
                     let was_empty = items.is_empty();

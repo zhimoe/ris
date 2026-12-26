@@ -45,3 +45,24 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --locked
+
+  sdk:
+    name: TypeScript SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdks/ts/package-lock.json
+
+      - name: Install SDK dev dependencies
+        run: npm --prefix sdks/ts ci
+
+      - name: Typecheck SDK
+        run: npm --prefix sdks/ts run typecheck
+
+      - name: Test SDK
+        run: npm --prefix sdks/ts test

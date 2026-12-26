@@ -6,9 +6,9 @@ use async_trait::async_trait;
 use ris_wire::{
     AgentEvent, ArtifactCleanupReport, ArtifactRecord, SessionId, SessionMeta, SessionSummary,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -209,13 +209,26 @@ fn read_events_file(
     limit: usize,
 ) -> Result<Vec<AgentEvent>, StoreError> {
     let p = dir.join("events.jsonl");
-    let raw = match fs::read_to_string(&p) {
-        Ok(s) => s,
+    let file = match fs::File::open(&p) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(StoreError::Io(format!("read {}: {e}", p.display()))),
     };
-    let mut out = Vec::new();
-    for line in raw.lines() {
+    let mut reader = BufReader::new(file);
+    let mut out = if limit > 0 {
+        VecDeque::with_capacity(limit.min(4096))
+    } else {
+        VecDeque::new()
+    };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| StoreError::Io(format!("read {}: {e}", p.display())))?;
+        if n == 0 {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -223,7 +236,10 @@ fn read_events_file(
         match serde_json::from_str::<AgentEvent>(trimmed) {
             Ok(ev) => {
                 if ev.seq > after_seq {
-                    out.push(ev);
+                    if limit > 0 && out.len() == limit {
+                        out.pop_front();
+                    }
+                    out.push_back(ev);
                 }
             }
             Err(e) => {
@@ -231,11 +247,7 @@ fn read_events_file(
             }
         }
     }
-    if limit > 0 && out.len() > limit {
-        let skip = out.len() - limit;
-        out.drain(..skip);
-    }
-    Ok(out)
+    Ok(out.into_iter().collect())
 }
 
 fn read_meta(dir: &Path) -> Result<Option<SessionMeta>, StoreError> {
@@ -831,5 +843,101 @@ impl SessionStore for JsonlStore {
             })
             .await;
         blocking_join(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ris_wire::{EventPayload, NoticeLevel, PermissionMode, Usage};
+
+    fn test_meta(id: SessionId) -> SessionMeta {
+        SessionMeta {
+            id,
+            title: "events".into(),
+            cwd: "/tmp".into(),
+            created_at: 1,
+            updated_at: 1,
+            parent: None,
+            provider: "mock".into(),
+            model: "mock".into(),
+            effort: None,
+            mode: PermissionMode::Default,
+            leaf: None,
+            leaf_authoritative: false,
+            todos: vec![],
+            usage: Usage::default(),
+            cost_usd: 0.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn load_events_streams_bounded_tail_window_with_truncated_lines_and_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = JsonlStore::new(tmp.path());
+        let sid = SessionId::new();
+        store.create(test_meta(sid.clone())).await.unwrap();
+
+        let events_path = tmp
+            .path()
+            .join("sessions")
+            .join(sid.as_str())
+            .join("events.jsonl");
+        let total = 10_000u64;
+        let payload_pad = "x".repeat(512);
+        {
+            let mut f = std::io::BufWriter::new(fs::File::create(&events_path).unwrap());
+            for seq in 1..=total {
+                if seq == 5000 {
+                    // Blank line + malformed line in the middle.
+                    writeln!(f).unwrap();
+                    writeln!(f, "{{\"seq\":5000,\"corrupt\":").unwrap();
+                }
+                let ev = AgentEvent {
+                    seq,
+                    session_id: sid.clone(),
+                    turn_id: None,
+                    timestamp: seq as i64,
+                    payload: EventPayload::Notice {
+                        level: NoticeLevel::Info,
+                        message: format!("ev-{seq}-{payload_pad}"),
+                    },
+                };
+                writeln!(f, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+            }
+            // Simulated crash-truncated trailing line without newline.
+            write!(f, "{{\"seq\":10001,\"session_id\":\"{}\"", sid.as_str()).unwrap();
+            f.flush().unwrap();
+        }
+
+        // Bounded tail window of 4096 events.
+        let tail = store.load_events(&sid, 0, 4096).await.unwrap();
+        assert_eq!(tail.len(), 4096);
+        assert_eq!(tail.first().unwrap().seq, total - 4096 + 1);
+        assert_eq!(tail.last().unwrap().seq, total);
+        for (idx, ev) in tail.iter().enumerate() {
+            assert_eq!(ev.seq, total - 4096 + 1 + idx as u64);
+        }
+
+        // `after_seq` inside the tail returns only strictly newer events.
+        let recent = store.load_events(&sid, 9_995, 4096).await.unwrap();
+        assert_eq!(
+            recent.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![9_996, 9_997, 9_998, 9_999, 10_000]
+        );
+
+        // `after_seq` + smaller `limit` returns the last `limit` events after `after_seq`.
+        let small = store.load_events(&sid, 9_990, 3).await.unwrap();
+        assert_eq!(
+            small.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![9_998, 9_999, 10_000]
+        );
+
+        // `limit = 0` preserves unbounded semantics.
+        let all_after = store.load_events(&sid, 9_997, 0).await.unwrap();
+        assert_eq!(
+            all_after.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![9_998, 9_999, 10_000]
+        );
     }
 }

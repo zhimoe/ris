@@ -42,6 +42,7 @@ export interface QueuedInput {
   created_at: number;
   durable?: boolean;
   idempotency_key?: string;
+  output_schema?: Record<string, unknown>;
 }
 
 export interface QueueState {
@@ -57,6 +58,7 @@ export interface RunRecord {
   trigger: string;
   text: string;
   idempotency_key?: string;
+  output_schema?: Record<string, unknown>;
   parent_turn_id?: string;
   error?: string;
   side_effect_uncertain?: boolean;
@@ -387,34 +389,110 @@ export class RisClient {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let pendingCr = false;
+    let eventName = "agent";
+    let dataLines: string[] = [];
+    let completed = false;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buffer.indexOf("\n\n")) !== -1) {
-        const frame = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        const ev = parseSseFrame(frame, sessionId);
-        if (ev) yield ev;
+    const processLine = (line: string): AgentEvent | null => {
+      if (line === "") {
+        const ev = dispatchSseEvent(eventName, dataLines, sessionId);
+        eventName = "agent";
+        dataLines = [];
+        return ev;
+      }
+      if (line.startsWith(":")) {
+        return null;
+      }
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      const val = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
+      if (field === "event") {
+        eventName = val;
+      } else if (field === "data") {
+        dataLines.push(val);
+      }
+      return null;
+    };
+
+    const consumeText = (chunk: string): AgentEvent[] => {
+      const out: AgentEvent[] = [];
+      let i = 0;
+      if (pendingCr) {
+        pendingCr = false;
+        if (chunk.startsWith("\n")) {
+          i = 1;
+        }
+      }
+      while (i < chunk.length) {
+        const ch = chunk[i];
+        if (ch === "\r") {
+          const ev = processLine(buffer);
+          buffer = "";
+          if (ev) out.push(ev);
+          if (i + 1 < chunk.length) {
+            if (chunk[i + 1] === "\n") {
+              i += 2;
+            } else {
+              i += 1;
+            }
+          } else {
+            pendingCr = true;
+            i += 1;
+          }
+        } else if (ch === "\n") {
+          const ev = processLine(buffer);
+          buffer = "";
+          if (ev) out.push(ev);
+          i += 1;
+        } else {
+          buffer += ch;
+          i += 1;
+        }
+      }
+      return out;
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          completed = true;
+          const tail = decoder.decode();
+          if (tail) {
+            for (const ev of consumeText(tail)) {
+              yield ev;
+            }
+          }
+          break;
+        }
+        const text = decoder.decode(value, { stream: true });
+        for (const ev of consumeText(text)) {
+          yield ev;
+        }
+      }
+    } finally {
+      if (!completed) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Preserve original error when cancelling an aborted/errored stream.
+        }
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if already released.
       }
     }
   }
 }
 
-function parseSseFrame(raw: string, sessionId: string): AgentEvent | null {
-  let eventName = "agent";
-  const dataLines: string[] = [];
-  for (const line of raw.split("\n")) {
-    const clean = line.replace(/\r$/, "");
-    if (!clean || clean.startsWith(":")) continue;
-    const colon = clean.indexOf(":");
-    const field = colon === -1 ? clean : clean.slice(0, colon);
-    const val = colon === -1 ? "" : clean.slice(colon + 1).replace(/^ /, "");
-    if (field === "event") eventName = val;
-    else if (field === "data") dataLines.push(val);
-  }
+function dispatchSseEvent(
+  eventName: string,
+  dataLines: string[],
+  sessionId: string
+): AgentEvent | null {
   const data = dataLines.join("\n").trim();
   if (!data) return null;
   if (eventName === "resync") {

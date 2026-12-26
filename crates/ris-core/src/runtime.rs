@@ -1144,15 +1144,29 @@ impl AgentRuntime {
             .last_seq
             .max(events.last().map(|e| e.seq).unwrap_or(0));
         let mut recovered = reconcile_crash_recovery(&mut rt_state);
-        if let Some(goal) = rt_state.goal.as_mut().filter(|g| &g.session_id == id) {
-            recovered |= self.inner.goals.restore(goal);
-        }
+        let goal_to_restore = rt_state
+            .goal
+            .as_mut()
+            .filter(|g| &g.session_id == id)
+            .map(|goal| {
+                recovered |= crate::goal::reconcile_goal_recovery(goal);
+                goal.clone()
+            });
         rt_state.last_seq = initial_seq;
-        if recovered {
-            let _ = self.inner.store.save_runtime_state(id, &rt_state).await;
+        if recovered && let Err(e) = self.inner.store.save_runtime_state(id, &rt_state).await {
+            tracing::error!(
+                session_id = %id,
+                stage = "crash_recovery_save_runtime_state",
+                error = %e,
+                "failed to persist crash recovery state; refusing to spawn actor"
+            );
+            return Err(e.into());
         }
+        let inserted_goal = goal_to_restore
+            .map(|goal| self.inner.goals.insert_restored(goal))
+            .unwrap_or(false);
         let hub = Arc::new(EventHub::with_initial(initial_seq, events));
-        let handle = spawn_actor(
+        let handle = match spawn_actor(
             self.inner.clone(),
             validated_cwd,
             loaded.meta,
@@ -1161,7 +1175,16 @@ impl AgentRuntime {
             hub,
             self.run_slots.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                if inserted_goal {
+                    self.inner.goals.cancel_and_remove(id);
+                }
+                return Err(e);
+            }
+        };
         if let Some(existing) = self.active_handle(id) {
             drop(handle);
             return Ok(existing);
@@ -2053,12 +2076,43 @@ fn reconcile_crash_recovery(rt: &mut SessionRuntimeState) -> bool {
     changed
 }
 
+fn canonicalize_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 fn request_digest(req: &SubmitRequest) -> String {
-    let canonical = serde_json::json!({
-        "text": req.text,
-        "images": req.images,
-        "mode": req.mode,
-    });
+    // Keep the legacy canonical shape when `output_schema` is absent so
+    // persisted IdempotencyRecords created before schema digest support remain
+    // compatible; when a schema is provided, include its canonical form so
+    // differing schemas trigger an idempotency conflict instead of replaying a
+    // mismatched result.
+    let canonical = match &req.output_schema {
+        Some(schema) => serde_json::json!({
+            "text": req.text,
+            "images": req.images,
+            "mode": req.mode,
+            "output_schema": canonicalize_json(schema),
+        }),
+        None => serde_json::json!({
+            "text": req.text,
+            "images": req.images,
+            "mode": req.mode,
+        }),
+    };
     sha256_hex(
         serde_json::to_string(&canonical)
             .unwrap_or_default()
@@ -2235,6 +2289,7 @@ async fn start_durable_turn(
         text: text.clone(),
         images: images.clone(),
         idempotency_key: idempotency_key.clone(),
+        output_schema: output_schema.clone(),
         parent_turn_id,
         lease_owner: Some(format!("pid-{}", std::process::id())),
         lease_expires_at: None,
@@ -2273,11 +2328,15 @@ async fn start_durable_turn(
                 .idempotency
                 .insert(rec.key.clone(), rec.clone());
         }
-        shared
+        if let Err(e) = shared
             .inner
             .store
             .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
-            .await?;
+            .await
+        {
+            shared.hub.discard_allocated(&[ev.seq]);
+            return Err(e.into());
+        }
         {
             let mut st = shared.state.lock().unwrap();
             st.runs.push(run);
@@ -2294,6 +2353,128 @@ async fn start_durable_turn(
         .audit
         .record_event(&sid, Some(&turn_id), &ev.payload);
 
+    Ok(spawn_turn_task(
+        shared,
+        run_slots,
+        turn_id,
+        text,
+        images,
+        output_schema,
+    ))
+}
+
+/// Atomically dequeue the next eligible queued input and commit the new
+/// `RunRecord` + `[QueueUpdated, TurnStarted]` events in a single candidate
+/// submission. On storage failure, in-memory queue order, revision, and live
+/// events remain unchanged.
+async fn start_next_queued_turn(
+    shared: &Arc<SharedSession>,
+    run_slots: &Arc<Semaphore>,
+    only_durable: bool,
+) -> Result<Option<ActiveTurn>, RuntimeError> {
+    let _guard = shared.persist.lock().await;
+    let mut candidate_rt = shared.snapshot_runtime_state();
+    let idx = if only_durable {
+        candidate_rt.queue.followups.iter().position(|q| q.durable)
+    } else if !candidate_rt.queue.followups.is_empty() {
+        Some(0)
+    } else {
+        None
+    };
+    let Some(idx) = idx else {
+        return Ok(None);
+    };
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
+    let q = candidate_rt.queue.followups.remove(idx);
+    candidate_rt.queue.revision += 1;
+    let trigger = if q.durable { "enqueue" } else { "followup" };
+    let turn_id = TurnId::new();
+    let now = now_ms();
+    let sid = shared.session_id();
+    let run = RunRecord {
+        turn_id: turn_id.clone(),
+        session_id: sid.clone(),
+        status: RunStatus::Running,
+        trigger: trigger.to_string(),
+        text: q.text.clone(),
+        images: q.images.clone(),
+        idempotency_key: q.idempotency_key.clone(),
+        output_schema: q.output_schema.clone(),
+        parent_turn_id: None,
+        lease_owner: Some(format!("pid-{}", std::process::id())),
+        lease_expires_at: None,
+        error: None,
+        side_effect_uncertain: false,
+        pending_tool_intents: Vec::new(),
+        created_at: now,
+        updated_at: now,
+        completed_at: None,
+    };
+    let ev_queue = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::QueueUpdated {
+            queue: candidate_rt.queue.clone(),
+        },
+    );
+    let ev_start = shared.hub.allocate(
+        &sid,
+        Some(turn_id.clone()),
+        EventPayload::TurnStarted {
+            trigger: trigger.to_string(),
+        },
+    );
+    candidate_rt.last_seq = candidate_rt.last_seq.max(ev_start.seq);
+    candidate_rt.runs.push(run.clone());
+    if let Err(e) = shared
+        .inner
+        .store
+        .commit_submission(&sid, &candidate_rt, &[ev_queue.clone(), ev_start.clone()])
+        .await
+    {
+        shared.hub.discard_allocated(&[ev_queue.seq, ev_start.seq]);
+        return Err(e.into());
+    }
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.queue = candidate_rt.queue;
+        st.runs.push(run);
+        st.running = true;
+        st.last_activity_ms = now;
+    }
+    let p_queue = shared.hub.publish_allocated(ev_queue);
+    let p_start = shared.hub.publish_allocated(ev_start);
+    drop(_guard);
+    shared
+        .inner
+        .audit
+        .record_event(&sid, None, &p_queue.payload);
+    shared
+        .inner
+        .audit
+        .record_event(&sid, Some(&turn_id), &p_start.payload);
+    Ok(Some(spawn_turn_task(
+        shared,
+        run_slots,
+        turn_id,
+        q.text,
+        q.images,
+        q.output_schema,
+    )))
+}
+
+fn spawn_turn_task(
+    shared: &Arc<SharedSession>,
+    run_slots: &Arc<Semaphore>,
+    turn_id: TurnId,
+    text: String,
+    images: Vec<InputImage>,
+    output_schema: Option<serde_json::Value>,
+) -> ActiveTurn {
     let cancel = CancellationToken::new();
     let mut control = TurnControl::new(shared.clone(), turn_id.clone(), cancel.clone(), 0);
     if let Some(ref schema) = output_schema {
@@ -2359,7 +2540,7 @@ async fn start_durable_turn(
         }
         report
     });
-    Ok(ActiveTurn {
+    ActiveTurn {
         turn_id,
         cancel,
         steering,
@@ -2367,7 +2548,7 @@ async fn start_durable_turn(
         questions,
         task,
         cancelling: false,
-    })
+    }
 }
 
 async fn actor_loop(
@@ -2378,13 +2559,23 @@ async fn actor_loop(
     let mut active: Option<ActiveTurn> = None;
 
     // On crash recovery, automatically resume any durable (`Enqueue`) inputs.
-    if let Some(q) = shared.pop_next_queued(true)
-        && let Ok(new_at) = start_durable_turn(
-            &shared, &run_slots, q.text, q.images, "enqueue", None, None, None, None,
-        )
-        .await
-    {
-        active = Some(new_at);
+    match start_next_queued_turn(&shared, &run_slots, true).await {
+        Ok(Some(new_at)) => active = Some(new_at),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(
+                session_id = %shared.session_id(),
+                error = %e,
+                "failed to start recovered queued turn"
+            );
+            shared.emit(
+                None,
+                EventPayload::Notice {
+                    level: NoticeLevel::Error,
+                    message: format!("failed to start queued turn: {e}"),
+                },
+            );
+        }
     }
 
     loop {
@@ -2421,14 +2612,22 @@ async fn actor_loop(
                     let at = active.take().unwrap();
                     let report = finish_turn(&shared, &at, res).await;
                     let only_durable = report.status != TurnStatus::Completed;
-                    if let Some(q) = shared.pop_next_queued(only_durable) {
-                        let trigger = if q.durable { "enqueue" } else { "followup" };
-                        if let Ok(new_at) = start_durable_turn(
-                            &shared, &run_slots, q.text, q.images, trigger, None, None, None, None,
-                        )
-                        .await
-                        {
-                            active = Some(new_at);
+                    match start_next_queued_turn(&shared, &run_slots, only_durable).await {
+                        Ok(Some(new_at)) => active = Some(new_at),
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::error!(
+                                session_id = %shared.session_id(),
+                                error = %e,
+                                "failed to start next queued turn"
+                            );
+                            shared.emit(
+                                None,
+                                EventPayload::Notice {
+                                    level: NoticeLevel::Error,
+                                    message: format!("failed to start queued turn: {e}"),
+                                },
+                            );
                         }
                     }
                 }
@@ -2446,6 +2645,33 @@ async fn actor_loop(
                 }
             }
         }
+    }
+}
+
+fn turn_completed_payload(report: &TurnReport) -> EventPayload {
+    EventPayload::TurnCompleted(TurnCompletedInfo {
+        status: report.status,
+        usage: report.usage,
+        error: report.error.clone(),
+        duration_ms: report.duration_ms,
+        model_ms: report.model_ms,
+        tool_ms: report.tool_ms,
+        time_to_first_token_ms: report.time_to_first_token_ms,
+        time_to_first_tool_ms: report.time_to_first_tool_ms,
+        time_to_first_useful_result_ms: report.time_to_first_useful_result_ms,
+        approval_wait_ms: report.approval_wait_ms,
+        model_rounds: report.model_rounds,
+        tool_calls: report.tool_calls,
+        cache_hit_tokens: report.cache_hit_tokens,
+    })
+}
+
+fn run_status_for_turn(status: TurnStatus) -> RunStatus {
+    match status {
+        TurnStatus::Completed => RunStatus::Completed,
+        TurnStatus::Cancelled => RunStatus::Cancelled,
+        TurnStatus::Interrupted => RunStatus::Interrupted,
+        TurnStatus::Failed | TurnStatus::MaxSteps | TurnStatus::BudgetExceeded => RunStatus::Failed,
     }
 }
 
@@ -2499,36 +2725,41 @@ async fn finish_turn(
         report.status = TurnStatus::Failed;
         report.error = Some(format!("persistence failure: {err}"));
     }
-    let run_status = match report.status {
-        TurnStatus::Completed => RunStatus::Completed,
-        TurnStatus::Cancelled => RunStatus::Cancelled,
-        TurnStatus::Interrupted => RunStatus::Interrupted,
-        TurnStatus::Failed | TurnStatus::MaxSteps | TurnStatus::BudgetExceeded => RunStatus::Failed,
-    };
+    let run_status = run_status_for_turn(report.status);
     shared.record_run_status(&at.turn_id, run_status, report.error.clone());
-    let completed_payload = EventPayload::TurnCompleted(TurnCompletedInfo {
-        status: report.status,
-        usage: report.usage,
-        error: report.error.clone(),
-        duration_ms: report.duration_ms,
-        model_ms: report.model_ms,
-        tool_ms: report.tool_ms,
-        time_to_first_token_ms: report.time_to_first_token_ms,
-        time_to_first_tool_ms: report.time_to_first_tool_ms,
-        time_to_first_useful_result_ms: report.time_to_first_useful_result_ms,
-        approval_wait_ms: report.approval_wait_ms,
-        model_rounds: report.model_rounds,
-        tool_calls: report.tool_calls,
-        cache_hit_tokens: report.cache_hit_tokens,
-    });
-    if shared
-        .emit_durable(Some(at.turn_id.clone()), completed_payload.clone())
+    let completed_payload = turn_completed_payload(&report);
+    if let Err(e) = shared
+        .emit_durable(Some(at.turn_id.clone()), completed_payload)
         .await
-        .is_err()
     {
-        // Persistence failed earlier or on final commit: still notify live
-        // subscribers of the terminal Failed status so they never hang.
-        shared.emit(Some(at.turn_id.clone()), completed_payload);
+        // Persistence failed earlier or on final commit: update report and
+        // in-memory RunRecord to reflect the terminal failure, preserve any
+        // side-effect intent records, and notify live subscribers so they
+        // never hang or observe a false Completed status.
+        let persist_msg = format!("persistence failure: {e}");
+        if report.status == TurnStatus::Completed {
+            report.status = TurnStatus::Failed;
+            report.error = Some(persist_msg.clone());
+        } else if !report
+            .error
+            .as_deref()
+            .is_some_and(|m| m.contains("persistence failure"))
+        {
+            report.error = Some(match report.error.take() {
+                Some(prev) => format!("{prev}; {persist_msg}"),
+                None => persist_msg.clone(),
+            });
+        }
+        let final_run_status = run_status_for_turn(report.status);
+        shared.record_run_status(&at.turn_id, final_run_status, report.error.clone());
+        shared.emit(
+            Some(at.turn_id.clone()),
+            EventPayload::Notice {
+                level: NoticeLevel::Error,
+                message: persist_msg,
+            },
+        );
+        shared.emit(Some(at.turn_id.clone()), turn_completed_payload(&report));
     }
     report
 }
@@ -2630,6 +2861,7 @@ async fn handle_command(
                                 durable,
                                 effective_key,
                                 digest,
+                                req.output_schema,
                             )
                             .await;
                             let _ = reply.send(res);
@@ -2638,6 +2870,10 @@ async fn handle_command(
                             if !images.is_empty() {
                                 let _ = reply.send(Ok(SubmitOutcome::rejected(
                                     "steering accepts text only; queue the message with images instead",
+                                )));
+                            } else if req.output_schema.is_some() {
+                                let _ = reply.send(Ok(SubmitOutcome::rejected(
+                                    "steering does not support output_schema; queue the message instead",
                                 )));
                             } else {
                                 let res = commit_steer_submission(
@@ -2790,10 +3026,14 @@ async fn handle_command(
             reply,
         } => {
             let steering = active.as_ref().map(|a| a.steering.clone());
-            let res = shared.edit_queued(&queue_id, text, expected_revision, steering.as_ref());
-            if res.is_ok() {
-                let _ = shared.persist_runtime_state().await;
-            }
+            let res = commit_edit_queued(
+                shared,
+                &queue_id,
+                text,
+                expected_revision,
+                steering.as_ref(),
+            )
+            .await;
             let _ = reply.send(res);
         }
         ActorCommand::RemoveQueued {
@@ -2802,12 +3042,8 @@ async fn handle_command(
             reply,
         } => {
             let steering = active.as_ref().map(|a| a.steering.clone());
-            let res = shared
-                .remove_queued_checked(&queue_id, expected_revision, steering.as_ref())
-                .map(|_| ());
-            if res.is_ok() {
-                let _ = shared.persist_runtime_state().await;
-            }
+            let res =
+                commit_remove_queued(shared, &queue_id, expected_revision, steering.as_ref()).await;
             let _ = reply.send(res);
         }
         ActorCommand::ClearQueue {
@@ -2815,10 +3051,7 @@ async fn handle_command(
             reply,
         } => {
             let steering = active.as_ref().map(|a| a.steering.clone());
-            let res = shared.clear_queue(expected_revision, steering.as_ref());
-            if res.is_ok() {
-                let _ = shared.persist_runtime_state().await;
-            }
+            let res = commit_clear_queue(shared, expected_revision, steering.as_ref()).await;
             let _ = reply.send(res);
         }
         ActorCommand::GetRuns { reply } => {
@@ -2869,7 +3102,7 @@ async fn handle_command(
                 None,
                 None,
                 Some(turn_id),
-                None,
+                run.output_schema,
             )
             .await
             {
@@ -2920,6 +3153,7 @@ async fn commit_queue_submission(
     durable: bool,
     idempotency_key: Option<String>,
     digest: String,
+    output_schema: Option<serde_json::Value>,
 ) -> Result<SubmitOutcome, RuntimeError> {
     if let Some(err) = shared.persist_failure() {
         return Err(RuntimeError::Storage(format!(
@@ -2935,6 +3169,7 @@ async fn commit_queue_submission(
         created_at: now,
         durable,
         idempotency_key: idempotency_key.clone(),
+        output_schema,
     };
     let outcome = SubmitOutcome::queued(input.id.clone());
     let idem_rec = idempotency_key.map(|key| IdempotencyRecord {
@@ -2960,11 +3195,15 @@ async fn commit_queue_submission(
             .idempotency
             .insert(rec.key.clone(), rec.clone());
     }
-    shared
+    if let Err(e) = shared
         .inner
         .store
         .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
-        .await?;
+        .await
+    {
+        shared.hub.discard_allocated(&[ev.seq]);
+        return Err(e.into());
+    }
     {
         let mut st = shared.state.lock().unwrap();
         st.queue = candidate_rt.queue;
@@ -3002,6 +3241,7 @@ async fn commit_steer_submission(
         created_at: now,
         durable: false,
         idempotency_key: idempotency_key.clone(),
+        output_schema: None,
     };
     let outcome = SubmitOutcome::steered(input.id.clone());
     let idem_rec = idempotency_key.map(|key| IdempotencyRecord {
@@ -3035,11 +3275,15 @@ async fn commit_steer_submission(
             .idempotency
             .insert(rec.key.clone(), rec.clone());
     }
-    shared
+    if let Err(e) = shared
         .inner
         .store
         .commit_submission(&sid, &candidate_rt, &[ev1.clone(), ev2.clone()])
-        .await?;
+        .await
+    {
+        shared.hub.discard_allocated(&[ev1.seq, ev2.seq]);
+        return Err(e.into());
+    }
     steering.lock().unwrap().push_back(input);
     {
         let mut st = shared.state.lock().unwrap();
@@ -3054,6 +3298,241 @@ async fn commit_steer_submission(
     shared.inner.audit.record_event(&sid, None, &p1.payload);
     shared.inner.audit.record_event(&sid, None, &p2.payload);
     Ok(outcome)
+}
+
+async fn commit_edit_queued(
+    shared: &Arc<SharedSession>,
+    queue_id: &str,
+    text: String,
+    expected_revision: Option<u64>,
+    steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
+) -> Result<QueueState, RuntimeError> {
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
+    if text.trim().is_empty() {
+        return Err(RuntimeError::InvalidInput(
+            "queued message text cannot be empty".into(),
+        ));
+    }
+    let now = now_ms();
+    let sid = shared.session_id();
+    let _guard = shared.persist.lock().await;
+    let mut candidate_rt = shared.snapshot_runtime_state();
+    if let Some(exp) = expected_revision
+        && candidate_rt.queue.revision != exp
+    {
+        return Err(RuntimeError::Conflict(format!(
+            "queue revision mismatch: expected {exp}, actual {}",
+            candidate_rt.queue.revision
+        )));
+    }
+    let mut found = false;
+    for item in &mut candidate_rt.queue.followups {
+        if item.id == queue_id {
+            item.text = text.clone();
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        for item in &mut candidate_rt.queue.steering {
+            if item.id == queue_id {
+                item.text = text.clone();
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        return Err(RuntimeError::NotFound(format!("queue item {queue_id}")));
+    }
+    candidate_rt.queue.revision += 1;
+    let ev = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::QueueUpdated {
+            queue: candidate_rt.queue.clone(),
+        },
+    );
+    candidate_rt.last_seq = candidate_rt.last_seq.max(ev.seq);
+    if let Err(e) = shared
+        .inner
+        .store
+        .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
+        .await
+    {
+        shared.hub.discard_allocated(&[ev.seq]);
+        return Err(e.into());
+    }
+    let queue = {
+        let mut st = shared.state.lock().unwrap();
+        for item in &mut st.queue.followups {
+            if item.id == queue_id {
+                item.text = text.clone();
+                break;
+            }
+        }
+        for item in &mut st.queue.steering {
+            if item.id == queue_id {
+                item.text = text.clone();
+                break;
+            }
+        }
+        if let Some(s) = steering {
+            let mut q = s.lock().unwrap();
+            for item in q.iter_mut() {
+                if item.id == queue_id {
+                    item.text = text.clone();
+                    break;
+                }
+            }
+        }
+        st.queue.revision = st.queue.revision.max(candidate_rt.queue.revision);
+        st.last_activity_ms = now;
+        st.queue.clone()
+    };
+    let published = shared.hub.publish_allocated(ev);
+    shared
+        .inner
+        .audit
+        .record_event(&sid, None, &published.payload);
+    Ok(queue)
+}
+
+async fn commit_remove_queued(
+    shared: &Arc<SharedSession>,
+    queue_id: &str,
+    expected_revision: Option<u64>,
+    steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
+) -> Result<(), RuntimeError> {
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
+    let now = now_ms();
+    let sid = shared.session_id();
+    let _guard = shared.persist.lock().await;
+    let mut candidate_rt = shared.snapshot_runtime_state();
+    if let Some(exp) = expected_revision
+        && candidate_rt.queue.revision != exp
+    {
+        return Err(RuntimeError::Conflict(format!(
+            "queue revision mismatch: expected {exp}, actual {}",
+            candidate_rt.queue.revision
+        )));
+    }
+    let b1 = candidate_rt.queue.steering.len();
+    let b2 = candidate_rt.queue.followups.len();
+    candidate_rt.queue.steering.retain(|x| x.id != queue_id);
+    candidate_rt.queue.followups.retain(|x| x.id != queue_id);
+    let in_steering_deque = steering
+        .map(|s| s.lock().unwrap().iter().any(|x| x.id == queue_id))
+        .unwrap_or(false);
+    if candidate_rt.queue.steering.len() == b1
+        && candidate_rt.queue.followups.len() == b2
+        && !in_steering_deque
+    {
+        return Err(RuntimeError::NotFound(format!("queue item {queue_id}")));
+    }
+    candidate_rt.queue.revision += 1;
+    let ev = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::QueueUpdated {
+            queue: candidate_rt.queue.clone(),
+        },
+    );
+    candidate_rt.last_seq = candidate_rt.last_seq.max(ev.seq);
+    if let Err(e) = shared
+        .inner
+        .store
+        .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
+        .await
+    {
+        shared.hub.discard_allocated(&[ev.seq]);
+        return Err(e.into());
+    }
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.queue.steering.retain(|x| x.id != queue_id);
+        st.queue.followups.retain(|x| x.id != queue_id);
+        if let Some(s) = steering {
+            s.lock().unwrap().retain(|x| x.id != queue_id);
+        }
+        st.queue.revision = st.queue.revision.max(candidate_rt.queue.revision);
+        st.last_activity_ms = now;
+    }
+    let published = shared.hub.publish_allocated(ev);
+    shared
+        .inner
+        .audit
+        .record_event(&sid, None, &published.payload);
+    Ok(())
+}
+
+async fn commit_clear_queue(
+    shared: &Arc<SharedSession>,
+    expected_revision: Option<u64>,
+    steering: Option<&Arc<StdMutex<VecDeque<QueuedInput>>>>,
+) -> Result<QueueState, RuntimeError> {
+    if let Some(err) = shared.persist_failure() {
+        return Err(RuntimeError::Storage(format!(
+            "session persistence failed earlier: {err}"
+        )));
+    }
+    let now = now_ms();
+    let sid = shared.session_id();
+    let _guard = shared.persist.lock().await;
+    let mut candidate_rt = shared.snapshot_runtime_state();
+    if let Some(exp) = expected_revision
+        && candidate_rt.queue.revision != exp
+    {
+        return Err(RuntimeError::Conflict(format!(
+            "queue revision mismatch: expected {exp}, actual {}",
+            candidate_rt.queue.revision
+        )));
+    }
+    candidate_rt.queue.steering.clear();
+    candidate_rt.queue.followups.clear();
+    candidate_rt.queue.revision += 1;
+    let ev = shared.hub.allocate(
+        &sid,
+        None,
+        EventPayload::QueueUpdated {
+            queue: candidate_rt.queue.clone(),
+        },
+    );
+    candidate_rt.last_seq = candidate_rt.last_seq.max(ev.seq);
+    if let Err(e) = shared
+        .inner
+        .store
+        .commit_submission(&sid, &candidate_rt, std::slice::from_ref(&ev))
+        .await
+    {
+        shared.hub.discard_allocated(&[ev.seq]);
+        return Err(e.into());
+    }
+    let queue = {
+        let mut st = shared.state.lock().unwrap();
+        if let Some(s) = steering {
+            s.lock().unwrap().clear();
+        }
+        st.queue.steering.clear();
+        st.queue.followups.clear();
+        st.queue.revision = st.queue.revision.max(candidate_rt.queue.revision);
+        st.last_activity_ms = now;
+        st.queue.clone()
+    };
+    let published = shared.hub.publish_allocated(ev);
+    shared
+        .inner
+        .audit
+        .record_event(&sid, None, &published.payload);
+    Ok(queue)
 }
 
 fn current_turn(active: &Option<ActiveTurn>) -> Option<TurnId> {

@@ -7,6 +7,7 @@ use futures::StreamExt;
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
 use ris_core::provider::{MockProvider, ScriptedTurn, StopReason};
+use ris_core::store::SessionStore;
 use ris_server::{run_with_listener, server_state};
 use ris_wire::*;
 use serde_json::json;
@@ -157,6 +158,25 @@ async fn m0_idempotency_same_key_reuses_turn_across_retries_and_restart() {
         conflict_resp.status().as_u16(),
         409,
         "same key with different payload must return 409"
+    );
+
+    // 2b. Same key with added output_schema -> 409 Conflict (digest covers output_schema).
+    let schema_conflict_resp = http
+        .post(format!("{base}/v1/sessions/{}/messages", sess_a.meta.id))
+        .header("Idempotency-Key", "idem-1")
+        .json(&json!({
+            "text": "hello",
+            "client_id": "idem-1",
+            "mode": "start_or_reject",
+            "output_schema": {"type": "object", "required": ["ok"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        schema_conflict_resp.status().as_u16(),
+        409,
+        "same key with different output_schema must return 409"
     );
 
     // 3. Different session with the same key -> independent, succeeds with new turn_id.
@@ -618,4 +638,234 @@ async fn m1_durable_enqueue_survives_cancel_and_queue_revision_control() {
     assert_eq!(runs2.len(), 3);
     assert_eq!(runs2[2].parent_turn_id.as_ref(), Some(&runs[0].turn_id));
     srv.crash().await;
+}
+
+struct ToggleFailCommitStore {
+    inner: ris_core::store::JsonlStore,
+    fail_commit: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ris_core::store::SessionStore for ToggleFailCommitStore {
+    async fn create(&self, meta: SessionMeta) -> Result<(), ris_core::store::StoreError> {
+        self.inner.create(meta).await
+    }
+    async fn load(
+        &self,
+        id: &SessionId,
+    ) -> Result<ris_core::store::LoadedSession, ris_core::store::StoreError> {
+        self.inner.load(id).await
+    }
+    async fn list(&self) -> Result<Vec<SessionSummary>, ris_core::store::StoreError> {
+        self.inner.list().await
+    }
+    async fn append_entry(
+        &self,
+        id: &SessionId,
+        entry: ris_core::store::SessionEntry,
+        meta: &SessionMeta,
+    ) -> Result<(), ris_core::store::StoreError> {
+        self.inner.append_entry(id, entry, meta).await
+    }
+    async fn update_meta(&self, meta: &SessionMeta) -> Result<(), ris_core::store::StoreError> {
+        self.inner.update_meta(meta).await
+    }
+    async fn delete(&self, id: &SessionId) -> Result<(), ris_core::store::StoreError> {
+        self.inner.delete(id).await
+    }
+    async fn put_blob(
+        &self,
+        id: &SessionId,
+        hash: &str,
+        data: &[u8],
+    ) -> Result<(), ris_core::store::StoreError> {
+        self.inner.put_blob(id, hash, data).await
+    }
+    async fn get_blob(
+        &self,
+        id: &SessionId,
+        hash: &str,
+    ) -> Result<Option<Vec<u8>>, ris_core::store::StoreError> {
+        self.inner.get_blob(id, hash).await
+    }
+    async fn write_spill(
+        &self,
+        id: &SessionId,
+        name: &str,
+        data: &[u8],
+    ) -> Result<std::path::PathBuf, ris_core::store::StoreError> {
+        self.inner.write_spill(id, name, data).await
+    }
+    async fn load_runtime_state(
+        &self,
+        id: &SessionId,
+    ) -> Result<ris_core::store::SessionRuntimeState, ris_core::store::StoreError> {
+        self.inner.load_runtime_state(id).await
+    }
+    async fn save_runtime_state(
+        &self,
+        id: &SessionId,
+        state: &ris_core::store::SessionRuntimeState,
+    ) -> Result<(), ris_core::store::StoreError> {
+        self.inner.save_runtime_state(id, state).await
+    }
+    async fn append_event(
+        &self,
+        id: &SessionId,
+        event: &AgentEvent,
+    ) -> Result<(), ris_core::store::StoreError> {
+        self.inner.append_event(id, event).await
+    }
+    async fn load_events(
+        &self,
+        id: &SessionId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<AgentEvent>, ris_core::store::StoreError> {
+        self.inner.load_events(id, after_seq, limit).await
+    }
+    async fn commit_submission(
+        &self,
+        id: &SessionId,
+        state: &ris_core::store::SessionRuntimeState,
+        events: &[AgentEvent],
+    ) -> Result<(), ris_core::store::StoreError> {
+        if self.fail_commit.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ris_core::store::StoreError::Io(
+                "injected queue persistence error".into(),
+            ));
+        }
+        self.inner.commit_submission(id, state, events).await
+    }
+}
+
+#[tokio::test]
+async fn queue_mutation_storage_failure_returns_http_500_without_advancing_state() {
+    use std::sync::atomic::Ordering;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = ws.path().join(".ris-data");
+    let no_cfg = ws.path().join("none.toml");
+    let mut cfg = RuntimeConfig::load(
+        ws.path(),
+        &CliOverrides {
+            provider: Some("mock".into()),
+            model: Some("mock".into()),
+            data_dir: Some(data.display().to_string()),
+            config_file: Some(no_cfg.display().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new()
+            .with_tool("shell", json!({"command": "echo hi || git reset --hard"}))
+            .with_stop(StopReason::ToolUse),
+        ScriptedTurn::text("done"),
+    ]);
+    let store = Arc::new(ToggleFailCommitStore {
+        inner: ris_core::store::JsonlStore::new(data.clone()),
+        fail_commit: std::sync::atomic::AtomicBool::new(false),
+    });
+    let rt = AgentRuntime::new_with_store(cfg.clone(), vec![mock], store.clone())
+        .await
+        .unwrap();
+    let state = server_state(rt.clone(), None, cfg.workspace.clone(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = run_with_listener(state, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = RisClient::new(base.clone(), None);
+    let http = reqwest::Client::new();
+
+    let sess = client
+        .create_session(&CreateSessionRequest {
+            mode: Some(PermissionMode::Default),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.meta.id.clone();
+
+    client
+        .submit(
+            &sid,
+            &SubmitRequest {
+                text: "block on approval".into(),
+                mode: SubmitMode::StartOrReject,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    wait_until(&client, &sid, |s| s.pending.approvals.len() == 1).await;
+
+    let q = client
+        .submit(
+            &sid,
+            &SubmitRequest {
+                text: "keep-me".into(),
+                mode: SubmitMode::Enqueue,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let qid = q.queue_id().unwrap().to_string();
+    let before = client.snapshot(&sid).await.unwrap();
+    let rev = before.queue.revision;
+
+    store.fail_commit.store(true, Ordering::SeqCst);
+
+    // PATCH edit -> 500
+    let edit_resp = http
+        .patch(format!("{base}/v1/sessions/{sid}/queue/{qid}"))
+        .json(&json!({"text": "changed", "expected_revision": rev}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status().as_u16(), 500);
+
+    // DELETE single item -> 500
+    let del_resp = http
+        .delete(format!(
+            "{base}/v1/sessions/{sid}/queue/{qid}?expected_revision={rev}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status().as_u16(), 500);
+
+    // DELETE entire queue -> 500
+    let clear_resp = http
+        .delete(format!(
+            "{base}/v1/sessions/{sid}/queue?expected_revision={rev}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status().as_u16(), 500);
+
+    let after = client.snapshot(&sid).await.unwrap();
+    assert_eq!(after.queue, before.queue);
+
+    task.abort();
+    rt.shutdown().await;
+
+    // Restart with a healthy store and verify disk still has original queue.
+    let srv2 = TestServer::start(ws.path(), &data, vec![ScriptedTurn::text("ran")]).await;
+    let disk_state = ris_core::store::JsonlStore::new(data)
+        .load_runtime_state(&sid)
+        .await
+        .unwrap();
+    assert_eq!(disk_state.queue.followups.len(), 1);
+    assert_eq!(disk_state.queue.followups[0].text, "keep-me");
+    srv2.crash().await;
 }

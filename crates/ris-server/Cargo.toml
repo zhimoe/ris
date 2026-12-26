@@ -17,6 +17,7 @@ tower-http.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 ris-wire.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true

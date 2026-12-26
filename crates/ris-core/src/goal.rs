@@ -24,6 +24,17 @@ struct GoalEntry {
     cancel: CancellationToken,
 }
 
+pub(crate) fn reconcile_goal_recovery(goal: &mut GoalState) -> bool {
+    let interrupted = goal.status == GoalStatus::Running;
+    if interrupted {
+        goal.status = GoalStatus::Blocked;
+        goal.last_error =
+            Some("Runtime interrupted. Inspect changes and explicitly restart the goal.".into());
+        goal.updated_at = now_ms();
+    }
+    interrupted
+}
+
 #[derive(Default)]
 pub struct GoalManager {
     entries: Mutex<HashMap<SessionId, GoalEntry>>,
@@ -34,29 +45,22 @@ impl GoalManager {
         Self::default()
     }
 
-    // Restore history only. Replaying a verification command or an interrupted
-    // tool without fresh user intent could repeat external side effects.
-    pub(crate) fn restore(&self, goal: &mut GoalState) -> bool {
+    /// Insert an already-reconciled goal snapshot into memory if absent.
+    /// Returns `true` when this call inserted the entry (so callers can roll
+    /// back only entries they introduced).
+    pub(crate) fn insert_restored(&self, goal: GoalState) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.contains_key(&goal.session_id) {
             return false;
         }
-        let interrupted = goal.status == GoalStatus::Running;
-        if interrupted {
-            goal.status = GoalStatus::Blocked;
-            goal.last_error = Some(
-                "Runtime interrupted. Inspect changes and explicitly restart the goal.".into(),
-            );
-            goal.updated_at = now_ms();
-        }
         entries.insert(
             goal.session_id.clone(),
             GoalEntry {
-                state: goal.clone(),
+                state: goal,
                 cancel: CancellationToken::new(),
             },
         );
-        interrupted
+        true
     }
     pub fn status(&self, session_id: &SessionId) -> Option<GoalState> {
         self.entries

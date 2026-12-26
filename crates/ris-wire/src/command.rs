@@ -413,6 +413,9 @@ pub struct RunRecord {
     pub images: Vec<InputImage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Optional JSON Schema that this run's final response must satisfy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn_id: Option<TurnId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

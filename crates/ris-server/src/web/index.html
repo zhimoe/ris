@@ -429,11 +429,17 @@
       if (userInitiated) $("sidebar").classList.remove("open");
     } catch (e) { toast(e.message, "error"); }
   }
-  async function reloadSnapshot(id) {
+  async function reloadSnapshot(id, signal) {
     try {
-      const snap = await api("/v1/sessions/" + id);
-      if (state.session && state.session.meta.id === id) applySnapshot(snap, false);
-    } catch (e) { /* keep trying through event loop */ }
+      const snap = await api("/v1/sessions/" + id, signal ? { signal } : {});
+      if (signal && signal.aborted) return true;
+      if (!state.session || state.session.meta.id !== id) return true;
+      applySnapshot(snap, false);
+      return true;
+    } catch (e) {
+      if (signal && signal.aborted) return true;
+      return false;
+    }
   }
   function applySnapshot(snap, switchSession) {
     if (state.abort) { try { state.abort.abort(); } catch (e) {} }
@@ -475,28 +481,38 @@
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-          let idx;
-          while ((idx = buf.indexOf("\n\n")) >= 0) {
-            const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
-            let event = "message"; let data = "";
-            for (const line of raw.split("\n")) {
-              if (line.startsWith(":")) continue;
-              if (line.startsWith("event:")) event = line.slice(6).trim();
-              else if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(5).replace(/^ /, "");
-            }
-            if (!data) continue;
-            if (event === "resync") { await reloadSnapshot(sessionId); return; }
-            if (event === "agent") {
-              let ev; try { ev = JSON.parse(data); } catch (e) { continue; }
-              if (ev.seq && ev.seq <= seq) continue;
-              if (ev.seq) seq = ev.seq;
-              handleEvent(ev);
+        let completed = false;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) { completed = true; break; }
+            buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+            let idx;
+            while ((idx = buf.indexOf("\n\n")) >= 0) {
+              const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
+              let event = "message"; let data = "";
+              for (const line of raw.split("\n")) {
+                if (line.startsWith(":")) continue;
+                if (line.startsWith("event:")) event = line.slice(6).trim();
+                else if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(5).replace(/^ /, "");
+              }
+              if (!data) continue;
+              if (event === "resync") {
+                const takenOver = await reloadSnapshot(sessionId, abort.signal);
+                if (takenOver) return;
+                throw new Error("resync snapshot reload failed");
+              }
+              if (event === "agent") {
+                let ev; try { ev = JSON.parse(data); } catch (e) { continue; }
+                if (ev.seq && ev.seq <= seq) continue;
+                if (ev.seq) seq = ev.seq;
+                handleEvent(ev);
+              }
             }
           }
+        } finally {
+          if (!completed) { try { await reader.cancel(); } catch (e) {} }
+          try { reader.releaseLock(); } catch (e) {}
         }
       } catch (e) {
         if (abort.signal.aborted) return;

@@ -1871,8 +1871,8 @@ fn heavy_turn_auto_rollup_and_two_level_mouse_click_expand() {
 
 #[test]
 fn goal_effort_bang_escape_and_at_mention_completion() {
-    let ws_path = std::env::temp_dir().join(format!("ris-tui-mention-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&ws_path);
+    let ws_dir = tempfile::tempdir().unwrap();
+    let ws_path = ws_dir.path();
     std::fs::create_dir_all(ws_path.join("src")).unwrap();
     std::fs::write(ws_path.join("src/auth.rs"), "pub fn login() {}\n").unwrap();
 
@@ -1997,6 +1997,7 @@ fn queued_strip_sidebar_plan_and_toasts_use_safe_1cell_glyphs_and_alt_m_promotes
         created_at: 1_700_000_001_000,
         durable: false,
         idempotency_key: None,
+        output_schema: None,
     });
 
     // Wide terminal with sidebar enabled: queued strip, sidebar QUEUE, sidebar/dock PLAN, and toasts.
