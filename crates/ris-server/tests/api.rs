@@ -666,7 +666,34 @@ async fn a2a_auth_discovery_send_and_get() {
         .unwrap();
     let url = card["supportedInterfaces"][0]["url"].as_str().unwrap();
     let msg = json!({"id":1,"jsonrpc":"2.0","method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"one","parts":[{"text":"hello"}]}}});
-    assert_eq!(c.post(url).json(&msg).send().await.unwrap().status(), 401);
+    let unauth = c.post(url).json(&msg).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+    assert!(unauth.headers().contains_key("x-request-id"));
+    assert_eq!(
+        unauth.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(unauth.headers().get("x-frame-options").unwrap(), "DENY");
+    // Push notifications are rejected with A2A standard -32003.
+    let push_resp: serde_json::Value = c
+        .post(url)
+        .bearer_auth("test-token")
+        .json(&json!({
+            "id": 99,
+            "jsonrpc": "2.0",
+            "method": "SendMessage",
+            "params": {
+                "message": {"role": "ROLE_USER", "messageId": "push-1", "parts": [{"text": "hi"}]},
+                "configuration": {"taskPushNotificationConfig": {"url": "https://example.invalid/hook"}}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(push_resp["error"]["code"], -32003);
     let response: serde_json::Value = c
         .post(url)
         .bearer_auth("test-token")

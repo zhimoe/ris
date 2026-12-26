@@ -74,6 +74,33 @@ impl GoalManager {
             .is_some_and(|e| e.state.status == GoalStatus::Running)
     }
 
+    /// Cancel any active goal loop for `session_id` and remove its entry so
+    /// deleted sessions never pin `Arc<SharedSession>` or hang background tasks.
+    pub fn cancel_and_remove(&self, session_id: &SessionId) {
+        if let Some(entry) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+        {
+            entry.cancel.cancel();
+        }
+    }
+
+    /// Cancel all active goal loops during runtime shutdown.
+    pub fn cancel_all(&self) {
+        let drained: Vec<GoalEntry> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        for entry in drained {
+            entry.cancel.cancel();
+        }
+    }
+
     /// Compaction-proof `[Active Goal Ledger]` injected into dynamic prompts
     /// and compaction checkpoints while a goal is actively running.
     pub fn ledger_summary(&self, session_id: &SessionId) -> Option<String> {

@@ -249,6 +249,7 @@ struct SandboxSection {
     mode: Option<String>,
     network: Option<bool>,
     extra_writable: Vec<String>,
+    browser_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -262,6 +263,7 @@ struct AgentSection {
     max_depth: Option<u32>,
     max_output_tokens_boost: Option<u32>,
     compact_max_failures: Option<u32>,
+    personal_memory: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -280,6 +282,7 @@ struct ServerSection {
     workspace_root: Option<String>,
     cors_origin: Option<String>,
     max_sessions: Option<usize>,
+    a2a_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -376,6 +379,11 @@ impl FileConfig {
                 .extra_writable
                 .extend(other.sandbox.extra_writable);
         }
+        if !other.sandbox.browser_domains.is_empty() {
+            self.sandbox
+                .browser_domains
+                .extend(other.sandbox.browser_domains);
+        }
         if other.agent.max_steps.is_some() {
             self.agent.max_steps = other.agent.max_steps;
         }
@@ -400,6 +408,9 @@ impl FileConfig {
         if other.agent.compact_max_failures.is_some() {
             self.agent.compact_max_failures = other.agent.compact_max_failures;
         }
+        if other.agent.personal_memory.is_some() {
+            self.agent.personal_memory = other.agent.personal_memory;
+        }
         if other.ui.sidebar.is_some() {
             self.ui.sidebar = other.ui.sidebar;
         }
@@ -423,6 +434,9 @@ impl FileConfig {
         }
         if other.server.max_sessions.is_some() {
             self.server.max_sessions = other.server.max_sessions;
+        }
+        if other.server.a2a_base_url.is_some() {
+            self.server.a2a_base_url = other.server.a2a_base_url;
         }
         for (name, cfg) in other.mcp.servers {
             self.mcp.servers.insert(name, cfg);
@@ -511,6 +525,7 @@ pub struct SandboxSettings {
     pub mode: SandboxMode,
     pub network: bool,
     pub extra_writable: Vec<PathBuf>,
+    pub browser_domains: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -523,6 +538,7 @@ pub struct AgentSettings {
     pub max_depth: u32,
     pub max_output_tokens_boost: u32,
     pub compact_max_failures: u32,
+    pub personal_memory: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -539,6 +555,7 @@ pub struct ServerSettings {
     pub workspace_root: PathBuf,
     pub cors_origin: Option<String>,
     pub max_sessions: usize,
+    pub a2a_base_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -738,6 +755,19 @@ impl RuntimeConfig {
                     config_warnings.push(format!(
                         "disabled project MCP server(s) [{}] in `{}`: project is not trusted (pass --trust-project to authorize)",
                         disabled_mcp.join(", "),
+                        project_file.display()
+                    ));
+                }
+                if !parsed.sandbox.browser_domains.is_empty() {
+                    parsed.sandbox.browser_domains.clear();
+                    config_warnings.push(format!(
+                        "ignored sandbox.browser_domains in untrusted project `{}`",
+                        project_file.display()
+                    ));
+                }
+                if parsed.server.a2a_base_url.take().is_some() {
+                    config_warnings.push(format!(
+                        "ignored server.a2a_base_url in untrusted project `{}`",
                         project_file.display()
                     ));
                 }
@@ -955,6 +985,37 @@ impl RuntimeConfig {
             h.command = h.command.clone();
         }
 
+        let mut browser_domains: Vec<String> = cfg
+            .sandbox
+            .browser_domains
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Some(env_domains) = env("RIS_BROWSER_DOMAINS") {
+            for d in env_domains
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !browser_domains.iter().any(|x| x.eq_ignore_ascii_case(d)) {
+                    browser_domains.push(d.to_string());
+                }
+            }
+        }
+        let disable_memory_env = std::env::var("RIS_DISABLE_MEMORY").ok().is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("false")
+        });
+        let personal_memory = cfg.agent.personal_memory.unwrap_or(true) && !disable_memory_env;
+        let a2a_base_url = cfg
+            .server
+            .a2a_base_url
+            .clone()
+            .or_else(|| env("RIS_A2A_BASE_URL"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         Ok(Self {
             model: ModelSettings {
                 provider,
@@ -973,6 +1034,7 @@ impl RuntimeConfig {
                 mode: sandbox_mode,
                 network,
                 extra_writable,
+                browser_domains,
             },
             agent: AgentSettings {
                 max_steps: overrides
@@ -991,6 +1053,7 @@ impl RuntimeConfig {
                     .unwrap_or(8_192)
                     .min(32_768),
                 compact_max_failures: cfg.agent.compact_max_failures.unwrap_or(2).clamp(1, 10),
+                personal_memory,
             },
             ui: UiSettings {
                 sidebar: cfg.ui.sidebar.unwrap_or(false),
@@ -1007,6 +1070,7 @@ impl RuntimeConfig {
                 workspace_root: server_workspace_root,
                 cors_origin: cfg.server.cors_origin.clone(),
                 max_sessions: cfg.server.max_sessions.unwrap_or(64).max(1),
+                a2a_base_url,
             },
             hooks,
             mcp_servers: cfg.mcp.servers.into_iter().collect(),

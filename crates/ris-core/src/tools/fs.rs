@@ -2,6 +2,7 @@ use super::{
     FileMutationData, PermissionDescriptor, Tool, ToolContext, ToolError, ToolOutcome, parse_args,
 };
 use crate::provider::ToolSpec;
+use crate::safe_fs::{FileOps, SafeWorkspace};
 use crate::skills::SkillRegistry;
 use crate::store::sha256_hex;
 use async_trait::async_trait;
@@ -1374,6 +1375,19 @@ impl Tool for MoveFileTool {
         }
     }
 
+    fn extra_permission_targets(&self, args: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in ["src", "source", "from", "dst", "destination", "to"] {
+            if let Some(p) = args.get(key).and_then(|v| v.as_str())
+                && !p.is_empty()
+                && !out.iter().any(|existing| existing == p)
+            {
+                out.push(p.to_string());
+            }
+        }
+        out
+    }
+
     fn concurrency_safe(&self, _args: &Value) -> bool {
         false
     }
@@ -1382,13 +1396,17 @@ impl Tool for MoveFileTool {
         let args: MoveFileArgs = parse_args(&args)?;
         let (src_full, src_rel) = resolve_workspace_path(&ctx.workspace, &args.src)?;
         let (dst_full, dst_rel) = resolve_workspace_path(&ctx.workspace, &args.dst)?;
+        if crate::shell_classify::is_git_metadata_path(&src_rel)
+            || crate::shell_classify::is_git_metadata_path(&dst_rel)
+        {
+            return Err(ToolError::Failed(
+                "moving to or from `.git` metadata is blocked".into(),
+            ));
+        }
         if src_rel == dst_rel {
             return Err(ToolError::InvalidArgs(
                 "source and destination paths are identical".into(),
             ));
-        }
-        if !src_full.exists() {
-            return Err(ToolError::Failed(format!("file not found: `{src_rel}`")));
         }
         if src_full.is_dir() {
             return Err(ToolError::Failed(format!(
@@ -1400,18 +1418,17 @@ impl Tool for MoveFileTool {
                 "destination `{dst_rel}` is a directory"
             )));
         }
-        let src_bytes = std::fs::read(&src_full)
-            .map_err(|e| ToolError::Failed(format!("cannot read `{src_rel}`: {e}")))?;
-        let dst_before = if dst_full.exists() {
-            let existing = std::fs::read(&dst_full)
-                .map_err(|e| ToolError::Failed(format!("cannot read `{dst_rel}`: {e}")))?;
-            if let Some(cache) = &ctx.file_state_cache {
-                cache.check_can_overwrite(&dst_full, &dst_rel, &existing)?;
-            }
-            Some(existing)
-        } else {
-            None
-        };
+        let safe_ws = SafeWorkspace::new(&ctx.workspace).map_err(ToolError::Failed)?;
+        let src_bytes = safe_ws
+            .read(&src_rel)
+            .map_err(ToolError::Failed)?
+            .ok_or_else(|| ToolError::Failed(format!("file not found: `{src_rel}`")))?;
+        let dst_before = safe_ws.read(&dst_rel).map_err(ToolError::Failed)?;
+        if let Some(existing) = &dst_before
+            && let Some(cache) = &ctx.file_state_cache
+        {
+            cache.check_can_overwrite(&dst_full, &dst_rel, existing)?;
+        }
         let line_count = String::from_utf8_lossy(&src_bytes).lines().count() as u32;
         safe_write_workspace(&ctx.workspace, &dst_rel, &src_bytes)?;
         safe_remove_workspace(&ctx.workspace, &src_rel)?;
@@ -1897,6 +1914,7 @@ mod tests {
             spill_dir: None,
             file_state_cache: None,
             bg_shells: None,
+            browser_domains: Vec::new(),
         }
     }
 

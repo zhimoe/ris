@@ -35,6 +35,7 @@ pub struct ServerState {
     pub token: Option<String>,
     pub workspace_root: std::path::PathBuf,
     pub cors_origin: Option<String>,
+    pub a2a_base_url: Option<String>,
 }
 
 #[derive(Debug)]
@@ -101,23 +102,6 @@ async fn auth_middleware(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    let needs_auth = path.starts_with("/v1/") || path.starts_with("/api/v1/") || path == "/metrics";
-    if let Some(token) = &state.token
-        && needs_auth
-    {
-        let provided = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim);
-        let ok = provided.map(|p| ct_eq(p, token)).unwrap_or(false);
-        if !ok {
-            return ApiError::Unauthorized("missing or invalid bearer token".into())
-                .into_response();
-        }
-    }
     let req_id = req
         .headers()
         .get("x-request-id")
@@ -131,7 +115,28 @@ async fn auth_middleware(
         })
         .map(str::to_string)
         .unwrap_or_else(|| RequestId::new().0);
-    let mut resp = next.run(req).await;
+
+    let path = req.uri().path();
+    let needs_auth = path.starts_with("/v1/") || path.starts_with("/api/v1/") || path == "/metrics";
+    let mut resp = if let Some(token) = &state.token
+        && needs_auth
+    {
+        let provided = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        let ok = provided.map(|p| ct_eq(p, token)).unwrap_or(false);
+        if !ok {
+            ApiError::Unauthorized("missing or invalid bearer token".into()).into_response()
+        } else {
+            next.run(req).await
+        }
+    } else {
+        next.run(req).await
+    };
+
     if let Ok(val) = HeaderValue::from_str(&req_id) {
         resp.headers_mut()
             .insert(header::HeaderName::from_static("x-request-id"), val);
@@ -146,7 +151,7 @@ async fn auth_middleware(
 }
 
 pub fn build_router(state: Arc<ServerState>) -> Router {
-    let base = std::env::var("RIS_A2A_BASE_URL").ok();
+    let base = state.a2a_base_url.clone();
     build_router_with_a2a(state, base.as_deref())
 }
 
@@ -299,11 +304,29 @@ pub fn server_state(
     workspace_root: std::path::PathBuf,
     cors_origin: Option<String>,
 ) -> Arc<ServerState> {
+    let a2a_base_url = runtime.config().server.a2a_base_url.clone();
     Arc::new(ServerState {
         runtime,
         token,
         workspace_root,
         cors_origin,
+        a2a_base_url,
+    })
+}
+
+pub fn server_state_with_a2a(
+    runtime: Arc<AgentRuntime>,
+    token: Option<String>,
+    workspace_root: std::path::PathBuf,
+    cors_origin: Option<String>,
+    a2a_base_url: Option<String>,
+) -> Arc<ServerState> {
+    Arc::new(ServerState {
+        runtime,
+        token,
+        workspace_root,
+        cors_origin,
+        a2a_base_url,
     })
 }
 
@@ -859,17 +882,8 @@ pub(crate) async fn search_sessions(
     State(state): State<Arc<ServerState>>,
     Query(query): Query<SearchSessionsQuery>,
 ) -> Result<Json<SessionListResponse>, ApiError> {
-    let needle = query.q.trim().to_ascii_lowercase();
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
-    let mut sessions = state.runtime.list_sessions().await?;
-    if !needle.is_empty() {
-        sessions.retain(|s| {
-            s.title.to_ascii_lowercase().contains(&needle)
-                || s.preview.to_ascii_lowercase().contains(&needle)
-                || s.id.as_str().to_ascii_lowercase().contains(&needle)
-        });
-    }
-    sessions.truncate(limit);
+    let sessions = state.runtime.search_sessions(&query.q, limit).await?;
     Ok(Json(SessionListResponse { sessions }))
 }
 
@@ -969,12 +983,7 @@ pub(crate) async fn stop_goal(
 }
 
 pub(crate) async fn list_skills(State(state): State<Arc<ServerState>>) -> Json<serde_json::Value> {
-    let home = ris_core::config::home_dir();
-    let reg = ris_core::skills::SkillRegistry::discover(
-        &state.workspace_root,
-        home.as_deref(),
-        &state.runtime.config().skills_extra_dirs,
-    );
+    let reg = state.runtime.discover_skills();
     let skills: Vec<serde_json::Value> = reg
         .skills()
         .iter()

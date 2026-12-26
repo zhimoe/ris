@@ -32,11 +32,20 @@ struct BgTaskEntry {
 pub struct BackgroundShellManager {
     tasks: Mutex<BTreeMap<String, BgTaskEntry>>,
     next_id: AtomicU64,
+    browser_session: Mutex<Option<String>>,
 }
 
 impl BackgroundShellManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn mark_browser_session(&self, session: &str) {
+        *self.browser_session.lock().unwrap() = Some(session.to_string());
+    }
+
+    pub(crate) fn clear_browser_session(&self) {
+        *self.browser_session.lock().unwrap() = None;
     }
 
     pub async fn spawn(
@@ -118,6 +127,16 @@ impl BackgroundShellManager {
         };
         for p in procs {
             p.kill().await;
+        }
+        let browser_sess = self.browser_session.lock().unwrap().take();
+        if let Some(sess) = browser_sess {
+            let mut cmd = tokio::process::Command::new("agent-browser");
+            cmd.args(["--session", &sess, "close"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), cmd.status()).await;
         }
     }
 
@@ -226,7 +245,12 @@ impl Tool for ShellTool {
             .or_else(|| args.get("runInBackground"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let mode_note = if bg { " (background)" } else { "" };
+        let pty = args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mode_note = match (bg, pty) {
+            (_, true) => " (interactive PTY)",
+            (true, false) => " (background)",
+            (false, false) => "",
+        };
         let preview = Some(format!(
             "Sandbox: {} | network: {}{mode_note}\n$ {}",
             self.sandbox_label(),
@@ -239,6 +263,10 @@ impl Tool for ShellTool {
             target: Some(command),
             preview,
         }
+    }
+
+    fn requires_explicit_approval(&self, args: &Value) -> bool {
+        args.get("pty").and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
     fn concurrency_safe(&self, _args: &Value) -> bool {
@@ -608,15 +636,19 @@ impl Tool for WriteStdinTool {
     }
     fn permission(&self, args: &Value) -> PermissionDescriptor {
         let chars = args["chars"].as_str().unwrap_or_default().to_owned();
+        let tid = args["task_id"].as_str().unwrap_or_default().trim();
         PermissionDescriptor {
             effect: ToolEffect::Exec,
             summary: chars.clone(),
             target: Some(chars.clone()),
-            preview: Some(format!("Terminal {} input: {:?}", args["task_id"], chars)),
+            preview: Some(format!("Terminal {tid} input: {chars:?}")),
         }
     }
+    fn requires_explicit_approval(&self, _args: &Value) -> bool {
+        true
+    }
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
-        let tid = args["task_id"].as_str().unwrap_or_default();
+        let tid = args["task_id"].as_str().unwrap_or_default().trim();
         let chars = args["chars"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 8192)
@@ -696,6 +728,7 @@ mod tests {
             spill_dir: None,
             file_state_cache: None,
             bg_shells: Some(Arc::new(BackgroundShellManager::new())),
+            browser_domains: Vec::new(),
         }
     }
 

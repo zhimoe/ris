@@ -8,6 +8,7 @@
 //! can undo all changes atomically.
 
 use crate::provider::ToolSpec;
+use crate::safe_fs::{FileOps, SafeWorkspace};
 use crate::tools::fs::{
     diff_texts, resolve_workspace_path, safe_remove_workspace, safe_write_workspace,
 };
@@ -312,6 +313,11 @@ impl Tool for ApplyPatchTool {
         }
     }
 
+    fn extra_permission_targets(&self, args: &Value) -> Vec<String> {
+        let patch = args.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+        extract_patch_targets(patch)
+    }
+
     fn concurrency_safe(&self, _args: &Value) -> bool {
         false
     }
@@ -428,12 +434,34 @@ impl Tool for ApplyPatchTool {
                                 "writing inside `.git` metadata is blocked".into(),
                             ));
                         }
-                        let (diff, added, removed) = diff_texts(&dest_rel, &original, &updated);
+                        if dest_rel == rel {
+                            return Err(ToolError::InvalidArgs(format!(
+                                "cannot move `{rel}` onto itself"
+                            )));
+                        }
+                        if dest_full.is_dir() {
+                            return Err(ToolError::Failed(format!(
+                                "destination `{dest_rel}` is a directory"
+                            )));
+                        }
+                        let dest_before = SafeWorkspace::new(&ctx.workspace)
+                            .and_then(|fs| fs.read(&dest_rel))
+                            .map_err(ToolError::Failed)?;
+                        if let Some(existing) = &dest_before
+                            && let Some(cache) = &ctx.file_state_cache
+                        {
+                            cache.check_can_overwrite(&dest_full, &dest_rel, existing)?;
+                        }
+                        let dest_base = dest_before
+                            .as_deref()
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_else(|| original.clone());
+                        let (diff, added, removed) = diff_texts(&dest_rel, &dest_base, &updated);
                         let src_removed = original.lines().count() as u32;
                         staged.push(StagedWrite::Write {
                             full: dest_full,
                             rel: dest_rel,
-                            before: None,
+                            before: dest_before,
                             after: updated.into_bytes(),
                             added,
                             removed,
@@ -568,5 +596,84 @@ mod tests {
         } else {
             panic!("expected update op");
         }
+    }
+
+    #[tokio::test]
+    async fn move_to_rejects_self_move_and_preserves_existing_dest_before_bytes() {
+        use crate::sandbox::{SandboxPolicy, create_sandbox};
+        use crate::skills::SkillRegistry;
+        use crate::tools::{SubagentRequest, ToolContext, ToolHost};
+        use ris_wire::{CallId, SessionId, TodoItem, TurnId};
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        struct NoopHost;
+        #[async_trait]
+        impl ToolHost for NoopHost {
+            async fn set_todos(&self, _: Vec<TodoItem>) -> Result<(), String> {
+                Ok(())
+            }
+            async fn spawn_subagent(
+                &self,
+                _: SubagentRequest,
+                _: crate::tools::ProgressFn,
+                _: CancellationToken,
+            ) -> Result<String, String> {
+                Err("nope".into())
+            }
+            async fn ask_user(&self, _: String, _: Vec<String>) -> Result<String, String> {
+                Err("nope".into())
+            }
+            async fn spill(&self, _: &str, _: &[u8]) -> Result<String, String> {
+                Err("nope".into())
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("a.txt"), "from a\n").unwrap();
+        std::fs::write(ws.path().join("b.txt"), "original b\n").unwrap();
+
+        let ctx = ToolContext {
+            workspace: ws.path().to_path_buf(),
+            cwd: ws.path().to_path_buf(),
+            session_id: SessionId::parse("sess_patch").unwrap(),
+            call_id: CallId::from("call_patch"),
+            turn_id: TurnId::from("turn_patch"),
+            cancel: CancellationToken::new(),
+            sandbox: create_sandbox(SandboxPolicy::workspace_write(ws.path())),
+            skills: Arc::new(SkillRegistry::default()),
+            host: Arc::new(NoopHost),
+            progress: Arc::new(|_| {}),
+            depth: 0,
+            allow_private_network: false,
+            spill_dir: None,
+            file_state_cache: None,
+            bg_shells: None,
+            browser_domains: Vec::new(),
+        };
+
+        // Self-move must fail without deleting a.txt.
+        let self_move = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: a.txt\n@@\n-from a\n+changed\n*** End Patch";
+        assert!(
+            ApplyPatchTool
+                .execute(json!({"patch": self_move}), &ctx)
+                .await
+                .is_err()
+        );
+        assert!(ws.path().join("a.txt").is_file());
+
+        // Overwriting existing destination must record its prior `before` bytes for rewind.
+        let overwrite = "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-from a\n+moved a\n*** End Patch";
+        let outcome = ApplyPatchTool
+            .execute(json!({"patch": overwrite}), &ctx)
+            .await
+            .unwrap();
+        let dst_mut = outcome
+            .mutations
+            .iter()
+            .find(|m| m.path == "b.txt")
+            .expect("destination mutation");
+        assert_eq!(dst_mut.before.as_deref(), Some(b"original b\n".as_slice()));
+        assert_eq!(dst_mut.after.as_deref(), Some(b"moved a\n".as_slice()));
     }
 }

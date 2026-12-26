@@ -29,6 +29,22 @@ fn operand(a: &Value, key: &str) -> Result<String, ToolError> {
         .map(str::to_owned)
         .ok_or_else(|| ToolError::InvalidArgs(format!("missing or invalid {key}")))
 }
+fn text_operand(a: &Value, key: &str) -> Result<String, ToolError> {
+    let s = a[key]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains('\0') && s.len() <= 8192)
+        .ok_or_else(|| ToolError::InvalidArgs(format!("missing or invalid {key}")))?;
+    // Allow negative numbers (e.g. "-100") and single "-" key without permitting CLI flags.
+    if s.starts_with('-')
+        && s != "-"
+        && !s[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.')
+    {
+        return Err(ToolError::InvalidArgs(format!(
+            "{key} must not look like a CLI flag"
+        )));
+    }
+    Ok(s.to_owned())
+}
 fn command(a: &Value, domains: &[&str]) -> Result<Vec<String>, ToolError> {
     let action = operand(a, "action")?;
     let mut cmd = vec![action.clone()];
@@ -36,17 +52,19 @@ fn command(a: &Value, domains: &[&str]) -> Result<Vec<String>, ToolError> {
         "open" => {
             let (url, host) = web::validate_url_syntax(&operand(a, "url")?, true)?;
             if !domains.iter().any(|d| d.eq_ignore_ascii_case(&host)) {
-                return Err(ToolError::Failed("host not in RIS_BROWSER_DOMAINS".into()));
+                return Err(ToolError::Failed(
+                    "host not in configured browser domains (sandbox.browser_domains / RIS_BROWSER_DOMAINS)".into(),
+                ));
             }
             cmd.push(url.to_string());
         }
         "click" | "fill" => {
             cmd.push(operand(a, "selector")?);
             if action == "fill" {
-                cmd.push(operand(a, "text")?)
+                cmd.push(text_operand(a, "text")?)
             }
         }
-        "press" => cmd.push(operand(a, "key")?),
+        "press" => cmd.push(text_operand(a, "key")?),
         "scroll" => cmd.push(if a["direction"] == "up" { "up" } else { "down" }.into()),
         "wait" => cmd.push(a["ms"].as_u64().unwrap_or(500).clamp(1, 10000).to_string()),
         "network" => cmd.push("requests".into()),
@@ -55,20 +73,37 @@ fn command(a: &Value, domains: &[&str]) -> Result<Vec<String>, ToolError> {
     }
     Ok(cmd)
 }
+pub(crate) fn session_name(session_id: &SessionId) -> String {
+    format!(
+        "ris-{}",
+        &crate::store::sha256_hex(session_id.as_str().as_bytes())[..24]
+    )
+}
 #[async_trait]
 impl Tool for Browser {
     fn spec(&self) -> ToolSpec {
-        ToolSpec{name:"browser".into(),description:"Use agent-browser in an isolated Ris session. Open an allowed URL, snapshot for @eN refs, interact, inspect and close. Screenshots return images. Do not enter secrets. Requires network and RIS_BROWSER_DOMAINS.".into(),input_schema:json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":ACTIONS},"url":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},"direction":{"type":"string","enum":["up","down"]},"ms":{"type":"integer"}}})}
+        ToolSpec{name:"browser".into(),description:"Use agent-browser in an isolated Ris session. Open an allowed URL, snapshot for @eN refs, interact, inspect and close. Screenshots return images. Do not enter secrets. Requires network and configured browser_domains (sandbox.browser_domains or RIS_BROWSER_DOMAINS).".into(),input_schema:json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":ACTIONS},"url":{"type":"string"},"selector":{"type":"string"},"text":{"type":"string"},"key":{"type":"string"},"direction":{"type":"string","enum":["up","down"]},"ms":{"type":"integer"}}})}
     }
     fn permission(&self, a: &Value) -> PermissionDescriptor {
+        let action = a["action"].as_str().unwrap_or("unknown");
+        let url = a["url"].as_str().unwrap_or_default();
+        let target = if action == "open" && !url.is_empty() {
+            if let Ok((_, host)) = web::validate_url_syntax(url, true) {
+                format!("open:{host}")
+            } else {
+                format!("open:{url}")
+            }
+        } else {
+            action.to_string()
+        };
         PermissionDescriptor {
             effect: ToolEffect::External,
-            summary: format!(
-                "browser {} {}",
-                a["action"],
-                a["url"].as_str().unwrap_or_default()
-            ),
-            target: Some("browser".into()),
+            summary: if url.is_empty() {
+                format!("browser {action}")
+            } else {
+                format!("browser {action} {url}")
+            },
+            target: Some(target),
             preview: Some(crate::redact::redact_secrets(&a.to_string())),
         }
     }
@@ -76,10 +111,10 @@ impl Tool for Browser {
         if !ctx.sandbox.policy().network {
             return Err(ToolError::Failed("sandbox network disabled".into()));
         }
-        let list = std::env::var("RIS_BROWSER_DOMAINS").unwrap_or_default();
-        let domains: Vec<_> = list
-            .split(',')
-            .map(str::trim)
+        let domains: Vec<&str> = ctx
+            .browser_domains
+            .iter()
+            .map(|d| d.trim())
             .filter(|d| !d.is_empty())
             .collect();
         if domains.is_empty()
@@ -91,32 +126,35 @@ impl Tool for Browser {
             })
         {
             return Err(ToolError::Failed(
-                "set RIS_BROWSER_DOMAINS to trusted comma-separated host names".into(),
+                "configure sandbox.browser_domains or RIS_BROWSER_DOMAINS with trusted comma-separated host names".into(),
             ));
         }
         let mut action = command(&a, &domains)?;
+        let action_label = a["action"].as_str().unwrap_or("action");
         let shot = action[0] == "screenshot";
+        let scratch_root = ctx.sandbox.scratch_dir().unwrap_or_else(std::env::temp_dir);
         let dir = tempfile::Builder::new()
-            .prefix(".ris-browser-")
-            .tempdir_in(&ctx.workspace)
+            .prefix("ris-browser-")
+            .tempdir_in(&scratch_root)
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         let scratch = SafeWorkspace::new(dir.path()).map_err(ToolError::Failed)?;
         scratch
             .write("config.json", b"{}")
             .map_err(ToolError::Failed)?;
+        let config_path =
+            crate::sandbox::strip_windows_verbatim_path(&dir.path().join("config.json"));
+        let screen_path =
+            crate::sandbox::strip_windows_verbatim_path(&dir.path().join("screen.png"));
         if shot {
-            action.push(dir.path().join("screen.png").display().to_string());
+            action.push(screen_path.display().to_string());
         }
-        let session = format!(
-            "ris-{}",
-            &crate::store::sha256_hex(ctx.session_id.as_str().as_bytes())[..24]
-        );
+        let session = session_name(&ctx.session_id);
         let mut req = ExecRequest::new("agent-browser")
             .args([
                 "--session",
                 &session,
                 "--config",
-                &dir.path().join("config.json").to_string_lossy(),
+                &config_path.to_string_lossy(),
                 "--idle-timeout",
                 "3m",
                 "--allowed-domains",
@@ -148,7 +186,14 @@ impl Tool for Browser {
         if out.cancelled {
             return Err(ToolError::Cancelled);
         }
-        let pres = ToolPresentation::new(ToolKind::Fetch, format!("Browser {}", a["action"]));
+        if let Some(bg) = &ctx.bg_shells {
+            if action_label == "close" {
+                bg.clear_browser_session();
+            } else if out.success() {
+                bg.mark_browser_session(&session);
+            }
+        }
+        let pres = ToolPresentation::new(ToolKind::Fetch, format!("Browser {action_label}"));
         if !out.success() {
             return Ok(ToolOutcome::error(
                 format!(

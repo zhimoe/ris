@@ -2234,7 +2234,7 @@ fn render_reasoning(
                 .unwrap_or("");
             one_line(last_line, width.saturating_sub(24))
         };
-        let hint = if running { "" } else { "Ctrl+O to expand" };
+        let hint = if running { "" } else { "Ctrl+T to expand" };
         let hint_w = text_width(hint);
         let base_w = spans_width(&header_spans);
         if !preview.is_empty() {
@@ -2262,7 +2262,7 @@ fn render_reasoning(
     let hint = if running {
         ""
     } else {
-        "click / Ctrl+O to collapse"
+        "click / Ctrl+T to collapse"
     };
     let left_w = spans_width(&header_spans);
     let hint_w = text_width(hint);
@@ -3236,7 +3236,7 @@ fn status_sep() -> Span<'static> {
 
 fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
-        format!("● {}", Theme::mode_label(app.session.meta.mode)),
+        format!("▸ {}", Theme::mode_label(app.session.meta.mode)),
         Theme::mode_style(app.session.meta.mode),
     )];
     if !app.session.meta.model.is_empty() {
@@ -3245,10 +3245,13 @@ fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Sp
             Some(eff) if !eff.is_empty() => format!("{}:{eff}", app.session.meta.model),
             _ => app.session.meta.model.clone(),
         };
-        spans.push(Span::styled(label, Style::new().fg(Theme::TEXT)));
+        spans.push(Span::styled(
+            sanitize_text(&label),
+            Style::new().fg(Theme::TEXT),
+        ));
     }
     if let Some(max_w) = cwd_width {
-        let cwd = shorten_cwd(&app.session.meta.cwd, max_w);
+        let cwd = shorten_cwd(&sanitize_text(&app.session.meta.cwd), max_w);
         if !cwd.is_empty() {
             spans.push(status_sep());
             spans.push(Span::styled(cwd, Style::new().fg(Theme::MUTED)));
@@ -3257,7 +3260,7 @@ fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Sp
             {
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(
-                    format!("({branch})"),
+                    format!("({})", sanitize_text(branch)),
                     Style::new().fg(Theme::CYAN),
                 ));
             }
@@ -3538,7 +3541,7 @@ fn render_approval(frame: &mut Frame, m: &ApprovalModal, area: Rect) {
         let detail = if let Some(preview) = &req.preview {
             sanitize_text(preview)
         } else {
-            serde_json::to_string_pretty(&req.arguments).unwrap_or_default()
+            sanitize_text(&serde_json::to_string_pretty(&req.arguments).unwrap_or_default())
         };
         let detail_lines: Vec<&str> = detail.lines().collect();
         let mut added = 0usize;
@@ -3844,10 +3847,11 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
     let w = inner.width as usize;
     let now = app.now_ms();
     let mut lines = picker_lines(p, inner.height as usize, |s, sel, _| {
-        let title = if s.title.trim().is_empty() {
+        let clean_title = sanitize_text(&s.title);
+        let title = if clean_title.trim().is_empty() {
             "untitled"
         } else {
-            s.title.as_str()
+            clean_title.as_str()
         };
         let mut spans = vec![
             Span::raw(if sel { "▸ " } else { "  " }),
@@ -3855,7 +3859,11 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
         ];
         spans.push(Span::styled(format!("  #{}", s.id.short()), Theme::faint()));
         spans.push(Span::styled(
-            format!("  {}/{}", s.provider, s.model),
+            format!(
+                "  {}/{}",
+                sanitize_text(&s.provider),
+                sanitize_text(&s.model)
+            ),
             Theme::muted(),
         ));
         spans.push(Span::styled(
@@ -3869,11 +3877,15 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
     });
     if let Some(s) = p.current() {
         lines.push(picker_footer("", w));
-        lines.push(picker_footer(&format!("cwd: {}", display_cwd(&s.cwd)), w));
-        let footer = if s.preview.is_empty() {
+        lines.push(picker_footer(
+            &format!("cwd: {}", display_cwd(&sanitize_text(&s.cwd))),
+            w,
+        ));
+        let clean_preview = sanitize_text(&s.preview);
+        let footer = if clean_preview.is_empty() {
             "Enter open · Esc close".to_string()
         } else {
-            format!("preview: {} · Enter open", s.preview)
+            format!("preview: {clean_preview} · Enter open")
         };
         lines.push(picker_footer(&footer, w));
     } else {
@@ -3983,10 +3995,13 @@ fn render_rewind(frame: &mut Frame, p: &PickerState<RewindChoice>, area: Rect) {
     });
     lines.push(picker_footer("", w));
     lines.push(picker_footer(
-        "Drops the chosen message and everything after it on this branch; restores workspace files",
+        "Drops the chosen message and everything after it on this branch; restores tracked file edits",
         w,
     ));
-    lines.push(picker_footer("changed by edit/write tools (shell side effects are not reverted). Enter confirm · Esc cancel", w));
+    lines.push(picker_footer(
+        "and foreground shell snapshots (external effects not reverted). Ctrl+P preview · Enter confirm · Esc cancel",
+        w,
+    ));
     frame.render_widget(
         Paragraph::new(Text::from(lines)).style(Theme::panel()),
         inner,
@@ -4073,22 +4088,26 @@ fn render_queue_modal(frame: &mut Frame, m: &QueueModal, area: Rect) {
 fn render_info(frame: &mut Frame, m: &mut InfoModal, area: Rect) {
     let width = area.width.saturating_sub(8).clamp(50, 88).min(area.width);
     let inner_w = width.saturating_sub(2) as usize;
+    let raw_output_modal = matches!(m.title.as_str(), "Shell output" | "Workspace diff")
+        || m.title.starts_with("Skill: ");
     let mut rendered: Vec<Line<'static>> = Vec::new();
     for raw in &m.lines {
-        if let Some(rest) = raw.strip_prefix("## ") {
+        let clean = sanitize_text(raw);
+        if !raw_output_modal && let Some(rest) = clean.strip_prefix("## ") {
             rendered.push(Line::from(Span::styled(
                 rest.to_string(),
                 Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
             )));
             continue;
         }
-        if raw.trim().is_empty() {
+        if clean.trim().is_empty() {
             rendered.push(Line::default());
             continue;
         }
         let mut prefix = Vec::new();
         let mut indent = 0;
-        let body = if let Some((label, desc)) = raw.split_once('\t') {
+        let body: String = if !raw_output_modal && let Some((label, desc)) = clean.split_once('\t')
+        {
             if inner_w >= 49 && text_width(label) <= 21 {
                 prefix.push(Span::styled(format!("  {label:<22}"), Theme::base()));
                 indent = 24;
@@ -4102,12 +4121,12 @@ fn render_info(frame: &mut Frame, m: &mut InfoModal, area: Rect) {
                 indent = 2;
                 prefix.push(Span::raw("  "));
             }
-            desc
+            desc.replace('\t', "    ")
         } else {
-            raw.as_str()
+            clean.replace('\t', "    ")
         };
         rendered.extend(wrap_spans(
-            vec![Span::styled(body.to_owned(), Theme::muted())],
+            vec![Span::styled(body, Theme::muted())],
             inner_w,
             prefix,
             vec![Span::raw(" ".repeat(indent))],

@@ -19,16 +19,28 @@ pub(super) fn body(cfg: &OpenAiChatConfig, r: &ModelRequest) -> Value {
     if r.max_output_tokens > 0 {
         v["max_output_tokens"] = r.max_output_tokens.into()
     }
-    if cfg.thinking
-        && let Some(e) = r.effort.as_ref().or(cfg.effort.as_ref())
-    {
-        let effort = match e.as_str() {
-            "max" => "xhigh",
-            "off" => "none",
-            s => s,
-        };
-        if !effort.is_empty() {
-            v["reasoning"] = json!({"effort":effort});
+    if is_openai_reasoning_model(&r.model) {
+        let req_effort = r.effort.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let cfg_effort = cfg
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chosen = req_effort.or(if cfg.thinking {
+            cfg_effort
+        } else {
+            Some("none")
+        });
+        if let Some(raw) = chosen {
+            let lower = raw.to_ascii_lowercase();
+            let effort = match lower.as_str() {
+                "max" => "xhigh",
+                "off" => "none",
+                s => s,
+            };
+            if !effort.is_empty() {
+                v["reasoning"] = json!({"effort": effort});
+            }
         }
     }
     v
@@ -61,13 +73,24 @@ impl StreamState {
                 out.push(Ok(StreamEvent::ThinkingDelta { text: delta }))
             }
             "response.output_item.done" if item["type"] == "reasoning" => {
-                let text = item["summary"]
+                let summary_text = item["summary"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(|t| t["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                let text = if !summary_text.is_empty() {
+                    summary_text
+                } else {
+                    item["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
                 let redacted = item["encrypted_content"]
                     .as_str()
                     .map(|s| format!("responses:{s}"));
@@ -106,34 +129,39 @@ impl StreamState {
                 ));
             }
             "response.completed" | "response.incomplete" => {
-                for (i, item) in response["output"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                {
-                    if item["type"] == "function_call" {
-                        self.record_call(i as u32, item, out);
+                let is_incomplete = ty == "response.incomplete";
+                let incomplete_reason = response["incomplete_details"]["reason"]
+                    .as_str()
+                    .unwrap_or_default();
+                if is_incomplete && incomplete_reason != "max_output_tokens" {
+                    self.tools.clear();
+                    self.stop_reason = Some(StopReason::Refusal);
+                } else {
+                    for (i, item) in response["output"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        if item["type"] == "function_call" {
+                            self.record_call(i as u32, item, out);
+                        }
                     }
-                }
-                if self
-                    .tools
-                    .values()
-                    .any(|t| t.id.is_empty() || t.name.is_empty())
-                {
-                    return Err(ProviderError::Network(
-                        "Responses call missing id or name".into(),
-                    ));
-                }
-                if ty == "response.incomplete" {
-                    self.stop_reason = Some(
-                        if response["incomplete_details"]["reason"] == "max_output_tokens" {
-                            StopReason::MaxTokens
-                        } else {
-                            self.tools.clear();
-                            StopReason::Refusal
-                        },
-                    );
+                    if is_incomplete {
+                        self.stop_reason = Some(StopReason::MaxTokens);
+                        // Drop partial function calls that were cut off before id/name arrived;
+                        // `turn.rs` handles MaxTokens boost + truncated tool-arg recovery.
+                        self.tools
+                            .retain(|_, t| !t.id.is_empty() && !t.name.is_empty());
+                    } else if self
+                        .tools
+                        .values()
+                        .any(|t| t.id.is_empty() || t.name.is_empty())
+                    {
+                        return Err(ProviderError::Network(
+                            "Responses call missing id or name".into(),
+                        ));
+                    }
                 }
                 let u = &response["usage"];
                 if u.is_object() {

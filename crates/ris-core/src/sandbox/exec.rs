@@ -774,16 +774,22 @@ async fn kill_tree(pid: Option<u32>) {
     }
 }
 
-/// Strip the Windows verbatim path prefix (`\\?\`) so `cmd.exe` accepts the
-/// working directory without complaining about UNC paths.
-#[cfg(windows)]
-fn strip_windows_verbatim_path(path: &std::path::Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
+/// Strip the Windows verbatim path prefix (`\\?\`) so child tools (`cmd.exe`,
+/// `ast-grep`, `agent-browser`) accept normalized paths without UNC errors.
+pub fn strip_windows_verbatim_path(path: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    #[cfg(not(windows))]
+    {
         path.to_path_buf()
     }
 }

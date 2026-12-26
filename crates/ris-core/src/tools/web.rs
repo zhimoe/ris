@@ -1218,6 +1218,7 @@ mod tests {
             spill_dir: None,
             file_state_cache: None,
             bg_shells: None,
+            browser_domains: Vec::new(),
         }
     }
 

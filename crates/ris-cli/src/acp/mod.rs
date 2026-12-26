@@ -175,9 +175,23 @@ impl AcpServer {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<RpcFrame, AcpError> {
+        struct PendingGuard<'a> {
+            pending: &'a std::sync::Mutex<HashMap<String, oneshot::Sender<RpcFrame>>>,
+            key: String,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.pending.lock().unwrap().remove(&self.key);
+            }
+        }
+
         let id_str = format!("acp-{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id_str.clone(), tx);
+        let _guard = PendingGuard {
+            pending: &self.pending,
+            key: id_str.clone(),
+        };
 
         if let Err(e) = self
             .send_frame(&RpcFrame::request(
@@ -187,19 +201,16 @@ impl AcpServer {
             ))
             .await
         {
-            self.pending.lock().unwrap().remove(&id_str);
             return Err(AcpError::internal(format!(
                 "failed to write ACP frame: {e}"
             )));
         }
 
-        let res = tokio::select! {
+        tokio::select! {
             resp = rx => resp.map_err(|_| AcpError::internal("ACP client response channel closed")),
             _ = cancel.cancelled() => Err(AcpError::internal("ACP request cancelled")),
             _ = self.conn_cancel.cancelled() => Err(AcpError::internal("ACP connection closed")),
-        };
-        self.pending.lock().unwrap().remove(&id_str);
-        res
+        }
     }
 
     pub(crate) async fn dispatch(self: &Arc<Self>, req: RpcFrame) {
@@ -221,6 +232,9 @@ impl AcpServer {
         let mut tasks = JoinSet::new();
 
         while let Some(line) = lines.next_line().await? {
+            // Reap finished background prompt tasks so long editor sessions never leak JoinSet entries.
+            while tasks.try_join_next().is_some() {}
+
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -242,17 +256,16 @@ impl AcpServer {
                 }
             };
 
-            if let (None, Some(id)) = (&frame.method, &frame.id) {
-                let key = id_key(id);
-                let tx = self.pending.lock().unwrap().remove(&key);
-                if let Some(tx) = tx {
-                    let _ = tx.send(frame);
-                }
-                continue;
-            }
-
             if frame.method.is_none() {
-                if frame.id.is_some() {
+                if let Some(id) = &frame.id
+                    && (frame.result.is_some() || frame.error.is_some())
+                {
+                    let key = id_key(id);
+                    let tx = self.pending.lock().unwrap().remove(&key);
+                    if let Some(tx) = tx {
+                        let _ = tx.send(frame);
+                    }
+                } else if frame.id.is_some() {
                     let _ = self
                         .send_frame(&RpcFrame::error(
                             frame.id,
@@ -267,10 +280,18 @@ impl AcpServer {
                 continue;
             }
 
-            let srv = Arc::clone(self);
-            tasks.spawn(async move {
-                srv.dispatch(frame).await;
-            });
+            // Execute fast state/control methods inline in wire order so pipelined
+            // `initialize`, `session/set_mode`, `session/set_config_option`, and
+            // `session/cancel` never race ahead of or behind `session/prompt`.
+            let method = frame.method.as_deref().unwrap_or_default();
+            if matches!(method, "session/prompt") {
+                let srv = Arc::clone(self);
+                tasks.spawn(async move {
+                    srv.dispatch(frame).await;
+                });
+            } else {
+                self.dispatch(frame).await;
+            }
         }
 
         self.conn_cancel.cancel();

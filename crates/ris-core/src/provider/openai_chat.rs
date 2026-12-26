@@ -93,10 +93,11 @@ impl OpenAiChatProvider {
     fn endpoint(&self) -> String {
         let base = self.cfg.base_url.trim_end_matches('/');
         if self.responses {
-            return format!(
-                "{}/responses",
-                base.strip_suffix("/responses").unwrap_or(base)
-            );
+            let root = base
+                .strip_suffix("/responses")
+                .or_else(|| base.strip_suffix("/chat/completions"))
+                .unwrap_or(base);
+            return format!("{root}/responses");
         }
         if base.ends_with("/chat/completions") {
             base.to_string()
@@ -144,7 +145,11 @@ impl ModelProvider for OpenAiChatProvider {
     }
 
     fn kind(&self) -> &str {
-        "openai_chat"
+        if self.responses {
+            "openai_responses"
+        } else {
+            "openai_chat"
+        }
     }
 
     fn models(&self) -> Vec<ModelInfo> {
@@ -1141,5 +1146,60 @@ mod tests {
         cfg.thinking = false;
         let body = build_body(&cfg, &body_req("gpt-5"));
         assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn responses_adapter_effort_gating_incomplete_and_reasoning_content() {
+        let mut cfg = OpenAiChatConfig::new(
+            "https://api.openai.com/v1/chat/completions",
+            Some("k".into()),
+            vec![],
+        );
+        cfg.thinking = true;
+        cfg.effort = Some("high".into());
+        let provider = OpenAiChatProvider::new("resp", cfg.clone()).with_responses(true);
+        assert_eq!(provider.kind(), "openai_responses");
+        assert_eq!(provider.endpoint(), "https://api.openai.com/v1/responses");
+
+        // Non-reasoning model must not receive `reasoning` field.
+        let body_non_reasoning = responses::body(&cfg, &body_req("gpt-4.1"));
+        assert!(body_non_reasoning.get("reasoning").is_none());
+
+        // Reasoning model with thinking=false sends explicit `{"effort": "none"}`.
+        let mut cfg_off = cfg.clone();
+        cfg_off.thinking = false;
+        cfg_off.effort = None;
+        let body_off = responses::body(&cfg_off, &body_req("gpt-5"));
+        assert_eq!(body_off["reasoning"]["effort"], "none");
+
+        // `output_item.done` falls back to `item.content` when `summary` is empty.
+        let mut st = StreamState::default();
+        let mut out = Vec::new();
+        st.response_event(
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"step by step"}],"encrypted_content":"enc123"}}"#,
+            &mut out,
+        )
+        .unwrap();
+        assert!(out.iter().any(|ev| matches!(
+            ev,
+            Ok(StreamEvent::ThinkingCompleted { text, redacted, .. })
+                if text == "step by step" && redacted.as_deref() == Some("responses:enc123")
+        )));
+
+        // `response.incomplete` with content_filter returns StopReason::Refusal instead of retryable Network error.
+        let mut st_refusal = StreamState::default();
+        let mut out_refusal = Vec::new();
+        st_refusal
+            .response_event(
+                r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"},"output":[{"type":"function_call"}]}}"#,
+                &mut out_refusal,
+            )
+            .unwrap();
+        assert!(out_refusal.iter().any(|ev| matches!(
+            ev,
+            Ok(StreamEvent::Finished {
+                stop_reason: StopReason::Refusal
+            })
+        )));
     }
 }

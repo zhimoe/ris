@@ -337,6 +337,8 @@ pub struct App {
     /// Requests waiting to be shown (approval/question modal FIFO).
     pub pending_approvals: VecDeque<ApprovalRequest>,
     pub pending_questions: VecDeque<QuestionRequest>,
+    /// Deferred info modal queued when an Approval or Question modal is open.
+    pub deferred_info_modal: Option<InfoModal>,
     pub running: bool,
     pub turn_started_at: Option<Instant>,
     pub activity: String,
@@ -402,6 +404,7 @@ impl App {
             overlay: None,
             pending_approvals: VecDeque::new(),
             pending_questions: VecDeque::new(),
+            deferred_info_modal: None,
             running: false,
             turn_started_at: None,
             activity: String::new(),
@@ -555,7 +558,8 @@ impl App {
         &self,
         mut commands: Vec<&'static SlashCommand>,
     ) -> Vec<&'static SlashCommand> {
-        commands.retain(|c| self.manages_providers || c.name != "connect");
+        commands
+            .retain(|c| self.manages_providers || !matches!(c.name, "connect" | "diff" | "memory"));
         commands
     }
 
@@ -1010,7 +1014,7 @@ impl App {
             return;
         }
         match name {
-            "help" => self.overlay = Some(Overlay::Info(topic_help(args, self.manages_providers))),
+            "help" => self.open_info_modal(topic_help(args, self.manages_providers)),
             "new" | "clear" => {
                 if self.running {
                     self.toast(
@@ -1022,7 +1026,7 @@ impl App {
                 }
             }
             "sessions" | "resume" | "search" => {
-                if self.running && name != "search" {
+                if self.running {
                     self.toast(
                         NoticeLevel::Warn,
                         "Stop the current turn (Esc) before switching sessions.",
@@ -1030,6 +1034,12 @@ impl App {
                     return;
                 }
                 let query = args.trim();
+                if name == "search" && !query.is_empty() {
+                    self.emit(TuiAction::SearchSessions {
+                        query: query.to_string(),
+                    });
+                    return;
+                }
                 if !query.is_empty() {
                     let matches: Vec<&SessionSummary> = self
                         .sessions
@@ -1054,12 +1064,13 @@ impl App {
                     .map(|s| {
                         (
                             format!(
-                                "{} {} {} {} {}",
+                                "{} {} {} {} {} {}",
                                 s.title,
                                 s.cwd,
                                 s.provider,
                                 s.model,
-                                s.id.short()
+                                s.id.short(),
+                                s.id.as_str()
                             ),
                             s.clone(),
                         )
@@ -1571,6 +1582,7 @@ impl App {
             );
             return false;
         }
+        self.pending_submit_text = Some(text.clone());
         self.toast(NoticeLevel::Info, "Sending queued message immediately");
         self.emit(TuiAction::PromoteQueued {
             session_id: self.session_id(),
@@ -1583,6 +1595,23 @@ impl App {
     // ---------------------------------------------------------------------
     // Overlays
     // ---------------------------------------------------------------------
+
+    fn open_info_modal(&mut self, modal: InfoModal) {
+        // Never overwrite an active interactive Approval or Question modal:
+        // discarding a popped request would deadlock the running turn.
+        if matches!(
+            self.overlay,
+            Some(Overlay::Approval(_) | Overlay::Question(_))
+        ) {
+            self.deferred_info_modal = Some(modal);
+            self.toast(
+                NoticeLevel::Info,
+                "Answer the active prompt first; details will open next.",
+            );
+        } else {
+            self.overlay = Some(Overlay::Info(modal));
+        }
+    }
 
     pub fn present_next_modal(&mut self) {
         if self.overlay.is_some() {
@@ -1601,6 +1630,8 @@ impl App {
                 custom,
                 input: String::new(),
             }));
+        } else if let Some(info) = self.deferred_info_modal.take() {
+            self.overlay = Some(Overlay::Info(info));
         }
     }
 
@@ -1638,7 +1669,7 @@ impl App {
                         request_id: modal.request.request_id.clone(),
                         choice,
                     });
-                    // Do not re-present the same request; wait for resolved/next events.
+                    self.present_next_modal();
                 } else {
                     self.overlay = Some(Overlay::Approval(modal));
                 }
@@ -1655,6 +1686,7 @@ impl App {
                                     request_id: modal.request.request_id.clone(),
                                     answer,
                                 });
+                                self.present_next_modal();
                             } else {
                                 self.overlay = Some(Overlay::Question(modal));
                             }
@@ -1774,7 +1806,13 @@ impl App {
             Overlay::Sessions(mut p) => match list_nav(&mut p, key) {
                 ListNav::Cancel => {}
                 ListNav::Enter => {
-                    if let Some(s) = p.current().cloned() {
+                    if self.running {
+                        self.toast(
+                            NoticeLevel::Warn,
+                            "Stop the current turn (Esc) before switching sessions.",
+                        );
+                        self.overlay = Some(Overlay::Sessions(p));
+                    } else if let Some(s) = p.current().cloned() {
                         self.input.clear();
                         self.emit(TuiAction::LoadSnapshot {
                             session_id: s.id.clone(),
@@ -2249,7 +2287,7 @@ impl App {
                         }
                         (ItemDelta::Thinking { delta }, ItemKind::Reasoning { text, .. }) => {
                             text.push_str(delta);
-                            if !self.running {
+                            if self.running {
                                 self.activity = "Thinking".into();
                             }
                         }
@@ -2487,12 +2525,13 @@ impl App {
                             .map(|s| {
                                 (
                                     format!(
-                                        "{} {} {} {} {}",
+                                        "{} {} {} {} {} {}",
                                         s.title,
                                         s.cwd,
                                         s.provider,
                                         s.model,
-                                        s.id.short()
+                                        s.id.short(),
+                                        s.id.as_str()
                                     ),
                                     s.clone(),
                                 )
@@ -2503,6 +2542,89 @@ impl App {
                 }
                 Err(e) => self.toast(NoticeLevel::Error, format!("Could not list sessions: {e}")),
             },
+            ActionResult::SearchSessions { query, results } => match results {
+                Ok(list) => {
+                    if list.is_empty() {
+                        self.toast(NoticeLevel::Info, format!("No sessions matched `{query}`."));
+                    } else {
+                        let items: Vec<(String, SessionSummary)> = list
+                            .into_iter()
+                            .map(|s| {
+                                (
+                                    format!(
+                                        "{} {} {} {} {} {} {}",
+                                        s.title,
+                                        s.preview,
+                                        s.cwd,
+                                        s.provider,
+                                        s.model,
+                                        s.id.short(),
+                                        s.id.as_str()
+                                    ),
+                                    s,
+                                )
+                            })
+                            .collect();
+                        let picker = PickerState::new(
+                            format!("Search: {query}"),
+                            items,
+                            "No matching sessions",
+                        );
+                        if matches!(
+                            self.overlay,
+                            Some(Overlay::Approval(_) | Overlay::Question(_))
+                        ) {
+                            self.toast(
+                                NoticeLevel::Info,
+                                "Answer the active prompt before switching sessions.",
+                            );
+                        } else {
+                            self.overlay = Some(Overlay::Sessions(picker));
+                        }
+                    }
+                }
+                Err(e) => self.toast(NoticeLevel::Error, format!("Search failed: {e}")),
+            },
+            ActionResult::MentionCompletions {
+                at_pos,
+                cursor,
+                prefix,
+                candidates,
+            } => {
+                if self.input.cursor == cursor
+                    && self.input.text.len() >= cursor
+                    && self.input.text.is_char_boundary(at_pos)
+                    && self.input.text.is_char_boundary(cursor)
+                    && self.input.text.get(at_pos..cursor) == Some(&format!("@{prefix}"))
+                    && let Some(first) = candidates.first()
+                {
+                    let replacement = if first.contains(' ') {
+                        format!("@\"{first}\" ")
+                    } else {
+                        format!("@{first} ")
+                    };
+                    let after = self.input.text[cursor..].to_string();
+                    let mut next = String::with_capacity(at_pos + replacement.len() + after.len());
+                    next.push_str(&self.input.text[..at_pos]);
+                    next.push_str(&replacement);
+                    let new_cursor = next.len();
+                    next.push_str(&after);
+                    self.input.text = next;
+                    self.input.cursor = new_cursor;
+                    if candidates.len() > 1 {
+                        let others: Vec<&str> = candidates
+                            .iter()
+                            .skip(1)
+                            .take(4)
+                            .map(String::as_str)
+                            .collect();
+                        self.toast(
+                            NoticeLevel::Info,
+                            format!("Completed @{first} (also: {})", others.join(", ")),
+                        );
+                    }
+                }
+            }
             ActionResult::Models(res) => match res {
                 Ok(resp) => {
                     self.models = flatten_models(&resp);
@@ -2527,11 +2649,11 @@ impl App {
                 Err(e) => self.toast(NoticeLevel::Error, e),
             },
             ActionResult::InfoModal { title, lines } => {
-                self.overlay = Some(Overlay::Info(InfoModal {
+                self.open_info_modal(InfoModal {
                     title,
                     lines,
                     scroll: 0,
-                }));
+                });
             }
             ActionResult::GoalState(res) => match res {
                 Ok(Some(goal)) => {
@@ -2639,6 +2761,7 @@ impl App {
             self.overlay = None;
             self.pending_approvals.clear();
             self.pending_questions.clear();
+            self.deferred_info_modal = None;
             self.pending_submit_text = None;
             self.slash_selected = 0;
             self.expanded_turns.clear();
@@ -2937,15 +3060,15 @@ impl App {
                 lines.push(format!("  - {d}"));
             }
         }
-        self.overlay = Some(Overlay::Info(InfoModal {
+        self.open_info_modal(InfoModal {
             title: "Goal Status".into(),
             lines,
             scroll: 0,
-        }));
+        });
     }
 
-    /// Complete an active `@path` token at the cursor against files in the
-    /// current session workspace.
+    /// Delegate `@path` Tab completion to `TuiHost` so `ris-tui` never performs
+    /// direct local filesystem I/O (which would leak client paths in `ris attach`).
     fn try_complete_at_mention(&mut self) -> bool {
         let cursor = self.input.cursor.min(self.input.text.len());
         let before = &self.input.text[..cursor];
@@ -2962,115 +3085,13 @@ impl App {
         if prefix.chars().any(char::is_whitespace) {
             return false;
         }
-        let ws = std::path::Path::new(&self.session.meta.cwd);
-        if !ws.is_dir() {
-            return false;
-        }
-        let matches = collect_mention_candidates(ws, prefix, 12);
-        let Some(first) = matches.first() else {
-            return false;
-        };
-        let replacement = if first.contains(' ') {
-            format!("@\"{first}\" ")
-        } else {
-            format!("@{first} ")
-        };
-        let after = self.input.text[cursor..].to_string();
-        let mut next = String::with_capacity(at_pos + replacement.len() + after.len());
-        next.push_str(&self.input.text[..at_pos]);
-        next.push_str(&replacement);
-        let new_cursor = next.len();
-        next.push_str(&after);
-        self.input.text = next;
-        self.input.cursor = new_cursor;
-        if matches.len() > 1 {
-            let others: Vec<&str> = matches.iter().skip(1).take(4).map(String::as_str).collect();
-            self.toast(
-                NoticeLevel::Info,
-                format!("Completed @{first} (also: {})", others.join(", ")),
-            );
-        }
+        self.emit(TuiAction::CompleteMention {
+            session_id: self.session_id(),
+            at_pos,
+            cursor,
+            prefix: prefix.to_string(),
+        });
         true
-    }
-}
-
-fn collect_mention_candidates(
-    workspace: &std::path::Path,
-    query: &str,
-    limit: usize,
-) -> Vec<String> {
-    let mut files = Vec::new();
-    walk_mention_dir(workspace, workspace, 0, &mut files);
-    let q = query.trim().to_ascii_lowercase();
-    let mut scored: Vec<(u8, String)> = files
-        .into_iter()
-        .filter_map(|rel| {
-            if q.is_empty() {
-                return Some((0, rel));
-            }
-            let lower = rel.to_ascii_lowercase();
-            let base = lower.rsplit('/').next().unwrap_or(&lower);
-            if base.starts_with(&q) {
-                Some((0, rel))
-            } else if lower.starts_with(&q) {
-                Some((1, rel))
-            } else if base.contains(&q) {
-                Some((2, rel))
-            } else if lower.contains(&q) {
-                Some((3, rel))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().take(limit).map(|(_, p)| p).collect()
-}
-
-fn walk_mention_dir(
-    root: &std::path::Path,
-    dir: &std::path::Path,
-    depth: usize,
-    out: &mut Vec<String>,
-) {
-    const SKIP: &[&str] = &[
-        ".git",
-        "target",
-        "node_modules",
-        ".venv",
-        "venv",
-        "__pycache__",
-        "dist",
-        "build",
-    ];
-    if depth > 5 || out.len() >= 1_000 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        if out.len() >= 1_000 {
-            return;
-        }
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let path = entry.path();
-        if ft.is_dir() {
-            if !SKIP.contains(&name_str.as_ref()) {
-                walk_mention_dir(root, &path, depth + 1, out);
-            }
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
-        }
     }
 }
 

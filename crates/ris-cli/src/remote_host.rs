@@ -34,6 +34,10 @@ impl TuiHost for RemoteHost {
         self.client.list_sessions().await.map_err(e)
     }
 
+    async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
+        self.client.search_sessions(query, 50).await.map_err(e)
+    }
+
     async fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, String> {
         self.client.snapshot(id).await.map_err(e)
     }
@@ -125,6 +129,75 @@ impl TuiHost for RemoteHost {
         self.client.stop_goal(id).await.map_err(e)
     }
 
+    async fn inspect_info(
+        &self,
+        _id: &SessionId,
+        topic: &str,
+        _arg: &str,
+    ) -> Result<(String, Vec<String>), String> {
+        match topic {
+            "doctor" => {
+                let diag = self.client.diagnostics().await.map_err(e)?;
+                let health = self.client.health().await.ok();
+                let version = health
+                    .as_ref()
+                    .and_then(|h| h["version"].as_str())
+                    .unwrap_or("unknown");
+                let lines = vec![
+                    format!("Server version:\tris {version}"),
+                    format!(
+                        "Resident actors:\t{} / {}",
+                        diag.resident_actors, diag.max_resident_actors
+                    ),
+                    format!(
+                        "Running turns:\t{} / {}",
+                        diag.running_turns, diag.max_concurrent_runs
+                    ),
+                    format!("Persisted sessions:\t{}", diag.total_persisted_sessions),
+                    format!("Total evictions:\t{}", diag.total_evictions),
+                ];
+                Ok(("Remote Doctor".into(), lines))
+            }
+            "skills" => {
+                let raw = self.client.skills().await.map_err(e)?;
+                let mut lines = Vec::new();
+                if let Some(arr) = raw.get("skills").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        lines.push("No skills discovered on remote server.".into());
+                    } else {
+                        for sk in arr {
+                            let name = sk["name"].as_str().unwrap_or("");
+                            let desc = sk["description"].as_str().unwrap_or("");
+                            lines.push(format!("{name}\t{desc}"));
+                        }
+                    }
+                }
+                Ok(("Remote Skills".into(), lines))
+            }
+            "mcp" => {
+                let raw = self.client.mcp().await.map_err(e)?;
+                let mut lines = Vec::new();
+                if let Some(arr) = raw.get("servers").and_then(|v| v.as_array()) {
+                    if arr.is_empty() {
+                        lines.push("No MCP servers connected on remote server.".into());
+                    } else {
+                        for srv in arr {
+                            let name = srv["name"].as_str().unwrap_or("");
+                            let tools = srv["tool_count"].as_u64().unwrap_or(0);
+                            let resources = srv["resource_count"].as_u64().unwrap_or(0);
+                            let prompts = srv["prompt_count"].as_u64().unwrap_or(0);
+                            lines.push(format!(
+                                "{name}\t{tools} tools, {resources} resources, {prompts} prompts"
+                            ));
+                        }
+                    }
+                }
+                Ok(("Remote MCP Servers".into(), lines))
+            }
+            other => Err(format!("`/{other}` is not supported on remote sessions.")),
+        }
+    }
+
     async fn compact(&self, id: &SessionId) -> Result<(), String> {
         self.client.compact(id).await.map_err(e)
     }
@@ -153,10 +226,13 @@ impl TuiHost for RemoteHost {
     ) -> Result<(), String> {
         let token = CancellationToken::new();
         {
+            // Cancel all previous remote SSE loops when switching sessions so
+            // closed or switched-away sessions never keep reconnecting forever.
             let mut subs = self.subs.lock().await;
-            if let Some(old) = subs.insert(id.clone(), token.clone()) {
+            for (_, old) in subs.drain() {
                 old.cancel();
             }
+            subs.insert(id.clone(), token.clone());
         }
         let client = self.client.clone();
         let sid = id.clone();

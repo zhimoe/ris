@@ -283,11 +283,7 @@ impl HttpTransport {
             .url
             .clone()
             .ok_or_else(|| McpError::Http(format!("server `{server}` has no url")))?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(format!("ris-mcp/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| McpError::Http(e.to_string()))?;
+        let client = crate::provider::default_http_client();
         Ok(Self {
             server: server.to_string(),
             url,
@@ -386,7 +382,11 @@ impl Transport for HttpTransport {
                             sink(notif_method);
                             continue;
                         }
-                        if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
+                        // Ignore server-initiated JSON-RPC requests (`method` present) even if
+                        // their numeric `id` collides with our outgoing client request `id`.
+                        if v.get("method").is_none()
+                            && v.get("id").and_then(|i| i.as_u64()) == Some(id)
+                        {
                             if let Some(err) = v.get("error") {
                                 return Err(rpc_error_from_value(err));
                             }
@@ -395,13 +395,22 @@ impl Transport for HttpTransport {
                     }
                 }
                 for data in decoder.finish() {
-                    if let Ok(v) = serde_json::from_str::<Value>(data.trim())
-                        && v.get("id").and_then(|i| i.as_u64()) == Some(id)
-                    {
-                        if let Some(err) = v.get("error") {
-                            return Err(rpc_error_from_value(err));
+                    if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                        if v.get("id").is_none()
+                            && let Some(notif_method) = v.get("method").and_then(|m| m.as_str())
+                            && let Some(sink) = &self.notifications
+                        {
+                            sink(notif_method);
+                            continue;
                         }
-                        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                        if v.get("method").is_none()
+                            && v.get("id").and_then(|i| i.as_u64()) == Some(id)
+                        {
+                            if let Some(err) = v.get("error") {
+                                return Err(rpc_error_from_value(err));
+                            }
+                            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                        }
                     }
                 }
                 if saw_any {
@@ -421,7 +430,9 @@ impl Transport for HttpTransport {
             let v: Value = serde_json::from_str(&text)?;
             if let Some(arr) = v.as_array() {
                 for item in arr {
-                    if item.get("id").and_then(|i| i.as_u64()) == Some(id) {
+                    if item.get("method").is_none()
+                        && item.get("id").and_then(|i| i.as_u64()) == Some(id)
+                    {
                         if let Some(err) = item.get("error") {
                             return Err(rpc_error_from_value(err));
                         }
@@ -429,6 +440,13 @@ impl Transport for HttpTransport {
                     }
                 }
                 return Err(McpError::Protocol(format!("no response matching id {id}")));
+            }
+            if v.get("method").is_some()
+                || (v.get("id").is_some() && v.get("id").and_then(|i| i.as_u64()) != Some(id))
+            {
+                return Err(McpError::Protocol(format!(
+                    "unexpected JSON-RPC message in response to `{method}`"
+                )));
             }
             if let Some(err) = v.get("error") {
                 return Err(rpc_error_from_value(err));
@@ -445,24 +463,29 @@ impl Transport for HttpTransport {
         if let Some(p) = params {
             body["params"] = p;
         }
-        let resp = self
-            .apply_headers(self.client.post(&self.url))
-            .json(&body)
-            .send()
+        let fut = async {
+            let resp = self
+                .apply_headers(self.client.post(&self.url))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| McpError::Http(format!("{}: {e}", self.server)))?;
+            self.capture_session(&resp);
+            let status = resp.status();
+            if status.is_success() {
+                Ok(())
+            } else {
+                let text = resp.text().await.unwrap_or_default();
+                Err(McpError::Http(format!(
+                    "HTTP {}: {}",
+                    status.as_u16(),
+                    text.chars().take(300).collect::<String>()
+                )))
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), fut)
             .await
-            .map_err(|e| McpError::Http(format!("{}: {e}", self.server)))?;
-        self.capture_session(&resp);
-        let status = resp.status();
-        if status.is_success() {
-            Ok(())
-        } else {
-            let text = resp.text().await.unwrap_or_default();
-            Err(McpError::Http(format!(
-                "HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(300).collect::<String>()
-            )))
-        }
+            .map_err(|_| McpError::Timeout(method.to_string()))?
     }
 
     fn set_protocol_version(&self, version: &str) {
@@ -481,7 +504,7 @@ impl Transport for HttpTransport {
             for (k, v) in &self.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
-            let _ = req.send().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), req.send()).await;
         }
     }
 }

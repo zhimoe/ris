@@ -219,7 +219,7 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         "sidebar should default off: {text}"
     );
     assert!(
-        text.contains("● auto · claude-opus-5-5 · /tmp/project (main)"),
+        text.contains("▸ auto · claude-opus-5-5 · /tmp/project (main)"),
         "{text}"
     );
     assert!(
@@ -920,14 +920,14 @@ fn statusline_degrades_without_overflow() {
                 "width {width}: line overflow: {line}"
             );
         }
-        assert!(text.contains("● auto"), "width {width}: {text}");
+        assert!(text.contains("▸ auto"), "width {width}: {text}");
         assert!(text.contains("claude-opus-5-5"), "width {width}: {text}");
         if width >= 60 {
             assert!(text.contains("ctx 12%"), "width {width}: {text}");
         }
         let footer = text
             .lines()
-            .find(|line| line.contains("● auto"))
+            .find(|line| line.contains("▸ auto"))
             .unwrap_or("");
         assert!(
             !footer.contains('$'),
@@ -1909,9 +1909,29 @@ fn goal_effort_bang_escape_and_at_mention_completion() {
         "status bar should show active goal badge:\n{screen}"
     );
 
-    // `@file` Tab completion.
+    // `@file` Tab completion delegates to TuiHost via CompleteMention action.
     app.input.set_text("Explain @src/au");
     app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    let actions = app.take_actions();
+    let req = actions
+        .iter()
+        .find_map(|a| match a {
+            TuiAction::CompleteMention {
+                at_pos,
+                cursor,
+                prefix,
+                ..
+            } => Some((*at_pos, *cursor, prefix.clone())),
+            _ => None,
+        })
+        .expect("Tab on @prefix should emit CompleteMention");
+    assert_eq!(req.2, "src/au");
+    app.handle_result(ris_tui::ActionResult::MentionCompletions {
+        at_pos: req.0,
+        cursor: req.1,
+        prefix: req.2,
+        candidates: vec!["src/auth.rs".into()],
+    });
     assert_eq!(app.input.text, "Explain @src/auth.rs ");
 
     // `!cmd` shell escape emits ShellEscape in auto mode, blocked in Plan mode.
@@ -2069,4 +2089,64 @@ fn queued_strip_sidebar_plan_and_toasts_use_safe_1cell_glyphs_and_alt_m_promotes
             .any(|a| matches!(a, TuiAction::PromoteQueued { .. })),
         "image queued items must not emit PromoteQueued"
     );
+}
+
+#[test]
+fn info_modal_defers_behind_approval_sanitizes_ansi_and_accept_edits_label_is_distinct() {
+    assert_eq!(
+        ris_tui::theme::Theme::mode_label(PermissionMode::AcceptEdits),
+        "accept-edits"
+    );
+    assert_ne!(
+        ris_tui::theme::Theme::mode_description(PermissionMode::AcceptEdits),
+        ris_tui::theme::Theme::mode_description(PermissionMode::Default)
+    );
+
+    let snap = snapshot_with(vec![], vec![], true);
+    let (mut app, mut terminal, mut cache) = harness(snap, 100, 26);
+
+    // `/search` must obey busy guard while a turn is running.
+    app.run_command("search", "something");
+    assert!(
+        !app.take_actions().iter().any(|a| matches!(
+            a,
+            TuiAction::SearchSessions { .. } | TuiAction::LoadSnapshot { .. }
+        )),
+        "/search must be blocked while running"
+    );
+
+    // Active Approval modal must NOT be overwritten by async InfoModal results.
+    let req = ApprovalRequest {
+        request_id: RequestId::from("req_1"),
+        call_id: CallId::from("call_1"),
+        tool: "shell".into(),
+        summary: "git push --force".into(),
+        arguments: json!({"command": "git push --force"}),
+        preview: None,
+        provenance: PermissionProvenance::new("destructive_command", None, None),
+    };
+    app.handle_event(AgentEvent {
+        seq: 1,
+        session_id: app.session_id(),
+        turn_id: None,
+        timestamp: 0,
+        payload: EventPayload::ApprovalRequested { request: req },
+    });
+    assert!(matches!(app.overlay, Some(Overlay::Approval(_))));
+    app.handle_result(ris_tui::ActionResult::InfoModal {
+        title: "Shell output".into(),
+        lines: vec!["\x1b[2J\x1b[31mclean line\x1b[0m".into()],
+    });
+    assert!(
+        matches!(app.overlay, Some(Overlay::Approval(_))),
+        "InfoModal must not overwrite open Approval modal"
+    );
+    assert!(app.deferred_info_modal.is_some());
+
+    // After closing approval, deferred info modal opens and strips ANSI escapes.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.overlay, Some(Overlay::Info(_))));
+    let screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(screen.contains("clean line"), "{screen}");
+    assert!(!screen.contains("\x1b["), "ANSI escape leaked:\n{screen}");
 }

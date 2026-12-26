@@ -160,6 +160,41 @@ impl RisClient {
         self.get_json("/v1/models").await
     }
 
+    pub async fn skills(&self) -> Result<serde_json::Value, ClientError> {
+        self.get_json("/v1/skills").await
+    }
+
+    pub async fn mcp(&self) -> Result<serde_json::Value, ClientError> {
+        self.get_json("/v1/mcp").await
+    }
+
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, ClientError> {
+        let mut url = reqwest::Url::parse(&format!("{}/v1/sessions/search", self.base_url))
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("limit", &limit.to_string());
+        let mut rb = self
+            .http
+            .request(Method::GET, url)
+            .timeout(Duration::from_secs(60));
+        if let Some(tok) = &self.token {
+            rb = rb.bearer_auth(tok);
+        }
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
+        let text = Self::check(resp).await?;
+        let body: SessionListResponse =
+            serde_json::from_str(&text).map_err(|e| ClientError::Decode(e.to_string()))?;
+        Ok(body.sessions)
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, ClientError> {
         let resp: SessionListResponse = self.get_json("/v1/sessions").await?;
         Ok(resp.sessions)

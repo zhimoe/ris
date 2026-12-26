@@ -207,6 +207,33 @@ impl PolicyEngine {
         desc: &PermissionDescriptor,
         session_granted: bool,
     ) -> PolicyDecision {
+        self.evaluate_with_context(tool, desc, &[], tool == "write_stdin", session_granted)
+    }
+
+    pub fn evaluate_with_context(
+        &self,
+        tool: &str,
+        desc: &PermissionDescriptor,
+        extra_targets: &[String],
+        requires_explicit_approval: bool,
+        session_granted: bool,
+    ) -> PolicyDecision {
+        let mut all_targets: Vec<&str> = Vec::new();
+        if let Some(primary) = desc.target.as_deref() {
+            all_targets.push(primary);
+        }
+        for extra in extra_targets {
+            if !all_targets.contains(&extra.as_str()) {
+                all_targets.push(extra.as_str());
+            }
+        }
+        let primary_or_summary = desc.target.as_deref().unwrap_or(desc.summary.as_str());
+        let rule_targets: Vec<&str> = if all_targets.is_empty() {
+            vec![primary_or_summary]
+        } else {
+            all_targets.clone()
+        };
+
         // 1. Plan mode is a hard read-only boundary.
         if self.mode == PermissionMode::Plan && !desc.effect.is_read_only() {
             return PolicyDecision::new(
@@ -221,10 +248,9 @@ impl PolicyEngine {
         // shell commands and file tools.
         let sensitive_reason = match desc.effect {
             ToolEffect::Exec => self.shell_sensitive_credential_reason(&desc.summary),
-            _ => desc
-                .target
-                .as_deref()
-                .and_then(|target| self.sensitive_credential_path_reason(target)),
+            _ => all_targets
+                .iter()
+                .find_map(|target| self.sensitive_credential_path_reason(target)),
         };
         if let Some(reason) = sensitive_reason {
             return PolicyDecision::new(
@@ -235,16 +261,15 @@ impl PolicyEngine {
             );
         }
 
-        // 2b. Write-protected paths. File tools describe a concrete target path;
+        // 2b. Write-protected paths. File tools describe concrete target paths;
         // shell commands are scanned for write-like operations that target a
         // protected path (read-only commands mentioning `.git/` stay allowed).
         if !desc.effect.is_read_only() {
             let reason = match desc.effect {
                 ToolEffect::Exec => self.shell_protected_write_reason(&desc.summary),
-                _ => desc
-                    .target
-                    .as_deref()
-                    .and_then(|target| self.protected_path_reason(target)),
+                _ => all_targets
+                    .iter()
+                    .find_map(|target| self.protected_path_reason(target)),
             };
             if let Some(reason) = reason {
                 return PolicyDecision::new(
@@ -255,7 +280,6 @@ impl PolicyEngine {
                 );
             }
         }
-        let target = desc.target.as_deref().unwrap_or(desc.summary.as_str());
         // 3. Dangerous commands.
         if desc.effect == ToolEffect::Exec
             && let Some(reason) = dangerous_command_reason(&desc.summary)
@@ -267,16 +291,33 @@ impl PolicyEngine {
                 Some(reason),
             );
         }
-        // 4. Explicit deny rules always win (even in yolo).
-        if let Some(rule) = self.deny.iter().find(|r| r.matches(tool, Some(target))) {
+        // 4. Explicit deny rules always win (even in yolo). Any matching target denies the call.
+        for target in &rule_targets {
+            if let Some(rule) = self.deny.iter().find(|r| r.matches(tool, Some(target))) {
+                return PolicyDecision::new(
+                    Decision::Deny,
+                    "deny_rule",
+                    Some(&rule.raw),
+                    Some("matched an explicit deny rule"),
+                );
+            }
+        }
+        // 5a. Interactive PTY sessions and `write_stdin` cannot be statically
+        // classified across chunked keystrokes or stateful REPLs, so they
+        // require explicit approval in non-yolo modes unless granted for this
+        // exact call.
+        if (requires_explicit_approval || tool == "write_stdin")
+            && self.mode != PermissionMode::Yolo
+            && !session_granted
+        {
             return PolicyDecision::new(
-                Decision::Deny,
-                "deny_rule",
-                Some(&rule.raw),
-                Some("matched an explicit deny rule"),
+                Decision::Ask,
+                "interactive_pty",
+                Some("interactive_pty"),
+                Some("interactive PTY session or terminal input requires explicit approval"),
             );
         }
-        // 5. Destructive shell commands (e.g. git reset --hard, force-push) ask
+        // 5b. Destructive shell commands (e.g. git reset --hard, force-push) ask
         // in auto mode unless granted in session. Yolo bypasses this prompt.
         if desc.effect == ToolEffect::Exec
             && self.mode != PermissionMode::Yolo
@@ -290,9 +331,17 @@ impl PolicyEngine {
                 Some(reason),
             );
         }
-        // 6. Explicit allow rules.
-        if let Some(rule) = self.allow.iter().find(|r| r.matches(tool, Some(target))) {
-            return PolicyDecision::new(Decision::Allow, "allow_rule", Some(&rule.raw), None);
+        // 6. Explicit allow rules. Multi-target calls require every target to match an allow rule.
+        if let Some(first_rule) = self
+            .allow
+            .iter()
+            .find(|r| r.matches(tool, Some(rule_targets[0])))
+            && rule_targets
+                .iter()
+                .skip(1)
+                .all(|t| self.allow.iter().any(|r| r.matches(tool, Some(t))))
+        {
+            return PolicyDecision::new(Decision::Allow, "allow_rule", Some(&first_rule.raw), None);
         }
         // 7. Session grant for this exact call.
         if session_granted {
@@ -376,11 +425,31 @@ impl PolicyEngine {
         session_granted: bool,
         sandbox_no_network: bool,
     ) -> Option<&'static str> {
+        self.taint_reapproval_reason_with_context(
+            tool,
+            desc,
+            tool == "write_stdin",
+            session_granted,
+            sandbox_no_network,
+        )
+    }
+
+    pub fn taint_reapproval_reason_with_context(
+        &self,
+        tool: &str,
+        desc: &PermissionDescriptor,
+        requires_explicit_approval: bool,
+        session_granted: bool,
+        sandbox_no_network: bool,
+    ) -> Option<&'static str> {
         if self.mode == PermissionMode::Yolo || session_granted {
             return None;
         }
         if tool == "web_search" {
             return None;
+        }
+        if requires_explicit_approval || tool == "write_stdin" {
+            return Some("tainted turn: interactive terminal session/input requires confirmation");
         }
         match desc.effect {
             ToolEffect::ReadOnly | ToolEffect::WorkspaceWrite => None,
@@ -400,29 +469,31 @@ impl PolicyEngine {
     /// (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, Ris `auth.json`),
     /// whether reading (`cat`, `<`, `grep`, `python`) or writing.
     fn shell_sensitive_credential_reason(&self, command: &str) -> Option<String> {
-        let toks = crate::shell_classify::lex_shell_command(command);
-        for tok in &toks {
-            if tok.op {
-                continue;
-            }
-            if let Some(reason) = self.shell_token_sensitive_reason(&tok.text) {
-                return Some(reason);
-            }
-        }
-        for segment in command.split([';', '&', '|', '\n']) {
-            for tok in segment.split_whitespace() {
-                if let Some(reason) = self.shell_token_sensitive_reason(tok) {
+        for sub in crate::shell_classify::extract_shell_subcommands(command) {
+            let toks = crate::shell_classify::lex_shell_command(&sub);
+            for tok in &toks {
+                if tok.op {
+                    continue;
+                }
+                if let Some(reason) = self.shell_token_sensitive_reason(&tok.text) {
                     return Some(reason);
                 }
-                // Also inspect input/output redirection targets glued to `<` or `>`.
-                let stripped = tok
-                    .trim_start_matches(|c: char| c.is_ascii_digit())
-                    .trim_start_matches(['<', '>', '|']);
-                if stripped != tok
-                    && !stripped.is_empty()
-                    && let Some(reason) = self.shell_token_sensitive_reason(stripped)
-                {
-                    return Some(reason);
+            }
+            for segment in sub.split([';', '&', '|', '\n']) {
+                for tok in segment.split_whitespace() {
+                    if let Some(reason) = self.shell_token_sensitive_reason(tok) {
+                        return Some(reason);
+                    }
+                    // Also inspect input/output redirection targets glued to `<` or `>`.
+                    let stripped = tok
+                        .trim_start_matches(|c: char| c.is_ascii_digit())
+                        .trim_start_matches(['<', '>', '|']);
+                    if stripped != tok
+                        && !stripped.is_empty()
+                        && let Some(reason) = self.shell_token_sensitive_reason(stripped)
+                    {
+                        return Some(reason);
+                    }
                 }
             }
         }
@@ -747,6 +818,15 @@ pub(crate) fn lexical_normalize(p: &Path) -> PathBuf {
 /// Detect catastrophic shell commands. Runs before allow rules and yolo, so it
 /// is a hard deny in every mode.
 pub fn dangerous_command_reason(command: &str) -> Option<&'static str> {
+    for sub in crate::shell_classify::extract_shell_subcommands(command) {
+        if let Some(reason) = dangerous_command_reason_single(&sub) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn dangerous_command_reason_single(command: &str) -> Option<&'static str> {
     let lower = command.to_ascii_lowercase();
     let compact = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.contains(":(){:|:&};:") || compact.contains(":(){ :|:& };:") {
@@ -812,6 +892,15 @@ pub fn dangerous_command_reason(command: &str) -> Option<&'static str> {
 /// `git push --force`, `git checkout -- .`) that require confirmation in `auto`
 /// mode but are bypassed in `yolo` mode.
 pub fn destructive_command_reason(command: &str) -> Option<&'static str> {
+    for sub in crate::shell_classify::extract_shell_subcommands(command) {
+        if let Some(reason) = destructive_command_reason_single(&sub) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn destructive_command_reason_single(command: &str) -> Option<&'static str> {
     let lower = command.to_ascii_lowercase();
     for seg in lower.split([';', '&', '|', '\n']) {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
@@ -1479,5 +1568,59 @@ mod tests {
             );
             assert_eq!(d.provenance.stage, "protected_path", "{target}");
         }
+    }
+
+    #[test]
+    fn interactive_pty_multi_target_and_substitution_hardening() {
+        let ws = tempfile::tempdir().unwrap();
+        let p = PolicyEngine::new(
+            PermissionMode::Default,
+            &[],
+            &["*(**/.env)".to_string()],
+            ws.path(),
+        );
+
+        // Interactive PTY and write_stdin must always prompt in Default mode and under taint.
+        let pty_desc = desc(ToolEffect::Exec, "sh");
+        let d_pty = p.evaluate_with_context("shell", &pty_desc, &[], true, false);
+        assert!(matches!(d_pty.decision, Decision::Ask), "{d_pty:?}");
+        assert_eq!(d_pty.provenance.stage, "interactive_pty");
+
+        let ws_desc = desc(ToolEffect::Exec, "rm -rf .git\n");
+        let d_ws = p.evaluate("write_stdin", &ws_desc, false);
+        assert!(matches!(d_ws.decision, Decision::Deny), "{d_ws:?}");
+        let benign_stdin = desc(ToolEffect::Exec, "print(42)\n");
+        let d_stdin = p.evaluate("write_stdin", &benign_stdin, false);
+        assert!(matches!(d_stdin.decision, Decision::Ask), "{d_stdin:?}");
+        assert!(
+            p.taint_reapproval_reason_with_context("shell", &pty_desc, true, false, true)
+                .is_some()
+        );
+
+        // Command substitution inside double quotes is caught by dangerous/destructive checks.
+        assert!(dangerous_command_reason(r#"echo "$(rm -rf /)""#).is_some());
+        assert!(destructive_command_reason(r#"echo "$(git reset --hard)""#).is_some());
+
+        // Secondary target in extra_targets cannot bypass deny rules or `.git` protection.
+        let multi = desc(ToolEffect::WorkspaceWrite, "src/ok.rs");
+        let d_deny = p.evaluate_with_context(
+            "apply_patch",
+            &multi,
+            &["src/ok.rs".into(), "sub/.env".into()],
+            false,
+            false,
+        );
+        assert!(matches!(d_deny.decision, Decision::Deny), "{d_deny:?}");
+        assert_eq!(d_deny.provenance.stage, "deny_rule");
+
+        let d_git = p.evaluate_with_context(
+            "move_file",
+            &multi,
+            &[".git/config".into(), "public.txt".into()],
+            false,
+            false,
+        );
+        assert!(matches!(d_git.decision, Decision::Deny), "{d_git:?}");
+        assert_eq!(d_git.provenance.stage, "protected_path");
     }
 }

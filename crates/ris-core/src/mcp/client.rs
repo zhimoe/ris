@@ -152,6 +152,9 @@ impl McpCallResult {
             let Some(raw_data) = item.get("data").and_then(|d| d.as_str()) else {
                 continue;
             };
+            if raw_data.len() > MAX_MCP_IMAGES_BASE64_BYTES * 2 {
+                continue;
+            }
             let cleaned: String = raw_data.chars().filter(|c| !c.is_whitespace()).collect();
             if cleaned.is_empty() || total_b64 + cleaned.len() > MAX_MCP_IMAGES_BASE64_BYTES {
                 continue;

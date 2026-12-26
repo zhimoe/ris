@@ -403,6 +403,8 @@ fn sync_mcp_helper_tools(
 ) {
     if tools.has_deferred() {
         tools.register(Arc::new(crate::tools::misc::McpSearchToolsTool));
+    } else {
+        tools.remove("mcp_search_tools");
     }
     if has_resources {
         tools.register(Arc::new(crate::tools::mcp::McpListResourcesTool {
@@ -411,6 +413,9 @@ fn sync_mcp_helper_tools(
         tools.register(Arc::new(crate::tools::mcp::McpReadResourceTool {
             manager: mcp.clone(),
         }));
+    } else {
+        tools.remove("mcp_list_resources");
+        tools.remove("mcp_read_resource");
     }
     if has_prompts {
         tools.register(Arc::new(crate::tools::mcp::McpListPromptsTool {
@@ -419,6 +424,9 @@ fn sync_mcp_helper_tools(
         tools.register(Arc::new(crate::tools::mcp::McpGetPromptTool {
             manager: mcp.clone(),
         }));
+    } else {
+        tools.remove("mcp_list_prompts");
+        tools.remove("mcp_get_prompt");
     }
 }
 
@@ -818,17 +826,34 @@ impl AgentRuntime {
                     let Some(inner_ref) = inner_weak.upgrade() else {
                         return;
                     };
+                    // Coalesce bursty notifications and serialize refreshes per server so
+                    // stale responses can never overwrite newer tool lists.
+                    if !inner_ref.mcp.mark_refresh_needed(&server) {
+                        return;
+                    }
                     let cancel_task = cancel_notif.clone();
                     tokio::spawn(async move {
-                        let refreshed = tokio::select! {
-                            biased;
-                            _ = cancel_task.cancelled() => return,
-                            r = inner_ref.mcp.refresh(&server) => r,
-                        };
-                        match refreshed {
-                            Ok(()) => sync_mcp_server_tools(&inner_ref, &server),
-                            Err(e) => {
-                                tracing::warn!(server = %server, "MCP dynamic refresh failed: {e}")
+                        loop {
+                            if cancel_task.is_cancelled() {
+                                let _ = inner_ref.mcp.finish_refresh_pass(&server);
+                                break;
+                            }
+                            let refreshed = tokio::select! {
+                                biased;
+                                _ = cancel_task.cancelled() => {
+                                    let _ = inner_ref.mcp.finish_refresh_pass(&server);
+                                    break;
+                                }
+                                r = inner_ref.mcp.refresh(&server) => r,
+                            };
+                            match refreshed {
+                                Ok(()) => sync_mcp_server_tools(&inner_ref, &server),
+                                Err(e) => {
+                                    tracing::warn!(server = %server, "MCP dynamic refresh failed: {e}")
+                                }
+                            }
+                            if !inner_ref.mcp.finish_refresh_pass(&server) {
+                                break;
                             }
                         }
                     });
@@ -1208,6 +1233,7 @@ impl AgentRuntime {
         let loaded = self.inner.store.load(id).await?;
         let validated_cwd =
             ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&loaded.meta.cwd))?;
+        self.inner.goals.cancel_and_remove(id);
         let active = self.sessions.lock().unwrap().remove(id);
         let (handle, permit) = match active {
             Some(a) => (Some(a.handle), Some(a._permit)),
@@ -1844,9 +1870,66 @@ impl AgentRuntime {
         Ok(sub)
     }
 
+    pub fn discover_skills(&self) -> crate::skills::SkillRegistry {
+        crate::skills::SkillRegistry::discover(
+            &self.inner.config.workspace,
+            Some(&self.inner.config.paths.config_home),
+            &self.inner.config.skills_extra_dirs,
+        )
+    }
+
+    /// Search workspace sessions by title, preview, ID, or persisted message content.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, RuntimeError> {
+        let needle = query.trim().to_ascii_lowercase();
+        let cap = limit.clamp(1, 100);
+        let sessions = self.list_sessions().await?;
+        if needle.is_empty() {
+            return Ok(sessions.into_iter().take(cap).collect());
+        }
+        let mut matched = Vec::new();
+        for s in sessions {
+            let meta_hit = s.title.to_ascii_lowercase().contains(&needle)
+                || s.preview.to_ascii_lowercase().contains(&needle)
+                || s.id.as_str().to_ascii_lowercase().contains(&needle);
+            let content_hit = if meta_hit {
+                true
+            } else if let Ok(loaded) = self.inner.store.load(&s.id).await {
+                loaded.entries.iter().any(|entry| match &entry.kind {
+                    SessionEntryKind::Item { item } => match &item.kind {
+                        ItemKind::UserMessage { text, .. } | ItemKind::AgentMessage { text } => {
+                            text.to_ascii_lowercase().contains(&needle)
+                        }
+                        _ => false,
+                    },
+                    SessionEntryKind::Compaction { summary, .. } => {
+                        summary.to_ascii_lowercase().contains(&needle)
+                    }
+                })
+            } else {
+                false
+            };
+            if content_hit {
+                matched.push(s);
+                if matched.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    pub fn read_audit_entries(&self) -> Result<Vec<crate::audit::AuditEntry>, RuntimeError> {
+        crate::audit::read_entries(self.inner.audit.path()).map_err(RuntimeError::Internal)
+    }
+
     pub async fn shutdown(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::Release);
+        self.inner.goals.cancel_all();
         self.mcp_cancel.cancel();
         if let Some(task) = self.mcp_task.lock().await.take() {
             let _ = task.await;
@@ -2099,6 +2182,7 @@ async fn spawn_actor(
         persist: tokio::sync::Mutex::new(()),
         skills,
         instructions,
+        scoped_instructions: StdMutex::new(Vec::new()),
         policy,
         sandbox,
         hooks,

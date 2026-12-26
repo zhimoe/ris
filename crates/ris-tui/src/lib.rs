@@ -242,6 +242,27 @@ async fn execute_action(
             Err(e) => ActionResult::Unit(Some("Create session failed".into()), Err(e)),
         },
         TuiAction::ListSessions => ActionResult::Sessions(host.list_sessions().await),
+        TuiAction::SearchSessions { query } => ActionResult::SearchSessions {
+            results: host.search_sessions(&query).await,
+            query,
+        },
+        TuiAction::CompleteMention {
+            session_id,
+            at_pos,
+            cursor,
+            prefix,
+        } => {
+            let candidates = host
+                .complete_mention(&session_id, &prefix)
+                .await
+                .unwrap_or_default();
+            ActionResult::MentionCompletions {
+                at_pos,
+                cursor,
+                prefix,
+                candidates,
+            }
+        }
         TuiAction::ListModels => ActionResult::Models(host.list_models().await),
         TuiAction::Subscribe {
             session_id,
@@ -378,16 +399,27 @@ pub async fn run(
     if mouse {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
     }
-    let result = run_loop(&mut terminal, &mut app, &mut cache, host).await;
-    if mouse {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    struct TerminalModeGuard {
+        mouse: bool,
+        enhanced_keys: bool,
     }
-    if enhanced_keys {
-        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    impl Drop for TerminalModeGuard {
+        fn drop(&mut self) {
+            if self.mouse {
+                let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            }
+            if self.enhanced_keys {
+                let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+            }
+            let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+            ratatui::restore();
+        }
     }
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
-    result
+    let _guard = TerminalModeGuard {
+        mouse,
+        enhanced_keys,
+    };
+    run_loop(&mut terminal, &mut app, &mut cache, host).await
 }
 
 /// Copy selected transcript text to the system clipboard, falling back to the

@@ -195,11 +195,13 @@ pub fn parse_skill_file(path: &Path, source: SkillSource) -> Option<Skill> {
         .unwrap_or("skill")
         .to_string();
     let name = meta
+        .scalars
         .remove("name")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(dir_name);
     let body_trimmed = body.trim();
     let description = meta
+        .scalars
         .remove("description")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
@@ -210,21 +212,20 @@ pub fn parse_skill_file(path: &Path, source: SkillSource) -> Option<Skill> {
                 .unwrap_or_default()
         });
     let disable = meta
+        .scalars
         .get("disable-model-invocation")
-        .or_else(|| meta.get("disable_model_invocation"))
+        .or_else(|| meta.scalars.get("disable_model_invocation"))
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "yes" | "1"))
         .unwrap_or(false);
     let allowed_tools = meta
-        .get("allowed-tools")
-        .or_else(|| meta.get("allowed_tools"))
-        .map(|v| {
-            v.trim_start_matches('[')
-                .trim_end_matches(']')
-                .split([',', ' ', '\t', '\n'])
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
+        .lists
+        .remove("allowed-tools")
+        .or_else(|| meta.lists.remove("allowed_tools"))
+        .or_else(|| {
+            meta.scalars
+                .get("allowed-tools")
+                .or_else(|| meta.scalars.get("allowed_tools"))
+                .map(|v| split_allowed_tools(v))
         });
     Some(Skill {
         name,
@@ -235,6 +236,54 @@ pub fn parse_skill_file(path: &Path, source: SkillSource) -> Option<Skill> {
         disable_model_invocation: disable,
         allowed_tools,
     })
+}
+
+#[derive(Default)]
+struct FrontmatterFields {
+    scalars: std::collections::HashMap<String, String>,
+    lists: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// Split a scalar `allowed-tools` value on commas or whitespace while keeping
+/// parenthesized tool specs like `Bash(git status)` intact.
+fn split_allowed_tools(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut paren_depth = 0usize;
+    let mut quote: Option<char> = None;
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        let item = cur.trim().trim_matches('"').trim_matches('\'').trim();
+        if !item.is_empty() {
+            out.push(item.to_string());
+        }
+        cur.clear();
+    };
+    for ch in trimmed.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' | ' ' | '\t' | '\n' if paren_depth == 0 => flush(&mut cur, &mut out),
+            _ => cur.push(ch),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
 }
 
 fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
@@ -257,25 +306,85 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, stripped)
 }
 
-fn parse_frontmatter(front: Option<&str>) -> Option<std::collections::HashMap<String, String>> {
-    let mut fields = std::collections::HashMap::new();
+fn parse_frontmatter(front: Option<&str>) -> Option<FrontmatterFields> {
+    let mut fields = FrontmatterFields::default();
     let Some(front) = front.filter(|s| !s.trim().is_empty()) else {
         return Some(fields);
     };
-    let doc: serde_yaml::Mapping = serde_yaml::from_str(front).ok()?;
-    for (k, v) in doc {
-        let Some(k) = k.as_str() else { continue };
-        let value = match v {
-            serde_yaml::Value::String(s) => s,
-            serde_yaml::Value::Bool(b) => b.to_string(),
-            serde_yaml::Value::Sequence(items) => items
-                .iter()
-                .filter_map(|x| x.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => continue,
+    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Mapping>(front) {
+        for (k, v) in doc {
+            let Some(k) = k.as_str() else { continue };
+            let key = k.to_ascii_lowercase();
+            match v {
+                serde_yaml::Value::String(s) => {
+                    fields.scalars.insert(key, s);
+                }
+                serde_yaml::Value::Bool(b) => {
+                    fields.scalars.insert(key, b.to_string());
+                }
+                serde_yaml::Value::Number(n) => {
+                    fields.scalars.insert(key, n.to_string());
+                }
+                serde_yaml::Value::Sequence(items) => {
+                    let list: Vec<String> = items
+                        .iter()
+                        .filter_map(|x| match x {
+                            serde_yaml::Value::String(s) => Some(s.trim().to_string()),
+                            serde_yaml::Value::Number(n) => Some(n.to_string()),
+                            serde_yaml::Value::Bool(b) => Some(b.to_string()),
+                            _ => None,
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    fields.lists.insert(key, list);
+                }
+                _ => continue,
+            }
+        }
+        return Some(fields);
+    }
+    // Lenient fallback for frontmatter with unquoted colons (e.g. `description: Foo: bar`).
+    let mut current_list_key: Option<String> = None;
+    let mut current_scalar_key: Option<String> = None;
+    for raw_line in front.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
+            if let Some(item) = trimmed.strip_prefix("- ")
+                && let Some(k) = &current_list_key
+            {
+                let clean = item.trim().trim_matches('"').trim_matches('\'').to_string();
+                if !clean.is_empty() {
+                    fields.lists.entry(k.clone()).or_default().push(clean);
+                }
+                continue;
+            }
+            if let Some(k) = &current_scalar_key {
+                let entry = fields.scalars.entry(k.clone()).or_default();
+                if !entry.is_empty() {
+                    entry.push(' ');
+                }
+                entry.push_str(trimmed);
+                continue;
+            }
+        }
+        current_list_key = None;
+        current_scalar_key = None;
+        let Some((k, v)) = raw_line.split_once(':') else {
+            continue;
         };
-        fields.insert(k.to_ascii_lowercase(), value);
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            current_list_key = Some(key);
+        } else if matches!(val, "|" | ">" | "|-" | ">-") {
+            current_scalar_key = Some(key);
+        } else {
+            let clean = val.trim_matches('"').trim_matches('\'').to_string();
+            fields.scalars.insert(key, clean);
+        }
     }
     Some(fields)
 }
@@ -377,5 +486,31 @@ mod tests {
         );
         assert_eq!(exp.resources, vec!["scripts/run.sh".to_string()]);
         assert!(reg.expand("missing", "").is_err());
+    }
+
+    #[test]
+    fn frontmatter_handles_numeric_disable_parenthesized_tools_and_unquoted_colons() {
+        let ws = tempfile::tempdir().unwrap();
+        write(
+            &ws.path().join(".ris/skills/strict/SKILL.md"),
+            "---\nname: strict\ndescription: Strict check\ndisable-model-invocation: 1\nallowed-tools:\n  - Bash(git status)\n  - Read\n---\nBody.\n",
+        );
+        write(
+            &ws.path().join(".ris/skills/colon/SKILL.md"),
+            "---\nname: colon\ndescription: Lint: run checks: fast\nallowed-tools: Bash(git diff), Read\n---\nColon body.\n",
+        );
+        let reg = SkillRegistry::discover(ws.path(), None, &[]);
+        let strict = reg.get("strict").expect("strict skill parsed");
+        assert!(strict.disable_model_invocation);
+        assert_eq!(
+            strict.allowed_tools.as_deref(),
+            Some(&["Bash(git status)".to_string(), "Read".to_string()][..])
+        );
+        let colon = reg.get("colon").expect("unquoted colon skill parsed");
+        assert_eq!(colon.description, "Lint: run checks: fast");
+        assert_eq!(
+            colon.allowed_tools.as_deref(),
+            Some(&["Bash(git diff)".to_string(), "Read".to_string()][..])
+        );
     }
 }

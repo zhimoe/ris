@@ -234,7 +234,8 @@ impl Tool for McpReadResourceTool {
                     if matches!(
                         mime,
                         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                    ) {
+                    ) && blob.len() <= MAX_RESOURCE_IMAGE_B64 * 2
+                    {
                         let cleaned: String = blob.chars().filter(|c| !c.is_whitespace()).collect();
                         if !cleaned.is_empty()
                             && total_img_b64 + cleaned.len() <= MAX_RESOURCE_IMAGE_B64
@@ -463,6 +464,7 @@ impl Tool for McpGetPromptTool {
                             mime,
                             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
                         ) && let Some(data) = c.get("data").and_then(|d| d.as_str())
+                            && data.len() <= MAX_RESOURCE_IMAGE_B64 * 2
                         {
                             let cleaned: String =
                                 data.chars().filter(|ch| !ch.is_whitespace()).collect();

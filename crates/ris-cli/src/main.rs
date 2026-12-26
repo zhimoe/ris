@@ -233,6 +233,9 @@ struct ServeArgs {
     /// Allow browser requests from this origin.
     #[arg(long, value_name = "ORIGIN")]
     cors_origin: Option<String>,
+    /// Public base URL to enable text-only A2A endpoints.
+    #[arg(long, value_name = "URL")]
+    a2a_base_url: Option<String>,
     /// Tool preset: minimal, coding, research, office, or custom.
     #[arg(long)]
     preset: Option<String>,
@@ -407,7 +410,8 @@ async fn main() {
     }
     let mut matches = help::command().get_matches();
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
-    let is_tui = cli.command.is_none();
+    let is_tui = (cli.command.is_none() && cli.print_prompt.is_none())
+        || matches!(cli.command, Some(Commands::Attach(_)));
     let is_stdio_proto = matches!(cli.command, Some(Commands::DebugMcpServer))
         || (matches!(cli.command, Some(Commands::Acp(_))) && !cli.verbose);
     if !is_tui && !is_stdio_proto {
@@ -795,6 +799,18 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             Some(id) if id.is_empty() => Some(run_cmd::ResumeTarget::Latest),
             Some(id) => Some(run_cmd::ResumeTarget::Session(id)),
         };
+        let goal_spec = if args.goal || args.verify.is_some() {
+            Some(GoalSpec {
+                goal: prompt.clone(),
+                verify_command: args.verify,
+                max_cycles: args.cycles.unwrap_or(8).clamp(1, 30),
+                max_steps_per_turn: args.max_steps,
+                max_cost_usd: args.budget,
+                no_progress_limit: 2,
+            })
+        } else {
+            None
+        };
         return run_cmd::run_remote(
             client,
             create,
@@ -805,6 +821,8 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
             resume,
             output_schema,
             output_file,
+            cli.effort.clone(),
+            goal_spec,
         )
         .await;
     }
@@ -963,6 +981,10 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
     let token = args.token.clone().or(cfg.server.token.clone());
     let bind = args.bind.clone().unwrap_or_else(|| cfg.server.bind.clone());
     let cors = args.cors_origin.clone().or(cfg.server.cors_origin.clone());
+    let a2a_base_url = args
+        .a2a_base_url
+        .clone()
+        .or(cfg.server.a2a_base_url.clone());
     if let Err(e) = ris_server::validate_bind(&bind, &token) {
         eprintln!("ris: {e}");
         return 1;
@@ -971,6 +993,7 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
     cfg.server.token = token.clone();
     cfg.server.workspace_root = workspace_root.clone();
     cfg.server.cors_origin = cors.clone();
+    cfg.server.a2a_base_url = a2a_base_url.clone();
 
     let preset = match args.preset.as_deref() {
         Some(raw) => match ToolPreset::parse(raw) {
@@ -1010,8 +1033,13 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
         Ok(a) => a.to_string(),
         Err(_) => bind.clone(),
     };
-    let state =
-        ris_server::server_state(runtime.clone(), token.clone(), workspace_root.clone(), cors);
+    let state = ris_server::server_state_with_a2a(
+        runtime.clone(),
+        token.clone(),
+        workspace_root.clone(),
+        cors,
+        a2a_base_url,
+    );
     if args.ready_json {
         use std::io::Write;
         let ready_line = serde_json::json!({

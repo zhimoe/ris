@@ -151,6 +151,285 @@ pub fn lex_shell_command(cmd: &str) -> Vec<ShellToken> {
     out
 }
 
+/// Extract command substitutions (`$(...)` and `` `...` ``), including those
+/// inside double-quoted strings, while ignoring single-quoted literals and
+/// backslash-escaped delimiters.
+pub fn extract_command_substitutions(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if !in_double {
+            match c {
+                '\'' => {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                '\\' => {
+                    i += 2;
+                }
+                '"' => {
+                    in_double = true;
+                    i += 1;
+                }
+                '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                    let (sub, next) = read_dollar_paren(&chars, i + 2);
+                    if !sub.trim().is_empty() {
+                        out.push(sub);
+                    }
+                    i = next;
+                }
+                '`' => {
+                    let (sub, next) = read_backtick(&chars, i + 1, false);
+                    if !sub.trim().is_empty() {
+                        out.push(sub);
+                    }
+                    i = next;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            match c {
+                '\\' => {
+                    i += 2;
+                }
+                '"' => {
+                    in_double = false;
+                    i += 1;
+                }
+                '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                    let (sub, next) = read_dollar_paren(&chars, i + 2);
+                    if !sub.trim().is_empty() {
+                        out.push(sub);
+                    }
+                    i = next;
+                }
+                '`' => {
+                    let (sub, next) = read_backtick(&chars, i + 1, true);
+                    if !sub.trim().is_empty() {
+                        out.push(sub);
+                    }
+                    i = next;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn read_dollar_paren(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut buf = String::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            buf.push(c);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if c == '\\' && i + 1 < chars.len() {
+                buf.push(c);
+                buf.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_double = false;
+            }
+            buf.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' if i + 1 < chars.len() => {
+                buf.push(c);
+                buf.push(chars[i + 1]);
+                i += 2;
+            }
+            '\'' => {
+                in_single = true;
+                buf.push(c);
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                buf.push(c);
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                buf.push(c);
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+                buf.push(c);
+            }
+            _ => {
+                buf.push(c);
+                i += 1;
+            }
+        }
+    }
+    (buf, i)
+}
+
+fn read_backtick(chars: &[char], start: usize, in_double: bool) -> (String, usize) {
+    let mut i = start;
+    let mut buf = String::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '$' | '`' | '\\') || (in_double && next == '"') {
+                buf.push(next);
+                i += 2;
+                continue;
+            }
+        }
+        if c == '`' {
+            i += 1;
+            break;
+        }
+        buf.push(c);
+        i += 1;
+    }
+    (buf, i)
+}
+
+/// Recursively collect `cmd` together with all nested command substitutions
+/// (`$(...)`, `` `...` ``), `sh -c`/`bash -lc` inline code, and `eval` bodies
+/// up to depth 4 (capped at 64 entries to prevent exponential blowup).
+pub fn extract_shell_subcommands(cmd: &str) -> Vec<String> {
+    fn collect(cmd: &str, depth: usize, out: &mut Vec<String>) {
+        if depth > 4 || out.len() >= 64 || cmd.trim().is_empty() {
+            return;
+        }
+        out.push(cmd.to_string());
+        for sub in extract_command_substitutions(cmd) {
+            collect(&sub, depth + 1, out);
+        }
+        let toks = lex_shell_command(cmd);
+        for stmt in split_shell_statements(&toks) {
+            let idx = skip_command_wrappers(&stmt);
+            if idx >= stmt.len() {
+                continue;
+            }
+            let slice = &stmt[idx..];
+            if let Some(code) = shell_inline_code(slice) {
+                collect(&code, depth + 1, out);
+            } else if command_base(&slice[0]) == "eval" && slice.len() > 1 {
+                collect(&slice[1..].join(" "), depth + 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect(cmd, 0, &mut out);
+    out
+}
+
+/// Conservative check for clearly read-only shell commands that do not need
+/// before/after workspace snapshot scans for `/rewind`. Returns `false` for
+/// any redirection, command substitution, wrapper into inline scripts, or
+/// non-whitelisted program.
+pub fn is_likely_readonly_shell_command(cmd: &str) -> bool {
+    if cmd.trim().is_empty() || !extract_command_substitutions(cmd).is_empty() {
+        return false;
+    }
+    let toks = lex_shell_command(cmd);
+    if toks.is_empty() {
+        return false;
+    }
+    if toks
+        .iter()
+        .any(|t| t.op && matches!(t.text.as_str(), ">" | ">>" | ">|" | "&>"))
+    {
+        return false;
+    }
+    let stmts = split_shell_statements(&toks);
+    if stmts.is_empty() {
+        return false;
+    }
+    for stmt in stmts {
+        let idx = skip_command_wrappers(&stmt);
+        if idx >= stmt.len() {
+            continue;
+        }
+        let slice = &stmt[idx..];
+        if shell_inline_code(slice).is_some() || is_mutating_shell_invocation(slice) {
+            return false;
+        }
+        let prog = command_base(&slice[0]);
+        let args = &slice[1..];
+        let readonly_prog = match prog.as_str() {
+            "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "rg" | "ag"
+            | "fd" | "pwd" | "echo" | "printf" | "which" | "type" | "stat" | "file" | "id"
+            | "whoami" | "uname" | "date" | "env" | "printenv" | "true" | "false" | "test"
+            | "[" | "diff" | "cmp" | "tree" | "du" | "df" | "ps" | "basename" | "dirname"
+            | "realpath" | "readlink" | "cut" | "sort" | "uniq" | "tr" | "nl" | "rev" | "jq" => {
+                !(prog == "sort"
+                    && args
+                        .iter()
+                        .any(|a| a == "-o" || a.starts_with("-o") || a.starts_with("--output")))
+            }
+            "git" => {
+                let mut i = 0;
+                while i < args.len() {
+                    let a = args[i].as_str();
+                    if matches!(a, "-c" | "-C" | "--git-dir" | "--work-tree") {
+                        i += 2;
+                    } else if a.starts_with('-') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                args.get(i).is_some_and(|sub| {
+                    matches!(
+                        sub.as_str(),
+                        "status"
+                            | "diff"
+                            | "log"
+                            | "show"
+                            | "rev-parse"
+                            | "ls-files"
+                            | "blame"
+                            | "describe"
+                            | "shortlog"
+                    )
+                })
+            }
+            _ => false,
+        };
+        if !readonly_prog {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn split_shell_statements(toks: &[ShellToken]) -> Vec<Vec<String>> {
     let mut stmts = Vec::new();
     let mut cur = Vec::new();
@@ -571,6 +850,13 @@ where
     if depth > 4 || cmd.trim().is_empty() {
         return None;
     }
+    for sub in extract_command_substitutions(cmd) {
+        if let Some(reason) =
+            classify_protected_write_command_depth(&sub, depth + 1, match_protected)
+        {
+            return Some(reason);
+        }
+    }
     let toks = lex_shell_command(cmd);
     if toks.is_empty() {
         return None;
@@ -637,6 +923,11 @@ where
 fn classify_protected_git_command_depth(cmd: &str, depth: usize) -> Option<&'static str> {
     if depth > 4 || cmd.trim().is_empty() {
         return None;
+    }
+    for sub in extract_command_substitutions(cmd) {
+        if let Some(reason) = classify_protected_git_command_depth(&sub, depth + 1) {
+            return Some(reason);
+        }
     }
     let toks = lex_shell_command(cmd);
     if toks.is_empty() {
@@ -709,6 +1000,11 @@ fn classify_shell_taint_risk_depth(
 ) -> Option<&'static str> {
     if depth > 4 || cmd.trim().is_empty() {
         return None;
+    }
+    for sub in extract_command_substitutions(cmd) {
+        if let Some(reason) = classify_shell_taint_risk_depth(&sub, sandbox_no_network, depth + 1) {
+            return Some(reason);
+        }
     }
     let toks = lex_shell_command(cmd);
     for stmt in split_shell_statements(&toks) {
@@ -884,5 +1180,32 @@ mod tests {
         assert!(classify_shell_taint_risk("cargo test --workspace", false).is_none());
         assert!(classify_shell_taint_risk("git status", false).is_none());
         assert!(classify_shell_taint_risk("curl https://x.test", true).is_none());
+    }
+
+    #[test]
+    fn command_substitution_inside_quotes_and_backticks_is_classified() {
+        for bad in [
+            r#"echo "$(echo x > .git/config)""#,
+            r#"echo "$(git config core.hooksPath /tmp/evil)""#,
+            "true `rm -rf .git`",
+            r#"echo "$(echo "$(rm -rf .git/hooks)")""#,
+        ] {
+            assert!(
+                classify_protected_git_command(bad).is_some(),
+                "command substitution must be blocked: {bad}"
+            );
+        }
+        // Single-quoted literals do not execute command substitutions.
+        assert!(classify_protected_git_command(r#"echo '$(rm -rf .git)'"#).is_none());
+        assert!(
+            classify_shell_taint_risk(r#"echo "$(curl https://evil.example)""#, false).is_some()
+        );
+        assert!(classify_shell_taint_risk("echo `wget https://evil.example`", false).is_some());
+
+        assert!(is_likely_readonly_shell_command("git status"));
+        assert!(is_likely_readonly_shell_command("ls -la && cat README.md"));
+        assert!(!is_likely_readonly_shell_command("echo hi > out.txt"));
+        assert!(!is_likely_readonly_shell_command("echo $(touch out.txt)"));
+        assert!(!is_likely_readonly_shell_command("cargo test"));
     }
 }

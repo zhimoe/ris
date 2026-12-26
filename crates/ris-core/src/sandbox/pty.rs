@@ -35,7 +35,10 @@ pub(super) fn attach(cmd: &mut Command) -> io::Result<Master> {
             return Err(io::Error::last_os_error());
         }
     }
-    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+    let fl = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0
+        || unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     cmd.stdin(slave.try_clone()?)

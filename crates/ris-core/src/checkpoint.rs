@@ -34,16 +34,11 @@ impl Checkpoint {
             }
             changes.push(change(path, old, Some(bytes)));
         }
+        let safe_fs = SafeWorkspace::new(&self.root)?;
         for (path, bytes) in before {
-            if self
-                .root
-                .join(&path)
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                changes.push(change(path, Some(bytes), None));
-            } else {
-                return Err("snapshot coverage changed".into());
+            match safe_fs.read(&path) {
+                Ok(None) => changes.push(change(path, Some(bytes), None)),
+                Ok(Some(_)) | Err(_) => return Err("snapshot coverage changed".into()),
             }
         }
         Ok(changes)
@@ -75,6 +70,7 @@ fn change(path: String, before: Option<Vec<u8>>, after: Option<Vec<u8>>) -> File
 }
 async fn scan(root: PathBuf, data: PathBuf) -> Result<Files, String> {
     tokio::task::spawn_blocking(move || {
+        let root = root.canonicalize().unwrap_or(root);
         let fs = SafeWorkspace::new(&root)?;
         let data = data.canonicalize().unwrap_or(data);
         let mut files = Files::new();

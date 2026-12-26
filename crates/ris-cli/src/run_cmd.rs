@@ -1,5 +1,6 @@
 //! Headless one-shot execution with plain-text or JSONL output.
 
+use futures::StreamExt;
 use ris_core::shared::EventSubscription;
 use ris_core::{AgentRuntime, RuntimeConfig};
 use ris_wire::*;
@@ -340,6 +341,8 @@ pub(crate) async fn run_remote(
     resume: Option<ResumeTarget>,
     output_schema: Option<serde_json::Value>,
     output_file: Option<std::path::PathBuf>,
+    effort: Option<String>,
+    goal_spec: Option<GoalSpec>,
 ) -> i32 {
     let snap = match resolve_remote_snapshot(&client, &create, resume).await {
         Ok(s) => s,
@@ -349,6 +352,12 @@ pub(crate) async fn run_remote(
         }
     };
     let sid = snap.meta.id.clone();
+    if let Some(eff) = effort.as_deref()
+        && let Err(e) = client.set_effort(&sid, Some(eff)).await
+    {
+        eprintln!("ris: could not set remote effort: {e}");
+        return 1;
+    }
     let mut stream = match client.open_events(&sid, snap.last_seq).await {
         Ok(s) => s,
         Err(e) => {
@@ -356,6 +365,88 @@ pub(crate) async fn run_remote(
             return 1;
         }
     };
+    if let Some(spec) = goal_spec {
+        let mut goal_state = match client.start_goal(&sid, &spec).await {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("ris: remote goal failed to start: {e}");
+                return 1;
+            }
+        };
+        let goal_id = goal_state.id.clone();
+        while !goal_state.status.is_terminal() {
+            let Some(ev_res) = stream.next().await else {
+                match client.goal_status(&sid).await {
+                    Ok(Some(st)) if st.id == goal_id => goal_state = st,
+                    _ => break,
+                }
+                if goal_state.status.is_terminal() {
+                    break;
+                }
+                eprintln!("ris: remote event stream ended while goal was running");
+                return 1;
+            };
+            match ev_res {
+                Ok(ev) => match ev.payload {
+                    EventPayload::GoalUpdated { goal } if goal.id == goal_id => {
+                        goal_state = goal;
+                    }
+                    EventPayload::ApprovalRequested { request } => {
+                        let _ = client
+                            .approve(&sid, &request.request_id, ApprovalChoice::Deny)
+                            .await;
+                    }
+                    EventPayload::QuestionRequested { request } => {
+                        let _ = client
+                            .answer_question(
+                                &sid,
+                                &request.request_id,
+                                "Headless run: proceed with your best judgment.",
+                            )
+                            .await;
+                    }
+                    EventPayload::ResyncRequired { .. } => {
+                        if let Ok(Some(st)) = client.goal_status(&sid).await
+                            && st.id == goal_id
+                        {
+                            goal_state = st;
+                        }
+                    }
+                    _ => {}
+                },
+                Err(e) => {
+                    eprintln!("ris: remote stream error: {e}");
+                    return 1;
+                }
+            }
+        }
+        let rendered = if format == OutputFormat::FinalJson || format == OutputFormat::Json {
+            serde_json::to_string_pretty(&goal_state).unwrap_or_default()
+        } else {
+            format!(
+                "Goal {}: {} (cycles: {}/{}, steps: {}, tools: {}, cost: ${:.4})",
+                goal_state.status.as_str(),
+                goal_state.goal,
+                goal_state.cycle,
+                goal_state.max_cycles,
+                goal_state.total_steps,
+                goal_state.total_tool_calls,
+                goal_state.total_cost_usd
+            )
+        };
+        println!("{rendered}");
+        if let Some(path) = output_file
+            && let Err(e) = write_output_file(&path, &rendered)
+        {
+            eprintln!("ris: {e}");
+        }
+        return match goal_state.status {
+            GoalStatus::Completed => 0,
+            GoalStatus::Cancelled => 130,
+            GoalStatus::BudgetExceeded | GoalStatus::MaxCycles => 3,
+            GoalStatus::Blocked | GoalStatus::Running => 1,
+        };
+    }
     let outcome = match client
         .submit(
             &sid,

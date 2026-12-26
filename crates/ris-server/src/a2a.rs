@@ -29,7 +29,63 @@ const INVALID: Failure = (
     "Invalid parameters: text-only A2A messages supported",
 );
 const MISSING: Failure = (-32001, "Task not found");
+const NOT_CANCELABLE: Failure = (-32002, "Task cannot be canceled");
+const PUSH_UNSUPPORTED: Failure = (-32003, "Push notifications are not supported");
+const CONTEXT_BUSY: Failure = (-32004, "Context is busy");
 const INTERNAL: Failure = (-32603, "Runtime operation failed");
+const A2A_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const A2A_CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn map_submit_err(e: RuntimeError) -> Failure {
+    match e {
+        RuntimeError::Conflict(_) | RuntimeError::InvalidInput(_) => INVALID,
+        RuntimeError::Busy(_) => CONTEXT_BUSY,
+        RuntimeError::NotFound(_) => MISSING,
+        _ => INTERNAL,
+    }
+}
+
+async fn wait_for_task_settlement(
+    rt: &AgentRuntime,
+    sid: &SessionId,
+    turn: &TurnId,
+    mut sub: ris_core::shared::EventSubscription,
+    timeout: Duration,
+) -> Result<Value, Failure> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let task = task_state(rt, sid, turn).await?;
+        if !matches!(
+            task["status"]["state"].as_str(),
+            Some("TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING")
+        ) {
+            return Ok(task);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(task);
+        }
+        let next = if let Some(ev) = sub.next_replay() {
+            Some(ev)
+        } else {
+            match tokio::time::timeout(deadline - now, sub.recv()).await {
+                Ok(ev) => ev,
+                Err(_) => return task_state(rt, sid, turn).await,
+            }
+        };
+        match next {
+            None => return task_state(rt, sid, turn).await,
+            Some(ev) => match ev.payload {
+                EventPayload::TurnCompleted(_)
+                | EventPayload::ApprovalRequested { .. }
+                | EventPayload::QuestionRequested { .. }
+                | EventPayload::ResyncRequired { .. } => {}
+                _ => continue,
+            },
+        }
+    }
+}
+
 async fn rpc(State(state): State<Arc<ServerState>>, Json(req): Json<Value>) -> Json<Value> {
     let id = &req["id"];
     let result = if req["jsonrpc"] != "2.0"
@@ -60,10 +116,10 @@ async fn dispatch(rt: &AgentRuntime, method: &str, p: &Value) -> Result<Value, F
                 .as_str()
                 .filter(|s| !s.trim().is_empty() && s.len() <= 128)
                 .ok_or(INVALID)?;
-            if m["role"] != "ROLE_USER"
-                || !m["taskId"].is_null()
-                || !p["configuration"]["taskPushNotificationConfig"].is_null()
-            {
+            if !p["configuration"]["taskPushNotificationConfig"].is_null() {
+                return Err(PUSH_UNSUPPORTED);
+            }
+            if m["role"] != "ROLE_USER" || !m["taskId"].is_null() {
                 return Err(INVALID);
             }
             let text = m["parts"]
@@ -76,21 +132,28 @@ async fn dispatch(rt: &AgentRuntime, method: &str, p: &Value) -> Result<Value, F
             if text.trim().is_empty() {
                 return Err(INVALID);
             }
-            let sid = if m["contextId"].is_null() {
-                rt.create_session(CreateSessionRequest::default())
+            let (sid, created_session) = if m["contextId"].is_null() {
+                let id = rt
+                    .create_session(CreateSessionRequest::default())
                     .await
                     .map_err(|_| INTERNAL)?
                     .meta
-                    .id
+                    .id;
+                (id, true)
             } else {
                 let sid = SessionId::parse(m["contextId"].as_str().ok_or(INVALID)?)
                     .map_err(|_| INVALID)?;
                 if !rt.runs(&sid).await.map_err(|_| MISSING)?.iter().any(is_a2a) {
                     return Err(MISSING);
                 }
-                sid
+                (sid, false)
             };
-            let result = rt
+            let sub = if p["configuration"]["returnImmediately"] == true {
+                None
+            } else {
+                Some(rt.subscribe(&sid, None).await.map_err(|_| INTERNAL)?)
+            };
+            let result = match rt
                 .submit(
                     &sid,
                     SubmitRequest {
@@ -103,20 +166,26 @@ async fn dispatch(rt: &AgentRuntime, method: &str, p: &Value) -> Result<Value, F
                     },
                 )
                 .await
-                .map_err(|_| INTERNAL)?;
-            let turn = result.turn_id().ok_or((-32003, "Context is busy"))?;
-            loop {
-                let task = task_state(rt, &sid, turn).await?;
-                if p["configuration"]["returnImmediately"] == true
-                    || !matches!(
-                        task["status"]["state"].as_str(),
-                        Some("TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING")
-                    )
-                {
-                    return Ok(json!({"task":task}));
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if created_session {
+                        let _ = rt.delete_session(&sid).await;
+                    }
+                    return Err(map_submit_err(e));
                 }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
+            };
+            let Some(turn) = result.turn_id().cloned() else {
+                if created_session {
+                    let _ = rt.delete_session(&sid).await;
+                }
+                return Err(CONTEXT_BUSY);
+            };
+            let task = match sub {
+                None => task_state(rt, &sid, &turn).await?,
+                Some(s) => wait_for_task_settlement(rt, &sid, &turn, s, A2A_WAIT_TIMEOUT).await?,
+            };
+            Ok(json!({"task": task}))
         }
         "GetTask" | "CancelTask" => {
             let (sid, tid) = p["id"]
@@ -129,17 +198,27 @@ async fn dispatch(rt: &AgentRuntime, method: &str, p: &Value) -> Result<Value, F
             if method == "GetTask" {
                 return Ok(task);
             }
-            if !rt
+            if matches!(
+                task["status"]["state"].as_str(),
+                Some("TASK_STATE_COMPLETED" | "TASK_STATE_CANCELED" | "TASK_STATE_FAILED")
+            ) {
+                return Err(NOT_CANCELABLE);
+            }
+            let sub = rt.subscribe(&sid, None).await.map_err(|_| INTERNAL)?;
+            let cancelled_now = rt
                 .load_session(&sid)
                 .await
                 .map_err(|_| MISSING)?
                 .cancel_turn(turn.clone())
                 .await
-                .map_err(|_| INTERNAL)?
+                .map_err(|_| INTERNAL)?;
+            let settled =
+                wait_for_task_settlement(rt, &sid, &turn, sub, A2A_CANCEL_WAIT_TIMEOUT).await?;
+            if !cancelled_now && settled["status"]["state"].as_str() != Some("TASK_STATE_CANCELED")
             {
-                return Err((-32002, "Task cannot be canceled"));
+                return Err(NOT_CANCELABLE);
             }
-            task_state(rt, &sid, &turn).await
+            Ok(settled)
         }
         _ => Err((-32601, "Method not found")),
     }
@@ -170,7 +249,13 @@ async fn task_state(rt: &AgentRuntime, sid: &SessionId, turn: &TurnId) -> Result
         RunStatus::Cancelled => "TASK_STATE_CANCELED",
         RunStatus::Failed | RunStatus::Interrupted => "TASK_STATE_FAILED",
     };
-    let mut task = json!({"id":format!("{sid}:{turn}"),"contextId":sid,"status":{"state":state}});
+    let mut status_obj = json!({"state": state});
+    if matches!(run.status, RunStatus::Failed | RunStatus::Interrupted)
+        && let Some(err) = run.error.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        status_obj["message"] = json!({"role": "ROLE_AGENT", "parts": [{"text": err}]});
+    }
+    let mut task = json!({"id":format!("{sid}:{turn}"),"contextId":sid,"status":status_obj});
     if run.status == RunStatus::Completed
         && let Some(text) = snap.items.iter().rev().find_map(|item| match &item.kind {
             ItemKind::AgentMessage { text } if item.turn_id.as_ref() == Some(turn) => Some(text),

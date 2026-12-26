@@ -310,13 +310,22 @@ impl V1Handler {
                 return;
             }
         };
+        if let Some(requested_cwd) = &cwd
+            && canonical_cwd(requested_cwd) != canonical_cwd(&snap.meta.cwd)
+        {
+            server
+                .reply_error(
+                    id,
+                    AcpError::invalid_params(format!(
+                        "cwd `{requested_cwd}` does not match session workspace `{}`",
+                        snap.meta.cwd
+                    )),
+                )
+                .await;
+            return;
+        }
         let sid_str = snap.meta.id.as_str().to_string();
-        server.set_session_meta(
-            &sid_str,
-            cwd.or_else(|| server.session_cwd(&sid_str))
-                .or_else(|| Some(snap.meta.cwd.clone())),
-            mcp_servers,
-        );
+        server.set_session_meta(&sid_str, Some(snap.meta.cwd.clone()), mcp_servers);
 
         if replay_history {
             replay_snapshot_history(server, &sid_str, &snap).await;
@@ -590,9 +599,39 @@ impl V1Handler {
             }
         };
 
+        // Handle advertised built-in slash commands directly instead of forwarding them as LLM prompts.
+        if images.is_empty()
+            && let Some(handled_msg) =
+                try_handle_slash_command(server, &sid, prompt_text.trim()).await
+        {
+            match handled_msg {
+                Ok(text) => {
+                    let _ = server
+                        .send_update(
+                            sid.as_str(),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": text },
+                            }),
+                        )
+                        .await;
+                    server
+                        .reply_result(id, json!({ "stopReason": "end_turn" }))
+                        .await;
+                }
+                Err(e) => server.reply_error(id, e).await,
+            }
+            return;
+        }
+
+        // Register cancellation token before async snapshot/subscribe/submit so an
+        // early `session/cancel` cannot race past an unregistered prompt.
+        let cancel = server.register_session_cancel(sid.as_str());
+
         let snap = match server.runtime().snapshot(&sid).await {
             Ok(s) => s,
             Err(e) => {
+                server.clear_session_cancel(sid.as_str());
                 server.reply_error(id, map_runtime_err(e)).await;
                 return;
             }
@@ -600,10 +639,19 @@ impl V1Handler {
         let mut sub = match server.runtime().subscribe(&sid, Some(snap.last_seq)).await {
             Ok(s) => s,
             Err(e) => {
+                server.clear_session_cancel(sid.as_str());
                 server.reply_error(id, map_runtime_err(e)).await;
                 return;
             }
         };
+
+        if cancel.is_cancelled() {
+            server.clear_session_cancel(sid.as_str());
+            server
+                .reply_result(id, json!({ "stopReason": "cancelled" }))
+                .await;
+            return;
+        }
 
         let output_schema = params
             .get("output_schema")
@@ -627,6 +675,7 @@ impl V1Handler {
         {
             Ok(o) => o,
             Err(e) => {
+                server.clear_session_cancel(sid.as_str());
                 server.reply_error(id, map_runtime_err(e)).await;
                 return;
             }
@@ -634,12 +683,14 @@ impl V1Handler {
         let turn_id = match outcome {
             SubmitOutcome::Started { turn_id } => turn_id,
             SubmitOutcome::Rejected { reason } => {
+                server.clear_session_cancel(sid.as_str());
                 server
                     .reply_error(id, AcpError::internal(format!("turn rejected: {reason}")))
                     .await;
                 return;
             }
             _ => {
+                server.clear_session_cancel(sid.as_str());
                 server
                     .reply_error(id, AcpError::internal("unexpected submit outcome"))
                     .await;
@@ -647,9 +698,13 @@ impl V1Handler {
             }
         };
 
-        let cancel = server.register_session_cancel(sid.as_str());
+        if cancel.is_cancelled() {
+            let _ = server.runtime().cancel(&sid).await;
+        }
+
         let mut streamed_items: HashSet<ItemId> = HashSet::new();
         let mut tool_calls_by_item: HashMap<ItemId, String> = HashMap::new();
+        let mut requested_approvals: HashSet<RequestId> = HashSet::new();
         let mut pending_approvals: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         let stop_result: Result<&'static str, AcpError> = loop {
@@ -795,7 +850,9 @@ impl V1Handler {
                         presentation,
                         ..
                     } => {
-                        let status = if is_error || item.status == ItemStatus::Failed {
+                        let status = if is_error
+                            || matches!(item.status, ItemStatus::Failed | ItemStatus::Cancelled)
+                        {
                             "failed"
                         } else {
                             "completed"
@@ -837,6 +894,9 @@ impl V1Handler {
                     emit_plan_update(server, sid.as_str(), &todos).await;
                 }
                 EventPayload::ApprovalRequested { request } if for_this_turn => {
+                    if !requested_approvals.insert(request.request_id.clone()) {
+                        continue;
+                    }
                     let srv = Arc::clone(server);
                     let sid_clone = sid.clone();
                     let turn_cancel = cancel.clone();
@@ -920,6 +980,88 @@ impl V1Handler {
                         cancel.is_cancelled(),
                     );
                 }
+                EventPayload::ResyncRequired { .. } => {
+                    // Recover cleanly when EventHub lagged past the backlog so we never
+                    // hang forever waiting on a dropped TurnCompleted or ApprovalRequested.
+                    if let Ok(runs) = server.runtime().runs(&sid).await
+                        && let Some(run) = runs.into_iter().find(|r| r.turn_id == turn_id)
+                    {
+                        match run.status {
+                            RunStatus::Completed => break Ok("end_turn"),
+                            RunStatus::Cancelled => break Ok("cancelled"),
+                            RunStatus::Failed | RunStatus::Interrupted => {
+                                break map_turn_status(
+                                    TurnStatus::Failed,
+                                    run.error.as_deref(),
+                                    cancel.is_cancelled(),
+                                );
+                            }
+                            RunStatus::Queued | RunStatus::Running | RunStatus::Waiting => {}
+                        }
+                    }
+                    if let Ok(fresh) = server.runtime().snapshot(&sid).await {
+                        for request in fresh.pending.approvals {
+                            if !requested_approvals.insert(request.request_id.clone()) {
+                                continue;
+                            }
+                            let srv = Arc::clone(server);
+                            let sid_clone = sid.clone();
+                            let turn_cancel = cancel.clone();
+                            pending_approvals.push(tokio::spawn(async move {
+                                let mut redacted_args = request.arguments.clone();
+                                redact_value(&mut redacted_args);
+                                let tool_call = json!({
+                                    "toolCallId": request.call_id.as_str(),
+                                    "title": redact_secrets(&request.summary),
+                                    "kind": infer_tool_kind(&request.tool),
+                                    "status": "pending",
+                                    "rawInput": redacted_args,
+                                });
+                                let options = [
+                                    PermissionOption {
+                                        option_id: "allow_once".to_string(),
+                                        name: "Allow once".to_string(),
+                                        kind: "allow_once".to_string(),
+                                    },
+                                    PermissionOption {
+                                        option_id: "allow_always".to_string(),
+                                        name: "Allow for this session".to_string(),
+                                        kind: "allow_always".to_string(),
+                                    },
+                                    PermissionOption {
+                                        option_id: "reject_once".to_string(),
+                                        name: "Reject".to_string(),
+                                        kind: "reject_once".to_string(),
+                                    },
+                                ];
+                                let choice = match srv
+                                    .request_permission(
+                                        sid_clone.as_str(),
+                                        tool_call,
+                                        &options,
+                                        &turn_cancel,
+                                    )
+                                    .await
+                                {
+                                    Ok(PermissionOutcome::Selected { option_id }) => {
+                                        match option_id.as_str() {
+                                            "allow_once" => ApprovalChoice::AllowOnce,
+                                            "allow_always" => ApprovalChoice::AllowSession,
+                                            _ => ApprovalChoice::Deny,
+                                        }
+                                    }
+                                    Ok(PermissionOutcome::Cancelled) | Err(_) => {
+                                        ApprovalChoice::Deny
+                                    }
+                                };
+                                let _ = srv
+                                    .runtime()
+                                    .approve(&sid_clone, request.request_id, choice)
+                                    .await;
+                            }));
+                        }
+                    }
+                }
                 _ => {}
             }
         };
@@ -948,8 +1090,7 @@ impl V1Handler {
             .map(|n| n as usize)
             .unwrap_or(100);
         let session_filter = first_non_empty(params, &["sessionId", "session_id"]);
-        let path = ris_core::audit::audit_path(&server.runtime().config().paths.data_dir);
-        let entries = match ris_core::audit::read_entries(&path) {
+        let entries = match server.runtime().read_audit_entries() {
             Ok(mut list) => {
                 if !session_filter.is_empty() {
                     list.retain(|e| e.session_id == session_filter);
@@ -1092,7 +1233,7 @@ async fn replay_snapshot_history(server: &Arc<AcpServer>, sid: &str, snap: &Sess
                 let mut start_upd = json!({
                     "sessionUpdate": "tool_call",
                     "toolCallId": call_id.as_str(),
-                    "title": title,
+                    "title": redact_secrets(title),
                     "kind": kind,
                     "status": "in_progress",
                     "rawInput": redacted_args,
@@ -1102,7 +1243,9 @@ async fn replay_snapshot_history(server: &Arc<AcpServer>, sid: &str, snap: &Sess
                 }
                 let _ = server.send_update(sid, start_upd).await;
 
-                let status = if *is_error || item.status == ItemStatus::Failed {
+                let status = if *is_error
+                    || matches!(item.status, ItemStatus::Failed | ItemStatus::Cancelled)
+                {
                     "failed"
                 } else {
                     "completed"
@@ -1112,12 +1255,26 @@ async fn replay_snapshot_history(server: &Arc<AcpServer>, sid: &str, snap: &Sess
                     "toolCallId": call_id.as_str(),
                     "status": status,
                 });
+                let mut content_blocks = Vec::new();
+                if let Some(diff) = presentation
+                    .as_ref()
+                    .and_then(|p| p.diff.as_deref())
+                    .filter(|d| !d.is_empty())
+                {
+                    content_blocks.push(json!({
+                        "type": "content",
+                        "content": { "type": "text", "text": diff },
+                    }));
+                }
                 if let Some(out) = output.as_deref().filter(|o| !o.is_empty()) {
-                    done_upd["content"] = json!([{
+                    content_blocks.push(json!({
                         "type": "content",
                         "content": { "type": "text", "text": out },
-                    }]);
+                    }));
                     done_upd["rawOutput"] = json!({ "content": out, "is_error": is_error });
+                }
+                if !content_blocks.is_empty() {
+                    done_upd["content"] = Value::Array(content_blocks);
                 }
                 let _ = server.send_update(sid, done_upd).await;
             }
@@ -1154,6 +1311,48 @@ async fn emit_plan_update(server: &Arc<AcpServer>, sid: &str, todos: &[TodoItem]
         .await;
 }
 
+async fn try_handle_slash_command(
+    server: &Arc<AcpServer>,
+    sid: &SessionId,
+    trimmed: &str,
+) -> Option<Result<String, AcpError>> {
+    match trimmed {
+        "/plan" => {
+            if let Err(e) = server.runtime().set_mode(sid, PermissionMode::Plan).await {
+                return Some(Err(map_runtime_err(e)));
+            }
+            let _ = server
+                .send_update(
+                    sid.as_str(),
+                    json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "plan",
+                    }),
+                )
+                .await;
+            Some(Ok("Switched session mode to plan (read-only).".to_string()))
+        }
+        "/compact" => match server.runtime().compact(sid).await {
+            Ok(()) => Some(Ok("Compaction completed.".to_string())),
+            Err(e) => Some(Err(map_runtime_err(e))),
+        },
+        "/changes" => match server.runtime().session_changes(sid).await {
+            Ok(changes) if changes.is_empty() => Some(Ok(
+                "No workspace file changes recorded in this session.".to_string(),
+            )),
+            Ok(changes) => {
+                let lines: Vec<String> = changes
+                    .iter()
+                    .map(|c| format!("- {} (+{} -{})", c.path, c.added, c.removed))
+                    .collect();
+                Some(Ok(format!("Session file changes:\n{}", lines.join("\n"))))
+            }
+            Err(e) => Some(Err(map_runtime_err(e))),
+        },
+        _ => None,
+    }
+}
+
 async fn emit_available_commands(server: &Arc<AcpServer>, sid: &str) {
     let mut cmds = vec![
         AvailableCommand {
@@ -1171,21 +1370,10 @@ async fn emit_available_commands(server: &Arc<AcpServer>, sid: &str) {
             description: "Review file changes made in this session".to_string(),
             input: None,
         },
-        AvailableCommand {
-            name: "rewind".to_string(),
-            description: "Rewind workspace files to a previous entry".to_string(),
-            input: None,
-        },
     ];
-    let cfg = server.runtime().config();
-    let home = ris_core::config::home_dir();
-    let registry = ris_core::skills::SkillRegistry::discover(
-        &cfg.workspace,
-        home.as_deref(),
-        &cfg.skills_extra_dirs,
-    );
+    let registry = server.runtime().discover_skills();
     for sk in registry.skills() {
-        if sk.name.is_empty() {
+        if sk.name.is_empty() || sk.disable_model_invocation {
             continue;
         }
         cmds.push(AvailableCommand {
@@ -1565,12 +1753,10 @@ fn parse_mcp_servers(raw: Option<&Value>) -> Result<Option<Vec<McpServerConfig>>
                 }
             }
             Some("http") | Some("sse") => {
-                if url.is_none() {
-                    return Err(AcpError::invalid_params(format!(
-                        "mcpServers[{idx}].url is required for {} server",
-                        kind.as_deref().unwrap_or("")
-                    )));
-                }
+                return Err(AcpError::invalid_params(format!(
+                    "mcpServers[{idx}] type `{}` is not advertised as supported (mcpCapabilities.http/sse = false)",
+                    kind.as_deref().unwrap_or("")
+                )));
             }
             Some(other) => {
                 return Err(AcpError::invalid_params(format!(

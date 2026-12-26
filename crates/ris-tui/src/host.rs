@@ -23,6 +23,28 @@ pub trait TuiHost: Send + Sync {
         Err("Remote defaults are managed on the server.".into())
     }
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String>;
+    async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
+        let q = query.trim().to_ascii_lowercase();
+        let all = self.list_sessions().await?;
+        if q.is_empty() {
+            return Ok(all);
+        }
+        Ok(all
+            .into_iter()
+            .filter(|s| {
+                s.title.to_ascii_lowercase().contains(&q)
+                    || s.preview.to_ascii_lowercase().contains(&q)
+                    || s.id.as_str().to_ascii_lowercase().contains(&q)
+            })
+            .collect())
+    }
+    async fn complete_mention(
+        &self,
+        _id: &SessionId,
+        _prefix: &str,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
     async fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, String>;
     async fn create_session(&self) -> Result<SessionSnapshot, String>;
     async fn submit(&self, id: &SessionId, req: SubmitRequest) -> Result<SubmitOutcome, String>;
@@ -188,6 +210,15 @@ pub enum TuiAction {
     },
     CreateSession,
     ListSessions,
+    SearchSessions {
+        query: String,
+    },
+    CompleteMention {
+        session_id: SessionId,
+        at_pos: usize,
+        cursor: usize,
+        prefix: String,
+    },
     ListModels,
     Subscribe {
         session_id: SessionId,
@@ -204,6 +235,16 @@ pub enum ActionResult {
         switch: bool,
     },
     Sessions(Result<Vec<SessionSummary>, String>),
+    SearchSessions {
+        query: String,
+        results: Result<Vec<SessionSummary>, String>,
+    },
+    MentionCompletions {
+        at_pos: usize,
+        cursor: usize,
+        prefix: String,
+        candidates: Vec<String>,
+    },
     Models(Result<ModelsResponse, String>),
     InfoModal {
         title: String,

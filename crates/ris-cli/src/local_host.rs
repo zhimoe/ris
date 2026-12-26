@@ -80,6 +80,21 @@ impl TuiHost for LocalHost {
         self.runtime.list_sessions().await.map_err(e)
     }
 
+    async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
+        self.runtime.search_sessions(query, 50).await.map_err(e)
+    }
+
+    async fn complete_mention(&self, id: &SessionId, prefix: &str) -> Result<Vec<String>, String> {
+        let ws = match self.runtime.snapshot(id).await {
+            Ok(snap) => std::path::PathBuf::from(snap.meta.cwd),
+            Err(_) => self.runtime.config().workspace.clone(),
+        };
+        let query = prefix.to_string();
+        tokio::task::spawn_blocking(move || collect_mention_candidates(&ws, &query, 12))
+            .await
+            .map_err(e)
+    }
+
     async fn load_snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, String> {
         self.runtime.snapshot(id).await.map_err(e)
     }
@@ -396,14 +411,15 @@ impl TuiHost for LocalHost {
         after_seq: u64,
         sink: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(), String> {
-        // Replace any previous forwarder for this session (session switches,
-        // resync after rewind/fork) so events are never delivered twice.
+        // Cancel all previous session forwarders on session switch or resync so
+        // switched-away sessions never leak background subscription tasks.
         let token = CancellationToken::new();
         {
             let mut subs = self.subs.lock().await;
-            if let Some(old) = subs.insert(id.clone(), token.clone()) {
+            for (_, old) in subs.drain() {
                 old.cancel();
             }
+            subs.insert(id.clone(), token.clone());
         }
         let mut sub = self
             .runtime
@@ -432,5 +448,88 @@ impl TuiHost for LocalHost {
             }
         });
         Ok(())
+    }
+}
+
+fn collect_mention_candidates(
+    workspace: &std::path::Path,
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    if !workspace.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    walk_mention_dir(workspace, workspace, 0, &mut files);
+    let q = query.trim().to_ascii_lowercase();
+    let mut scored: Vec<(u8, String)> = files
+        .into_iter()
+        .filter_map(|rel| {
+            if q.is_empty() {
+                return Some((0, rel));
+            }
+            let lower = rel.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap_or(&lower);
+            if base.starts_with(&q) {
+                Some((0, rel))
+            } else if lower.starts_with(&q) {
+                Some((1, rel))
+            } else if base.contains(&q) {
+                Some((2, rel))
+            } else if lower.contains(&q) {
+                Some((3, rel))
+            } else {
+                None
+            }
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, p)| p).collect()
+}
+
+fn walk_mention_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    const SKIP: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+    ];
+    if depth > 5 || out.len() >= 1_000 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if out.len() >= 1_000 {
+            return;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if ft.is_dir() {
+            if !SKIP.contains(&name_str.as_ref()) {
+                walk_mention_dir(root, &path, depth + 1, out);
+            }
+        } else if ft.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
     }
 }

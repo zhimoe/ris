@@ -15,14 +15,12 @@ mod pty;
 
 pub use exec::{
     BackgroundProcess, BgOutputSnapshot, ExecOutput, ExecRequest, is_stripped_secret_env,
-    platform_shell_command, read_capped, read_capped_checked,
+    platform_shell_command, read_capped, read_capped_checked, strip_windows_verbatim_path,
 };
 pub use policy::{SandboxMode, SandboxPolicy};
 
 use async_trait::async_trait;
-use std::path::Path;
-#[cfg(feature = "local-sandbox")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +44,11 @@ pub struct SandboxInfo {
 pub trait Sandbox: Send + Sync {
     fn info(&self) -> SandboxInfo;
     fn policy(&self) -> &SandboxPolicy;
+    /// Optional isolated scratch directory writable by sandboxed tools without
+    /// touching the workspace tree.
+    fn scratch_dir(&self) -> Option<PathBuf> {
+        None
+    }
     async fn execute(
         &self,
         request: ExecRequest,
@@ -484,6 +487,10 @@ pub mod seatbelt {
             &self.policy
         }
 
+        fn scratch_dir(&self) -> Option<PathBuf> {
+            self.ensure_scratch_dir()
+        }
+
         async fn execute(
             &self,
             request: ExecRequest,
@@ -546,15 +553,22 @@ pub mod linux {
             Self { policy }
         }
 
-        fn build_prefix(&self) -> Vec<String> {
+        fn build_prefix(&self, for_pty: bool) -> Vec<String> {
             let ws = self
                 .policy
                 .workspace
                 .canonicalize()
                 .unwrap_or_else(|_| self.policy.workspace.clone());
-            let mut prefix: Vec<String> = vec![
-                "--die-with-parent".into(),
-                "--new-session".into(),
+            let mut prefix: Vec<String> = vec!["--die-with-parent".into()];
+            // For dedicated ris-owned PTYs (`request.pty == true`), `pty::attach`
+            // already calls `setsid()` + `ioctl(0, TIOCSCTTY, 0)` on the fresh
+            // slave descriptor (never the user's host TTY). Passing `--new-session`
+            // would call `setsid()` a second time inside bwrap and detach the
+            // child from its controlling terminal.
+            if !for_pty {
+                prefix.push("--new-session".into());
+            }
+            prefix.extend([
                 "--ro-bind".into(),
                 "/".into(),
                 "/".into(),
@@ -564,7 +578,7 @@ pub mod linux {
                 "/proc".into(),
                 "--tmpfs".into(),
                 "/tmp".into(),
-            ];
+            ]);
             // Mask sensitive user credential directories and files inside bwrap.
             let (cred_dirs, cred_files) = sensitive_credential_targets();
             for dir in cred_dirs {
@@ -636,12 +650,16 @@ pub mod linux {
             &self.policy
         }
 
+        fn scratch_dir(&self) -> Option<PathBuf> {
+            self.ensure_scratch_dir()
+        }
+
         async fn execute(
             &self,
             request: ExecRequest,
             cancel: Option<CancellationToken>,
         ) -> Result<ExecOutput, SandboxError> {
-            let prefix = self.build_prefix();
+            let prefix = self.build_prefix(request.pty);
             exec::run_process(&request, &self.policy, Some(("bwrap", prefix)), cancel).await
         }
 
@@ -649,7 +667,7 @@ pub mod linux {
             &self,
             request: ExecRequest,
         ) -> Result<BackgroundProcess, SandboxError> {
-            let prefix = self.build_prefix();
+            let prefix = self.build_prefix(request.pty);
             exec::spawn_background_with_env(&request, &self.policy, Some(("bwrap", prefix)), &[])
                 .await
         }
@@ -718,6 +736,10 @@ pub mod windows_basic {
 
         fn policy(&self) -> &SandboxPolicy {
             &self.policy
+        }
+
+        fn scratch_dir(&self) -> Option<PathBuf> {
+            self.ensure_scratch_dir()
         }
 
         async fn execute(

@@ -98,12 +98,24 @@ impl LoopGuard {
             // A passing shell verification resets hot-file edit oscillation counters.
             if name == "shell" {
                 self.file_edit_counts.clear();
+                self.file_edit_nudged.clear();
             }
             // 3. Hot-file repeated edits without passing verification.
-            if matches!(name, "edit" | "write" | "apply_patch")
-                && let Some(path) = args.get("path").and_then(|v| v.as_str())
-            {
-                let key = path.trim().to_string();
+            let edited_paths: Vec<String> = match name {
+                "edit" | "write" => args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(|p| vec![p.trim().to_string()])
+                    .unwrap_or_default(),
+                "apply_patch" => crate::tools::patch::extract_patch_targets(
+                    args.get("patch").and_then(|v| v.as_str()).unwrap_or(""),
+                ),
+                _ => Vec::new(),
+            };
+            for key in edited_paths {
+                if key.is_empty() {
+                    continue;
+                }
                 let count = self.file_edit_counts.entry(key.clone()).or_insert(0);
                 *count += 1;
                 if *count >= 5 && self.file_edit_nudged.insert(key.clone()) {
@@ -298,16 +310,18 @@ async fn emit_user_item(
     shared.finish_item(item).await
 }
 
-fn assemble_system(shared: &SharedSession, meta: &SessionMeta, extra: &[String]) -> Vec<String> {
+fn assemble_system(
+    shared: &SharedSession,
+    meta: &SessionMeta,
+    extra: &[String],
+    personal_memory: Option<&str>,
+) -> Vec<String> {
     let instructions = assemble_instructions(&shared.instructions, 32 * 1024);
     let catalog = shared.skills.catalog_prompt();
     let workspace = std::path::PathBuf::from(&meta.cwd);
     let mut combined_extra = shared.inner.host.extra_instructions.clone();
-    if shared.inner.host.include_workspace_env
-        && std::env::var_os("RIS_DISABLE_MEMORY").is_none()
-        && let Some(mem) = crate::memory::MemoryStore::default_store().prompt_section()
-    {
-        combined_extra.push(mem);
+    if let Some(mem) = personal_memory {
+        combined_extra.push(mem.to_string());
     }
     if let Some(ledger) = shared.inner.goals.ledger_summary(&meta.id) {
         combined_extra.push(ledger);
@@ -483,6 +497,18 @@ async fn run_turn_inner(
     // builds tool schemas, while remaining responsive to user cancellation.
     shared.inner.wait_for_mcp_cancellable(&control.cancel).await;
 
+    // Load personal memory once per turn off the Tokio worker thread when enabled.
+    let personal_memory_section = if shared.inner.host.include_workspace_env
+        && shared.inner.config.agent.personal_memory
+    {
+        tokio::task::spawn_blocking(|| crate::memory::MemoryStore::default_store().prompt_section())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
     let mut step_no = 0u32;
     let mut total_usage = Usage::default();
     let mut cost_usd = 0.0f64;
@@ -615,8 +641,26 @@ async fn run_turn_inner(
                     if let Some(reminder) = &prompt_hook_reminder {
                         // Attach user_prompt_submit hook reminder to the turn's user message
                         // instead of mutating `system`, preserving prefix cache across turns.
-                        let user_ordinal = path
+                        // Count only entries retained by `build_messages` after the latest compaction.
+                        let kept_indices: Vec<usize> = if let Some(pos) = path
                             .iter()
+                            .rposition(|e| matches!(e.kind, SessionEntryKind::Compaction { .. }))
+                            && let SessionEntryKind::Compaction { first_kept, .. } = &path[pos].kind
+                        {
+                            let start = match first_kept {
+                                Some(fk) => path[..pos]
+                                    .iter()
+                                    .position(|e| &e.id == fk)
+                                    .unwrap_or(pos + 1),
+                                None => pos + 1,
+                            };
+                            (start..pos).chain(pos + 1..path.len()).collect()
+                        } else {
+                            (0..path.len()).collect()
+                        };
+                        let user_ordinal = kept_indices
+                            .iter()
+                            .map(|&idx| path[idx])
                             .filter(|e| {
                                 matches!(
                                     &e.kind,
@@ -650,10 +694,18 @@ async fn run_turn_inner(
                             }
                         }
                         if !attached
-                            && let Some(last_user) =
-                                msgs.iter_mut().rev().find(|m| m.role == Role::User)
+                            && let Some(last_plain_user) = msgs.iter_mut().rev().find(|m| {
+                                m.role == Role::User
+                                    && !m
+                                        .content
+                                        .iter()
+                                        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                                    && !m.text_content().starts_with("<conversation_summary>")
+                            })
                         {
-                            last_user.content.push(ContentBlock::text(reminder.clone()));
+                            last_plain_user
+                                .content
+                                .push(ContentBlock::text(reminder.clone()));
                         }
                     }
                     if let Some(note) = &pending_continuation {
@@ -669,8 +721,14 @@ async fn run_turn_inner(
                     }
                     msgs
                 };
-                let mut system = assemble_system(&shared, &meta, &extra_sections);
-                let scoped = assemble_instructions(&control.scoped.lock().unwrap(), 32 * 1024);
+                let mut system = assemble_system(
+                    &shared,
+                    &meta,
+                    &extra_sections,
+                    personal_memory_section.as_deref(),
+                );
+                let scoped =
+                    assemble_instructions(&shared.scoped_instructions.lock().unwrap(), 32 * 1024);
                 if !scoped.is_empty() {
                     system.push(format!("Apply these instructions only within their respective directories:\n{scoped}"));
                 }
@@ -950,7 +1008,11 @@ async fn run_turn_inner(
                     final_text,
                 );
             }
-            InferStatus::Ok => {}
+            InferStatus::Ok => {
+                // Reset the 3-level 413 ladder once a request succeeds so later steps in
+                // long multi-step turns retain L1 -> L2 -> L3 recovery.
+                overflow_stage = 0;
+            }
         }
 
         if !outcome.text.trim().is_empty() {
@@ -972,22 +1034,23 @@ async fn run_turn_inner(
             if shared.inner.config.agent.max_output_tokens_boost > 0 && !output_boost_rejected {
                 output_boost_active = true;
             }
-            if has_truncated_tool_calls && truncated_tool_retries < MAX_TRUNCATED_TOOL_RETRIES {
-                truncated_tool_retries += 1;
-                pending_continuation = Some(TRUNCATED_TOOL_ARGS_PROMPT.to_string());
-                shared.emit(
-                    Some(turn_id.clone()),
-                    EventPayload::Notice {
-                        level: NoticeLevel::Warn,
-                        message: format!(
-                            "Tool arguments were truncated at max_output_tokens; retrying with chunked guidance ({truncated_tool_retries}/{MAX_TRUNCATED_TOOL_RETRIES})."
-                        ),
-                    },
-                );
-                step_no += 1;
-                continue;
-            }
-            if continuation_count < MAX_OUTPUT_CONTINUATIONS {
+            if has_truncated_tool_calls {
+                if truncated_tool_retries < MAX_TRUNCATED_TOOL_RETRIES {
+                    truncated_tool_retries += 1;
+                    pending_continuation = Some(TRUNCATED_TOOL_ARGS_PROMPT.to_string());
+                    shared.emit(
+                        Some(turn_id.clone()),
+                        EventPayload::Notice {
+                            level: NoticeLevel::Warn,
+                            message: format!(
+                                "Tool arguments were truncated at max_output_tokens; retrying with chunked guidance ({truncated_tool_retries}/{MAX_TRUNCATED_TOOL_RETRIES})."
+                            ),
+                        },
+                    );
+                    step_no += 1;
+                    continue;
+                }
+            } else if continuation_count < MAX_OUTPUT_CONTINUATIONS {
                 continuation_count += 1;
                 pending_continuation = Some(OUTPUT_CONTINUATION_PROMPT.to_string());
                 appending_final_text = !outcome.text.trim().is_empty();
@@ -1388,9 +1451,14 @@ async fn infer_step(
                             thinking_item = Some(item);
                         }
                         let mut item = thinking_item.take().unwrap();
-                        let current_len = match &item.kind {
-                            ItemKind::Reasoning { text: acc, .. } => acc.chars().count(),
-                            _ => 0,
+                        let existing_text = match &item.kind {
+                            ItemKind::Reasoning { text: acc, .. } => acc.clone(),
+                            _ => String::new(),
+                        };
+                        let final_reasoning_text = if completed_text.is_empty() {
+                            existing_text
+                        } else {
+                            completed_text
                         };
                         if !flushed_thinking.is_empty() {
                             shared.item_delta(
@@ -1400,17 +1468,19 @@ async fn infer_step(
                                 },
                                 Some(turn_id.clone()),
                             );
-                        } else if current_len == 0 && !completed_text.is_empty() {
+                        } else if matches!(&item.kind, ItemKind::Reasoning { text, .. } if text.is_empty())
+                            && !final_reasoning_text.is_empty()
+                        {
                             shared.item_delta(
                                 &item.id,
                                 ItemDelta::Thinking {
-                                    delta: crate::redact::redact_secrets(&completed_text),
+                                    delta: crate::redact::redact_secrets(&final_reasoning_text),
                                 },
                                 Some(turn_id.clone()),
                             );
                         }
                         item.kind = ItemKind::Reasoning {
-                            text: completed_text,
+                            text: final_reasoning_text,
                             signature,
                             redacted,
                             model: Some(request.model.clone()),
@@ -1895,16 +1965,17 @@ fn make_tool_context(
         spill_dir,
         file_state_cache: Some(shared.file_state_cache.clone()),
         bg_shells: Some(shared.bg_shells.clone()),
+        browser_domains: shared.inner.config.sandbox.browser_domains.clone(),
     }
 }
 
 fn tool_presentation_for_name(name: &str) -> ToolPresentation {
     let kind = match name {
-        "read" | "ls" | "git_status" | "git_diff" | "git_log" => ToolKind::Read,
+        "read" | "ls" | "git_status" | "git_diff" | "git_log" | "git_inspect" => ToolKind::Read,
         "write" | "edit" | "apply_patch" | "delete_file" | "move_file" => ToolKind::Edit,
-        "glob" | "grep" | "web_search" | "search_sessions" => ToolKind::Search,
-        "shell" | "shell_output" | "shell_kill" => ToolKind::Exec,
-        "web_fetch" => ToolKind::Fetch,
+        "glob" | "grep" | "ast_search" | "web_search" | "search_sessions" => ToolKind::Search,
+        "shell" | "shell_output" | "shell_kill" | "write_stdin" => ToolKind::Exec,
+        "web_fetch" | "browser" => ToolKind::Fetch,
         "task" => ToolKind::Task,
         "use_skill" => ToolKind::Skill,
         "update_plan" => ToolKind::Plan,
@@ -2092,15 +2163,23 @@ async fn finalize_failed_plan(
 }
 
 fn tool_produces_untrusted_data(name: &str, effect: ToolEffect) -> bool {
-    matches!(name, "web_fetch" | "web_search")
-        || effect == ToolEffect::Network
+    matches!(
+        name,
+        "web_fetch"
+            | "web_search"
+            | "browser"
+            | "mcp_list_resources"
+            | "mcp_read_resource"
+            | "mcp_list_prompts"
+            | "mcp_get_prompt"
+    ) || effect == ToolEffect::Network
         || name.starts_with("mcp__")
-        || matches!(name, "mcp_read_resource" | "mcp_get_prompt")
 }
 
 fn apply_untrusted_framing(name: &str, effect: ToolEffect, outcome: &mut ToolOutcome) -> bool {
-    if name == "browser" || (!outcome.output.is_error && tool_produces_untrusted_data(name, effect))
-    {
+    // Frame and taint BOTH success and error responses from untrusted external
+    // tools: remote MCP servers and HTTP endpoints control error bodies/images too.
+    if tool_produces_untrusted_data(name, effect) {
         outcome.output.content = crate::redact::frame_untrusted_data(name, &outcome.output.content);
         return true;
     }
@@ -2109,7 +2188,6 @@ fn apply_untrusted_framing(name: &str, effect: ToolEffect, outcome: &mut ToolOut
 
 fn scoped_instructions(
     shared: &SharedSession,
-    control: &TurnControl,
     previous: &[crate::skills::InstructionFile],
     call: &InferredToolCall,
 ) -> bool {
@@ -2146,9 +2224,14 @@ fn scoped_instructions(
                 continue;
             }
             defer |= write && !previous.contains(&f);
-            let mut scoped = control.scoped.lock().unwrap();
-            scoped.retain(|old| old.path != f.path);
-            scoped.push(f);
+            // Preserve insertion order so alternating directory reads never
+            // reorder the system prompt tail and invalidate the KV cache.
+            let mut scoped = shared.scoped_instructions.lock().unwrap();
+            if let Some(existing) = scoped.iter_mut().find(|old| old.path == f.path) {
+                *existing = f;
+            } else {
+                scoped.push(f);
+            }
         }
     }
     defer
@@ -2172,7 +2255,7 @@ async fn execute_tool_batch(
     let sandbox_no_network = !shared.sandbox.policy().network;
     let mut plans: Vec<CallPlan> = Vec::new();
 
-    let previous = control.scoped.lock().unwrap().clone();
+    let previous = shared.scoped_instructions.lock().unwrap().clone();
     for call in calls {
         let item = Item::new(
             ItemKind::ToolCall {
@@ -2252,16 +2335,6 @@ async fn execute_tool_batch(
             plans.push(plan);
             continue;
         }
-        if shared.inner.host.discover_local_instructions
-            && scoped_instructions(shared, control, &previous, &plan.call)
-        {
-            plan.pre_error = Some((
-                "New directory instructions loaded. Review them before retrying this edit.".into(),
-                ItemStatus::Denied,
-            ));
-            plans.push(plan);
-            continue;
-        }
         // pre_tool_use hook
         if shared.hooks.count("pre_tool_use") > 0 {
             let h = shared
@@ -2320,13 +2393,22 @@ async fn execute_tool_batch(
         }
         plan.grant_key = session_grant_key(&plan.call.name, &plan.call.arguments, &descriptor);
         let granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
+        let extra_targets = tool.extra_permission_targets(&plan.call.arguments);
+        let explicit_approval = tool.requires_explicit_approval(&plan.call.arguments);
         let policy = shared.current_policy();
-        let mut decision = policy.evaluate(&plan.call.name, &descriptor, granted);
+        let mut decision = policy.evaluate_with_context(
+            &plan.call.name,
+            &descriptor,
+            &extra_targets,
+            explicit_approval,
+            granted,
+        );
         if matches!(decision.decision, Decision::Allow)
             && *tainted
-            && let Some(taint_reason) = policy.taint_reapproval_reason(
+            && let Some(taint_reason) = policy.taint_reapproval_reason_with_context(
                 &plan.call.name,
                 &descriptor,
+                explicit_approval,
                 granted,
                 sandbox_no_network,
             )
@@ -2341,6 +2423,13 @@ async fn execute_tool_batch(
         plan.descriptor = Some(descriptor);
         if matches!(decision.decision, Decision::Deny) {
             plan.pre_error = Some((policy_denied_message(&decision), ItemStatus::Denied));
+        } else if shared.inner.host.discover_local_instructions
+            && scoped_instructions(shared, &previous, &plan.call)
+        {
+            plan.pre_error = Some((
+                "New directory instructions loaded. Review them before retrying this edit.".into(),
+                ItemStatus::Denied,
+            ));
         }
         plans.push(plan);
     }
@@ -2360,14 +2449,28 @@ async fn execute_tool_batch(
                 return false;
             }
             let granted = shared.has_grant(&p.grant_key) || shared.has_grant(&p.sig);
+            let extra_targets = tool.extra_permission_targets(&p.call.arguments);
+            let explicit_approval = tool.requires_explicit_approval(&p.call.arguments);
             let policy = shared.current_policy();
-            let decision = policy.evaluate(&p.call.name, desc, granted);
+            let decision = policy.evaluate_with_context(
+                &p.call.name,
+                desc,
+                &extra_targets,
+                explicit_approval,
+                granted,
+            );
             if !matches!(decision.decision, Decision::Allow) {
                 return false;
             }
             if *tainted
                 && policy
-                    .taint_reapproval_reason(&p.call.name, desc, granted, sandbox_no_network)
+                    .taint_reapproval_reason_with_context(
+                        &p.call.name,
+                        desc,
+                        explicit_approval,
+                        granted,
+                        sandbox_no_network,
+                    )
                     .is_some()
             {
                 return false;
@@ -2394,6 +2497,7 @@ async fn execute_tool_batch(
         let mut staged: Vec<(CallPlan, ItemStatus, ToolOutcome, u64)> = Vec::new();
         for (plan, (res, duration_ms)) in plans.into_iter().zip(results) {
             let name = plan.call.name.clone();
+            let from_tool = !cancelled_now && res.is_ok();
             let (status, mut outcome) = if cancelled_now {
                 (
                     ItemStatus::Cancelled,
@@ -2429,7 +2533,8 @@ async fn execute_tool_batch(
                 }
             };
             crate::redact::redact_tool_outcome(&mut outcome);
-            if let Some(desc) = &plan.descriptor
+            if from_tool
+                && let Some(desc) = &plan.descriptor
                 && apply_untrusted_framing(&name, desc.effect, &mut outcome)
             {
                 *tainted = true;
@@ -2566,13 +2671,22 @@ async fn execute_tool_batch(
         // Evaluate against the live mode at each step; session grants added
         // earlier in this batch are honored.
         let granted = shared.has_grant(&plan.grant_key) || shared.has_grant(&plan.sig);
+        let extra_targets = tool.extra_permission_targets(&plan.call.arguments);
+        let explicit_approval = tool.requires_explicit_approval(&plan.call.arguments);
         let policy = shared.current_policy();
-        let mut decision = policy.evaluate(&plan.call.name, &descriptor, granted);
+        let mut decision = policy.evaluate_with_context(
+            &plan.call.name,
+            &descriptor,
+            &extra_targets,
+            explicit_approval,
+            granted,
+        );
         if matches!(decision.decision, Decision::Allow)
             && *tainted
-            && let Some(taint_reason) = policy.taint_reapproval_reason(
+            && let Some(taint_reason) = policy.taint_reapproval_reason_with_context(
                 &plan.call.name,
                 &descriptor,
+                explicit_approval,
                 granted,
                 sandbox_no_network,
             )
@@ -2778,6 +2892,12 @@ async fn execute_tool_batch(
             && !["run_in_background", "runInBackground", "pty"]
                 .iter()
                 .any(|k| plan.call.arguments[*k] == true)
+            && !plan
+                .call
+                .arguments
+                .get("command")
+                .and_then(|c| c.as_str())
+                .is_some_and(crate::shell_classify::is_likely_readonly_shell_command)
         {
             Some(
                 crate::checkpoint::Checkpoint::start(
@@ -2796,6 +2916,7 @@ async fn execute_tool_batch(
         let duration_ms = started.elapsed().as_millis() as u64;
         let name = plan.call.name.clone();
         let args = plan.call.arguments.clone();
+        let from_tool = res.is_ok();
         let (status, mut outcome) = match res {
             Ok(out) => {
                 let st = if out.output.is_error {
@@ -2841,7 +2962,7 @@ async fn execute_tool_batch(
             batch_cancelled = true;
         }
         crate::redact::redact_tool_outcome(&mut outcome);
-        if apply_untrusted_framing(&name, descriptor.effect, &mut outcome) {
+        if from_tool && apply_untrusted_framing(&name, descriptor.effect, &mut outcome) {
             *tainted = true;
         }
         let text = outcome.output.content.clone();
@@ -2978,6 +3099,9 @@ pub async fn run_subagent(
         persist: tokio::sync::Mutex::new(()),
         skills: parent.skills.clone(),
         instructions: parent.instructions.clone(),
+        scoped_instructions: std::sync::Mutex::new(
+            parent.scoped_instructions.lock().unwrap().clone(),
+        ),
         policy: parent.policy.with_mode(mode),
         sandbox: parent.sandbox.clone(),
         hooks: parent.hooks.clone(),

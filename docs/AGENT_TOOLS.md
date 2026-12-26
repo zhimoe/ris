@@ -17,7 +17,7 @@ default_model = "gpt-5"
 
 ## 工作区与回退
 
-- 访问明确路径时按目录加载 AGENTS.override.md、AGENTS.md、RIS.md、CLAUDE.md，每层取首个命中。第一次直接修改遇到新规则时，先让模型读取规则，再重新发起修改。规则在当前回合追加，上限 32 KiB。Shell 脚本内部访问的路径无法提前推断。
+- 访问明确路径时按目录加载 AGENTS.override.md、AGENTS.md、RIS.md、CLAUDE.md，每层取首个命中。目录指令在策略放行后按首次出现顺序缓存于会话中（跨回合保留且不重排以保持 KV 缓存稳定），上限 32 KiB。第一次直接修改遇到新规则时，先让模型读取规则，再重新发起修改。Shell 脚本内部访问的路径无法提前推断。
 - 子代理通过文件工具和前台 Shell 产生的变更进入父会话。回退仍使用内容哈希校验，文件在命令结束后另有修改会触发冲突。
 - 前台 Shell 在命令前后比较常规文件，单文件上限 4 MiB，总计 32 MiB，最多 10000 个文件。超限或扫描失败会在工具输出提示无法回退该命令。排除符号链接、Ris 数据目录、.git、.ris、.ris-data、.env 前缀、常见凭据和构建目录等，完整列表见 [checkpoint.rs](../crates/ris-core/src/checkpoint.rs)。
 - 快照只能识别内容差异。命令运行期间，其他进程或用户对同一工作区的修改也可能被计入。建议单独工作区，先用 `/rewind preview` 检查。文件权限、目录、后台任务、PTY、验证命令及外部副作用不在该快照范围内。
@@ -35,13 +35,13 @@ default_model = "gpt-5"
 
 ## 浏览器
 
-在 PATH 安装 agent-browser 和可用的 Chromium/Chrome。允许沙箱网络，启动 Ris 前用环境变量明确授权主机，例如 `RIS_BROWSER_DOMAINS=127.0.0.1,localhost ris`。列表不含协议和端口，授权涉及这些主机的所有端口。仅授权受信任主机，域名限制无法代替网络隔离。默认不连接个人 Chrome。
+在 PATH 安装 agent-browser 和可用的 Chromium/Chrome。允许沙箱网络，并在配置中设置 `[sandbox].browser_domains` 或启动 Ris 前通过环境变量明确授权主机，例如 `RIS_BROWSER_DOMAINS=127.0.0.1,localhost ris`。列表不含协议和端口，授权涉及这些主机的所有端口。仅授权受信任主机，域名限制无法代替网络隔离。默认不连接个人 Chrome。
 
 调用 `browser` 时先用 `{"action":"open","url":"http://127.0.0.1:3000"}`，然后 snapshot、click、fill、press、scroll、wait、console、errors、network、screenshot 或 close。截图直接返回模型，文本按不可信内容处理。会话按 Ris session 分开，空闲 3 分钟退出。沙箱可能禁止启动浏览器，工具不会自动放宽策略。不要提交敏感输入。
 
 ## A2A 1.0 文本接口
 
-设置 `RIS_A2A_BASE_URL=http://127.0.0.1:8787` 后启动 `ris serve`。默认关闭。公开发现路径为 `/.well-known/agent-card.json`，JSON-RPC 入口为 `/v1/a2a`，沿用服务端 Bearer 认证和工作区权限。仅向可信调用者授权，服务没有租户隔离。
+通过 `[server].a2a_base_url`、`ris serve --a2a-base-url http://127.0.0.1:8787` 或环境变量 `RIS_A2A_BASE_URL=http://127.0.0.1:8787` 启动 `ris serve`。默认关闭。公开发现路径为 `/.well-known/agent-card.json`，JSON-RPC 入口为 `/v1/a2a`，沿用服务端 Bearer 认证和工作区权限。仅向可信调用者授权，服务没有租户隔离。
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"role":"ROLE_USER","messageId":"example-1","parts":[{"text":"列出项目结构"}]},"configuration":{"returnImmediately":true}}}

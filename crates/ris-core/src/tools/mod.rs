@@ -115,6 +115,8 @@ pub struct ToolContext {
     pub file_state_cache: Option<Arc<fs::FileStateCache>>,
     /// Optional session-scoped background shell process manager.
     pub bg_shells: Option<Arc<shell::BackgroundShellManager>>,
+    /// Allowed host names for the `browser` tool (configured via `sandbox.browser_domains` or `RIS_BROWSER_DOMAINS`).
+    pub browser_domains: Vec<String>,
 }
 
 impl ToolContext {
@@ -208,6 +210,17 @@ pub fn parse_args<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     fn permission(&self, args: &Value) -> PermissionDescriptor;
+    /// Additional target paths/operands that must also be checked by
+    /// `PolicyEngine` (e.g. secondary targets in `apply_patch` or both `src`
+    /// and `dst` in `move_file`).
+    fn extra_permission_targets(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether this invocation must prompt for explicit approval in non-yolo
+    /// modes (e.g. interactive PTY sessions and `write_stdin`).
+    fn requires_explicit_approval(&self, _args: &Value) -> bool {
+        false
+    }
     fn concurrency_safe(&self, args: &Value) -> bool {
         self.permission(args).effect.is_read_only()
     }
@@ -306,6 +319,15 @@ impl ToolRegistry {
             self.tiers.remove(&name);
             self.tools.remove(&name);
         }
+    }
+
+    /// Remove a single registered tool by name (used when dynamic MCP helper
+    /// capabilities disappear after `list_changed`).
+    pub fn remove(&mut self, name: &str) {
+        self.mcp_owners.remove(name);
+        self.deferred.remove(name);
+        self.tiers.remove(name);
+        self.tools.remove(name);
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {

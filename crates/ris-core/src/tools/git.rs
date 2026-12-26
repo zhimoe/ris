@@ -19,7 +19,18 @@ const MAX_GIT_OUTPUT_BYTES: usize = 32_768;
 
 async fn run_git_readonly(ctx: &ToolContext, args: Vec<String>) -> Result<String, ToolError> {
     let req = ExecRequest::new("git")
-        .args(["--no-optional-locks", "--literal-pathspecs"])
+        .args([
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+        ])
         .args(args)
         .cwd(ctx.workspace.clone())
         .timeout_ms(GIT_TIMEOUT_MS)
@@ -142,7 +153,11 @@ impl Tool for GitDiffTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: GitDiffArgs = parse_args(&args)?;
-        let mut cmd = vec!["diff".to_string()];
+        let mut cmd = vec![
+            "diff".to_string(),
+            "--no-ext-diff".into(),
+            "--no-textconv".into(),
+        ];
         if args.staged {
             cmd.push("--cached".into());
         }

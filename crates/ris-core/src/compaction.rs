@@ -53,22 +53,48 @@ fn collect_invoked_skills(path: &[&SessionEntry]) -> Vec<String> {
     skills
 }
 
+struct PostCompactionRestoration {
+    /// Small, invariant metadata (`[Active Goal Ledger]`, loaded skills, active
+    /// background shells) that must survive compaction even when hot-file
+    /// excerpts would exceed the token reduction budget.
+    critical: Vec<String>,
+    /// Optional hot workspace file excerpts (dropped first under tight budgets).
+    hot_files: Option<String>,
+}
+
+impl PostCompactionRestoration {
+    fn render(&self, include_hot_files: bool) -> Option<String> {
+        let mut sections = self.critical.clone();
+        if include_hot_files && let Some(hot) = &self.hot_files {
+            sections.push(hot.clone());
+        }
+        if sections.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "<restored_session_state>\n{}\n</restored_session_state>",
+                sections.join("\n\n")
+            ))
+        }
+    }
+}
+
 fn build_post_compaction_restoration(
     shared: &SharedSession,
     path: &[&SessionEntry],
     window: u64,
-) -> Option<String> {
-    let mut sections: Vec<String> = Vec::new();
+) -> PostCompactionRestoration {
+    let mut critical: Vec<String> = Vec::new();
 
     // 0. Active autonomous `/goal` ledger (never lost across multi-cycle compactions).
     if let Some(ledger) = shared.inner.goals.ledger_summary(&shared.session_id()) {
-        sections.push(ledger);
+        critical.push(ledger);
     }
 
     // 1. Previously invoked skills (with explicit anti-re-execution warning).
     let invoked_skills = collect_invoked_skills(path);
     if !invoked_skills.is_empty() {
-        sections.push(format!(
+        critical.push(format!(
             "### Previously loaded skills\nSkills already loaded earlier in this session: {}. Do NOT re-execute completed one-off setup steps from these skills; call `use_skill` again only if you need to re-read their reference instructions.",
             invoked_skills.join(", ")
         ));
@@ -83,20 +109,21 @@ fn build_post_compaction_restoration(
         for (task_id, status, cmd) in active_bg {
             bg_block.push_str(&format!("\n- `{task_id}` ({status}): `{cmd}`"));
         }
-        sections.push(bg_block);
+        critical.push(bg_block);
     }
 
     // 3. Up to 4 most recently read/edited hot workspace files (bounded up to 16 KB total,
     // proportionally scaled on tiny synthetic test context windows).
+    let mut hot_files = None;
     let total_budget = ((window as usize).saturating_sub(2_500) / 3).min(MAX_TOTAL_HOT_BYTES);
     if total_budget >= 128 {
         let workspace = shared.workspace();
-        let hot_files = shared
+        let cached_files = shared
             .file_state_cache
             .recent_hot_files(&workspace, MAX_HOT_FILES);
         let mut remaining = total_budget;
         let mut file_blocks: Vec<String> = Vec::new();
-        for cached in hot_files {
+        for cached in cached_files {
             if remaining < 128 {
                 break;
             }
@@ -121,20 +148,16 @@ fn build_post_compaction_restoration(
             ));
         }
         if !file_blocks.is_empty() {
-            sections.push(format!(
+            hot_files = Some(format!(
                 "### Recently touched workspace files (current on-disk state)\n{}",
                 file_blocks.join("\n")
             ));
         }
     }
 
-    if sections.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "<restored_session_state>\n{}\n</restored_session_state>",
-            sections.join("\n\n")
-        ))
+    PostCompactionRestoration {
+        critical,
+        hot_files,
     }
 }
 
@@ -323,15 +346,22 @@ pub async fn compact_session_with_input_limit(
         return Err(RuntimeError::Internal(msg));
     };
 
-    // Attach bounded hot-file excerpts, active background tasks, and loaded skill reminders.
-    if let Some(restored) = build_post_compaction_restoration(shared, &path[..split_idx], window) {
-        let candidate = format!("{summary_text}\n\n{restored}");
-        let candidate_est = estimate_entries_range_tokens(&path, split_idx, path.len())
-            + estimate_tokens_text(&candidate)
-            + 32;
+    // Attach bounded hot-file excerpts, active background tasks, goal ledger, and loaded skill reminders.
+    // Drop hot-file excerpts first under tight budgets so critical state (`[Active Goal Ledger]`,
+    // active background shell IDs, loaded skills) is preserved.
+    let restoration = build_post_compaction_restoration(shared, &path[..split_idx], window);
+    let kept_tokens = estimate_entries_range_tokens(&path, split_idx, path.len());
+    let mut attached_restoration = false;
+    if let Some(full_restored) = restoration.render(true) {
+        let candidate = format!("{summary_text}\n\n{full_restored}");
+        let candidate_est = kept_tokens + estimate_tokens_text(&candidate) + 32;
         if candidate_est < tokens_before as u64 {
             summary_text = candidate;
+            attached_restoration = true;
         }
+    }
+    if !attached_restoration && let Some(critical_only) = restoration.render(false) {
+        summary_text = format!("{summary_text}\n\n{critical_only}");
     }
 
     // Account for the summarization call in session usage.

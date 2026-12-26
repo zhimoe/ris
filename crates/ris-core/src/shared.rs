@@ -375,6 +375,9 @@ pub struct SharedSession {
     pub persist: AsyncMutex<()>,
     pub skills: Arc<SkillRegistry>,
     pub instructions: Vec<InstructionFile>,
+    /// Directory-scoped instruction files discovered lazily as paths are read/edited,
+    /// persisted across turns in insertion order so the prompt KV cache prefix stays stable.
+    pub(crate) scoped_instructions: StdMutex<Vec<InstructionFile>>,
     pub policy: PolicyEngine,
     pub sandbox: Arc<dyn Sandbox>,
     pub hooks: HookEngine,
@@ -1574,7 +1577,6 @@ impl QuestionBroker {
 #[derive(Clone)]
 pub struct TurnControl {
     pub(crate) child_changes: Arc<StdMutex<Vec<crate::tools::FileMutationData>>>,
-    pub(crate) scoped: Arc<StdMutex<Vec<InstructionFile>>>,
     pub shared: Arc<SharedSession>,
     pub turn_id: TurnId,
     pub cancel: CancellationToken,
@@ -1607,7 +1609,6 @@ impl TurnControl {
             approvals,
             questions,
             depth,
-            scoped: Default::default(),
             child_changes: Default::default(),
             system_note: None,
             external_progress: None,

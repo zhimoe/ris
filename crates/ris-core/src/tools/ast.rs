@@ -10,9 +10,10 @@ impl Tool for AstSearch {
         ToolSpec{name:"ast_search".into(),description:"Read-only syntax search via ast-grep. Use $NAME for a node or $$$ARGS for multiple nodes. Returns JSON matches with 1-based positions.".into(),input_schema:json!({"type":"object","required":["pattern","language"],"properties":{"pattern":{"type":"string"},"language":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}})}
     }
     fn permission(&self, a: &Value) -> PermissionDescriptor {
+        let pattern = a["pattern"].as_str().unwrap_or_default();
         PermissionDescriptor {
             effect: ToolEffect::ReadOnly,
-            summary: format!("ast-grep {}", a["pattern"]),
+            summary: format!("ast-grep {pattern}"),
             target: Some(a["path"].as_str().unwrap_or(".").into()),
             preview: None,
         }
@@ -32,8 +33,13 @@ impl Tool for AstSearch {
         let limit = a["limit"].as_u64().unwrap_or(30).clamp(1, 100) as usize;
         let (path, _) =
             fs::resolve_workspace_path(&ctx.workspace, a["path"].as_str().unwrap_or("."))?;
+        let clean_path = crate::sandbox::strip_windows_verbatim_path(&path);
+        let clean_workspace = crate::sandbox::strip_windows_verbatim_path(&ctx.workspace);
         // A neutral cwd avoids loading custom native parsers from an untrusted sgconfig.yml.
-        let cwd = ctx.workspace.ancestors().last().unwrap_or(&ctx.workspace);
+        let cwd = clean_workspace
+            .ancestors()
+            .last()
+            .unwrap_or(&clean_workspace);
         let req = ExecRequest::new("ast-grep")
             .args([
                 "run",
@@ -41,7 +47,7 @@ impl Tool for AstSearch {
                 &format!("--pattern={pattern}"),
                 &format!("--lang={lang}"),
                 "--",
-                &path.to_string_lossy(),
+                &clean_path.to_string_lossy(),
             ])
             .cwd(cwd)
             .timeout_ms(20000)
@@ -73,8 +79,12 @@ impl Tool for AstSearch {
                 continue;
             };
             let file = std::path::Path::new(v["file"].as_str().unwrap_or_default());
+            let rel_file = file
+                .strip_prefix(&clean_workspace)
+                .or_else(|_| file.strip_prefix(&ctx.workspace))
+                .unwrap_or(file);
             let pos = &v["range"]["start"];
-            matches.push(json!({"path":file.strip_prefix(&ctx.workspace).unwrap_or(file),"line":pos["line"].as_u64().unwrap_or_default()+1,"column":pos["column"].as_u64().unwrap_or_default()+1,"text":ris_wire::truncate_chars(v["text"].as_str().unwrap_or_default(),256)}));
+            matches.push(json!({"path":rel_file,"line":pos["line"].as_u64().unwrap_or_default()+1,"column":pos["column"].as_u64().unwrap_or_default()+1,"text":ris_wire::truncate_chars(v["text"].as_str().unwrap_or_default(),256)}));
         }
         Ok(ToolOutcome::ok(
             json!({"matches":matches,"truncated":truncated}).to_string(),
