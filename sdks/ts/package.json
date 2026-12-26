@@ -1,6 +1,6 @@
 {
   "name": "@ris/sdk",
-  "version": "0.2.0",
+  "version": "0.6.0",
   "description": "TypeScript HTTP/SSE SDK for the RIS Agent Runtime",
   "type": "module",
   "main": "./dist/index.js",
